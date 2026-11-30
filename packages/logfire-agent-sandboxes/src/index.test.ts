@@ -176,7 +176,7 @@ describe('agentSandboxes', () => {
   })
 
   it('throws without an API key', async () => {
-    vi.stubEnv('LOGFIRE_API_KEY', '')
+    vi.stubEnv('LOGFIRE_API_KEY', ' ')
     await expect(agentSandboxes()).rejects.toThrow(
       new AgentSandboxError(
         'Agent Sandboxes require a Logfire API key with the `project:execute_agent_sandboxes` scope. ' +
@@ -186,8 +186,8 @@ describe('agentSandboxes', () => {
   })
 
   it('opens the session stream at the root of LOGFIRE_BASE_URL with the LOGFIRE_API_KEY bearer token', async () => {
-    vi.stubEnv('LOGFIRE_API_KEY', 'env-key')
-    vi.stubEnv('LOGFIRE_BASE_URL', `${serverUrl}/`)
+    vi.stubEnv('LOGFIRE_API_KEY', ' env-key\n')
+    vi.stubEnv('LOGFIRE_BASE_URL', ` ${serverUrl}/\n`)
     const request = await runOneSession({})
     expect(request.path).toBe(SESSION_PATH)
     expect(request.metadata['authorization']).toBe('Bearer env-key')

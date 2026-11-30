@@ -42,6 +42,10 @@ test('treats a blank LOGFIRE_BASE_URL as unset', () => {
   expect(resolveBaseUrl({ LOGFIRE_BASE_URL: ' ' }, undefined, token)).toBe('https://logfire-eu.pydantic.dev')
 })
 
+test('trims LOGFIRE_BASE_URL before removing the trailing slash', () => {
+  expect(resolveBaseUrl({ LOGFIRE_BASE_URL: ' https://example.com/\n' }, undefined, 'token')).toBe('https://example.com')
+})
+
 test('rejects a LOGFIRE_SEND_TO_LOGFIRE value that is neither a boolean nor the sentinel', () => {
   const token = 'pylf_v1_us_token'
 

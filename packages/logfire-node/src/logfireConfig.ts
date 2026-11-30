@@ -214,7 +214,7 @@ export interface LogfireConfigOptions {
   scrubbing?: false | logfireApi.ScrubbingOptions
   /**
    * Whether to send logs to logfire.dev.
-   * Defaults to the `LOGFIRE_SEND_TO_LOGFIRE` environment variable if set, otherwise defaults to True. If if-token-present is provided, logs will only be sent if a token is present.
+   * Defaults to the `LOGFIRE_SEND_TO_LOGFIRE` environment variable if nonblank, otherwise to `'if-token-present'`.
    */
   sendToLogfire?: 'if-token-present' | boolean
   /**
@@ -296,6 +296,11 @@ function parseBooleanEnv(value: string | undefined, name: string): boolean {
 function readNonEmptyEnv(env: NodeJS.ProcessEnv, key: string): string | undefined {
   const value = env[key]
   return value === undefined || value.trim() === '' ? undefined : value
+}
+
+function trimNonEmpty(value: string | undefined): string | undefined {
+  const trimmed = value?.trim()
+  return trimmed === '' ? undefined : trimmed
 }
 
 function readServiceNameEnv(env: NodeJS.ProcessEnv): string | undefined {
@@ -383,10 +388,10 @@ export function configure(config: LogfireConfigOptions = {}): void {
   const { baggage, errorFingerprinting, jsonSchema, minLevel, otelScope, sampling, scrubbing, ...cnf } = config
 
   const env = process.env
-  const envMinLevel = env['LOGFIRE_MIN_LEVEL']
+  const envMinLevel = readNonEmptyEnv(env, 'LOGFIRE_MIN_LEVEL')
   const console = 'console' in cnf ? cnf.console : parseBooleanEnv(env['LOGFIRE_CONSOLE'], 'LOGFIRE_CONSOLE')
   // A blank code token counts as unset, like a blank LOGFIRE_TOKEN, so it falls back to the env and local credentials.
-  const codeToken = typeof cnf.token === 'string' ? cnf.token.trim() || undefined : cnf.token
+  const codeToken = typeof cnf.token === 'string' ? trimNonEmpty(cnf.token) : cnf.token
   const shouldReadLocalCredentials =
     codeToken === undefined && readNonEmptyEnv(env, 'LOGFIRE_TOKEN') === undefined && cnf.sendToLogfire !== false
 
@@ -435,15 +440,18 @@ export function configure(config: LogfireConfigOptions = {}): void {
   const dataDir = resolveCredentialsDir(cnf.dataDir, env)
   const localCredentials = shouldReadLocalCredentials ? readLocalProjectCredentials(dataDir) : undefined
   const token = codeToken ?? envToken?.trim() ?? localCredentials?.token.trim()
-  const apiKey = cnf.apiKey ?? env['LOGFIRE_API_KEY']
+  const variables = cnf.variables
+  const remoteVariables = variables !== undefined && variables !== false && !('config' in variables) ? variables : undefined
+  const apiKey = trimNonEmpty(remoteVariables?.apiKey) ?? trimNonEmpty(cnf.apiKey) ?? trimNonEmpty(env['LOGFIRE_API_KEY'])
   const sendToLogfire = resolveSendToLogfire(cnf.sendToLogfire, token)
   const baseUrl = resolveBaseUrl(env, cnf.advanced?.baseUrl, token, sendToLogfire, localCredentials?.logfire_api_url)
-  const deploymentEnvironment = cnf.environment ?? env['LOGFIRE_ENVIRONMENT']
+  const deploymentEnvironment = cnf.environment ?? readNonEmptyEnv(env, 'LOGFIRE_ENVIRONMENT')
   const serviceName = cnf.serviceName ?? readServiceNameEnv(env)
   const serviceVersion = cnf.serviceVersion ?? readServiceVersionEnv(env) ?? logfireApi.readInjectedRelease()
   const variablesBaseUrl =
-    apiKey !== undefined && apiKey !== '' ? logfireApi.resolveBaseUrl(process.env, cnf.advanced?.baseUrl, apiKey) : cnf.advanced?.baseUrl
-  if (requiresRemoteVariables(cnf.variables) && (apiKey === undefined || apiKey === '')) {
+    remoteVariables?.baseUrl ??
+    (apiKey !== undefined ? logfireApi.resolveBaseUrl(env, cnf.advanced?.baseUrl, apiKey) : cnf.advanced?.baseUrl)
+  if (remoteVariables !== undefined && apiKey === undefined) {
     throw new Error('Remote variables require an API key. Set LOGFIRE_API_KEY or pass apiKey to configure().')
   }
 
@@ -552,19 +560,19 @@ function resolveBaseUrl(
   if (!sendToLogfire) {
     return ''
   }
+  const configuredBaseUrl = passedUrl?.trim() ?? trimNonEmpty(env['LOGFIRE_BASE_URL'])
   if (typeof token === 'function') {
-    const baseUrl = passedUrl ?? readNonEmptyEnv(env, 'LOGFIRE_BASE_URL')
-    if (baseUrl === undefined || baseUrl === '') {
+    if (configuredBaseUrl === undefined || configuredBaseUrl === '') {
       throw new Error('advanced.baseUrl or LOGFIRE_BASE_URL is required when token is a function.')
     }
-    return removeTrailingSlash(baseUrl)
+    return removeTrailingSlash(configuredBaseUrl)
   }
   if (token === undefined || token === '') {
     return ''
   }
-  const configuredBaseUrl = passedUrl ?? readNonEmptyEnv(env, 'LOGFIRE_BASE_URL') ?? localCredentialsBaseUrl
-  if (configuredBaseUrl !== undefined && configuredBaseUrl !== '') {
-    return removeTrailingSlash(configuredBaseUrl)
+  const baseUrl = configuredBaseUrl ?? localCredentialsBaseUrl?.trim()
+  if (baseUrl !== undefined && baseUrl !== '') {
+    return removeTrailingSlash(baseUrl)
   }
   return logfireApi.resolveBaseUrl(env, undefined, token)
 }
@@ -616,8 +624,4 @@ function resolveProcessHooks(option: boolean | ProcessHooksOptions): Required<Pr
     uncaughtException: option.uncaughtException ?? true,
     unhandledRejection: option.unhandledRejection ?? true,
   }
-}
-
-function requiresRemoteVariables(options: VariablesConfigOptions): boolean {
-  return options !== undefined && options !== false && !('config' in options)
 }

@@ -144,7 +144,7 @@ describe('logfire config', () => {
   })
 
   it('reads LOGFIRE_API_KEY for remote variables', () => {
-    process.env['LOGFIRE_API_KEY'] = 'lf-env-api-key'
+    process.env['LOGFIRE_API_KEY'] = ' lf-env-api-key\n'
 
     configure({
       advanced: { baseUrl: 'https://example.com' },
@@ -157,6 +157,23 @@ describe('logfire config', () => {
     expect(logfireConfig.apiKey).toBe('lf-env-api-key')
     expect(logfireConfig.variables).toEqual({ polling: false, sse: false })
     expect(logfireConfig.variablesBaseUrl).toBe('https://example.com')
+  })
+
+  it('treats a blank LOGFIRE_API_KEY as missing for remote variables', () => {
+    process.env['LOGFIRE_API_KEY'] = '  '
+
+    expect(() => {
+      configure({ variables: {} })
+    }).toThrow('Remote variables require an API key. Set LOGFIRE_API_KEY or pass apiKey to configure().')
+  })
+
+  it.each(['  ', 'pylf_v1_us_env123'])('uses the provider API key and its region with LOGFIRE_API_KEY=%j', (envKey) => {
+    process.env['LOGFIRE_API_KEY'] = envKey
+
+    configure({ variables: { apiKey: ' pylf_v1_eu_option123 ', polling: false, sse: false } })
+
+    expect(logfireConfig.apiKey).toBe('pylf_v1_eu_option123')
+    expect(logfireConfig.variablesBaseUrl).toBe('https://logfire-eu.pydantic.dev')
   })
 
   it('stores local and disabled variables config explicitly', () => {
@@ -429,6 +446,22 @@ describe('logfire config', () => {
     }
   })
 
+  it('ignores blank minimum levels and deployment environments', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    vi.stubEnv('LOGFIRE_ENVIRONMENT', ' ')
+    process.env['LOGFIRE_MIN_LEVEL'] = ' '
+    try {
+      configure({ sendToLogfire: false })
+
+      expect(logfireConfig.minLevel).toBeUndefined()
+      expect(logfireConfig.deploymentEnvironment).toBeUndefined()
+      expect(warn).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllEnvs()
+      warn.mockRestore()
+    }
+  })
+
   it('supports a token provider without resolving it during configure', async () => {
     const tokenProvider = vi.fn<() => Promise<string>>().mockResolvedValue('Bearer user-token')
 
@@ -465,7 +498,7 @@ describe('logfire config', () => {
   })
 
   it('uses LOGFIRE_BASE_URL for a token provider', () => {
-    process.env['LOGFIRE_BASE_URL'] = 'https://proxy.example.com/'
+    process.env['LOGFIRE_BASE_URL'] = ' https://proxy.example.com/\n'
 
     configure({
       token: () => 'Bearer user-token',
@@ -505,7 +538,9 @@ describe('logfire config', () => {
     expect(logfireConfig.sendToLogfire).toBe(true)
     expect(logfireConfig.baseUrl).toBe('https://proxy.example.com')
 
-    configure({})
+    const emptyDir = mkdtempSync(join(tmpdir(), 'logfire-config-'))
+    tmpDirs.push(emptyDir)
+    configure({ dataDir: emptyDir })
 
     expect(logfireConfig.sendToLogfire).toBe(false)
   })
@@ -527,6 +562,24 @@ describe('logfire config', () => {
     expect(logfireConfig.authorizationHeaders).toEqual({ Authorization: 'local-token' })
   })
 
+  it('uses local credentials with a blank export setting and honors an explicit opt-out', () => {
+    const dataDir = makeCredentialsDir({
+      logfire_api_url: 'https://local.example.com/',
+      project_name: 'local-project',
+      project_url: 'https://example.com/project',
+      token: 'local-token',
+    })
+
+    process.env['LOGFIRE_SEND_TO_LOGFIRE'] = ''
+    configure({ dataDir })
+    expect(logfireConfig.sendToLogfire).toBe(true)
+    expect(logfireConfig.traceExporterUrl).toBe('https://local.example.com/v1/traces')
+
+    process.env['LOGFIRE_SEND_TO_LOGFIRE'] = 'false'
+    configure({ dataDir })
+    expect(logfireConfig.sendToLogfire).toBe(false)
+  })
+
   it('lets explicit and environment tokens override local credentials', () => {
     const dataDir = makeCredentialsDir({
       logfire_api_url: 'https://local.example.com',
@@ -541,7 +594,7 @@ describe('logfire config', () => {
     expect(logfireConfig.baseUrl).toBe('https://explicit.example.com')
 
     process.env['LOGFIRE_TOKEN'] = 'env-token'
-    process.env['LOGFIRE_BASE_URL'] = 'https://env.example.com'
+    process.env['LOGFIRE_BASE_URL'] = ' https://env.example.com/\n'
     configure({ dataDir })
 
     expect(logfireConfig.token).toBe('env-token')

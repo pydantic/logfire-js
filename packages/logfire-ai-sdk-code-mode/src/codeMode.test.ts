@@ -426,7 +426,7 @@ describe('setup', () => {
   })
 
   test('needs an API key when it creates the sandboxes itself', () => {
-    vi.stubEnv('LOGFIRE_API_KEY', '')
+    vi.stubEnv('LOGFIRE_API_KEY', ' ')
     expect(() => codeMode({ tools: {} })).toThrow(/Set the LOGFIRE_API_KEY environment variable, or pass `sandboxes`/u)
     vi.unstubAllEnvs()
   })

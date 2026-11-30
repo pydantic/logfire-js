@@ -57,6 +57,10 @@ logfire.configure({
 })
 ```
 
+Node.js selects the API key from `variables.apiKey`, then the top-level
+`apiKey` option, then `LOGFIRE_API_KEY`. It skips blank keys and uses the
+selected key to determine the region when you omit the base URL.
+
 Do not expose API keys in browser bundles. Browser apps should use local variables or resolve variables through a trusted backend.
 
 ## Composition And Templates

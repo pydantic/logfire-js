@@ -61,6 +61,7 @@ describe('User-Agent', () => {
     vi.resetModules()
 
     type InProcessConfigFn = (env: Record<string, string | undefined>) => {
+      environment?: string
       exporter: { headers: Record<string, string>; url: string; userAgent: string }
     }
 
@@ -80,12 +81,13 @@ describe('User-Agent', () => {
     instrumentInProcess({}, { service: { name: 'test-service' } })
 
     expect(capturedConfigFn).toBeDefined()
-    const config = capturedConfigFn?.({ LOGFIRE_TOKEN: 'test-token' })
+    const config = capturedConfigFn?.({ LOGFIRE_ENVIRONMENT: '  ', LOGFIRE_TOKEN: ' pylf_v1_eu_test\n' })
     expect(config?.exporter).toEqual({
-      headers: { Authorization: 'test-token' },
-      url: 'https://logfire-us.pydantic.dev/v1/traces',
+      headers: { Authorization: 'pylf_v1_eu_test' },
+      url: 'https://logfire-eu.pydantic.dev/v1/traces',
       userAgent: USER_AGENT,
     })
+    expect(config?.environment).toBeUndefined()
   })
 
   it('exportTailEventsToLogfire sends the two-product User-Agent header', async () => {
@@ -101,14 +103,21 @@ describe('User-Agent', () => {
     ])
 
     const events = [{ logs: [{ message: [{ resourceSpans: [] }] }] }]
-    await exportTailEventsToLogfire(events, { LOGFIRE_TOKEN: 'test-token' })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      expect(await exportTailEventsToLogfire(events, { LOGFIRE_TOKEN: ' ' })).toBeUndefined()
+      expect(warn).toHaveBeenCalledWith('No token provided, not sending payload to Logfire')
+    } finally {
+      warn.mockRestore()
+    }
+    await exportTailEventsToLogfire(events, { LOGFIRE_TOKEN: ' pylf_v1_eu_test\n' })
 
     expect(fetchMock).toHaveBeenCalledOnce()
-    expect(fetchMock.mock.lastCall?.[0]).toBe('https://logfire-us.pydantic.dev/v1/traces')
+    expect(fetchMock.mock.lastCall?.[0]).toBe('https://logfire-eu.pydantic.dev/v1/traces')
     expect(fetchMock.mock.lastCall?.[1]).toEqual({
       body: JSON.stringify({ resourceSpans: [] }),
       headers: {
-        Authorization: 'test-token',
+        Authorization: 'pylf_v1_eu_test',
         'Content-Type': 'application/json',
         'User-Agent': `${USER_AGENT} ${OTLP_EXPORTER_USER_AGENT}`,
       },

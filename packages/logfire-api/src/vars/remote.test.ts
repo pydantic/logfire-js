@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
-import { LogfireRemoteVariableProvider } from '.'
+import { configureVariables, getVariableProvider, LogfireRemoteVariableProvider, shutdownVariables } from '.'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -31,6 +31,22 @@ function requestUrl(input: RequestInfo | URL): string {
 function makeVariablesConfig(overrides: Record<string, unknown> = {}): unknown {
   return { variables: overrides }
 }
+
+it('uses a trimmed provider API key or falls back to the runtime key when blank', async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => Promise.resolve(Response.json({ variables: {} })))
+  const runtime = { apiKey: ' runtime-key ', baseUrl: 'https://example.com' }
+  try {
+    configureVariables({ apiKey: ' provider-key ', fetch, polling: false, sse: false }, runtime)
+    await getVariableProvider().getSerializedValue('example')
+    expect(new Headers(fetch.mock.lastCall?.[1]?.headers).get('authorization')).toBe('bearer provider-key')
+
+    configureVariables({ apiKey: ' ', fetch, polling: false, sse: false }, runtime)
+    await getVariableProvider().getSerializedValue('example')
+    expect(new Headers(fetch.mock.lastCall?.[1]?.headers).get('authorization')).toBe('bearer runtime-key')
+  } finally {
+    await shutdownVariables()
+  }
+})
 
 // ---------------------------------------------------------------------------
 // Test setup

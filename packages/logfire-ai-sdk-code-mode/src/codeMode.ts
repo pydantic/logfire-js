@@ -504,7 +504,7 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
         )
       }
     }
-    if (sandboxes === undefined && [undefined, ''].includes(process.env['LOGFIRE_API_KEY'])) {
+    if (sandboxes === undefined && [undefined, ''].includes(process.env['LOGFIRE_API_KEY']?.trim())) {
       throw new Error(
         'Agent sandboxes require a Logfire API key with the `project:execute_agent_sandboxes` scope. ' +
           'Set the LOGFIRE_API_KEY environment variable, or pass `sandboxes` to codeMode().'

@@ -1697,7 +1697,8 @@ export async function variablesPushTypes(
 
 export function configureVariables(options?: VariablesConfigOptions, runtime: ConfigureVariablesRuntimeOptions = {}): void {
   const oldProvider = runtimeState.provider
-  runtimeState.apiKey = runtime.apiKey
+  const runtimeApiKey = runtime.apiKey?.trim()
+  runtimeState.apiKey = runtimeApiKey === '' ? undefined : runtimeApiKey
   runtimeState.baseUrl = runtime.baseUrl
   runtimeState.resourceAttributes = runtime.resourceAttributes ?? {}
 
@@ -1731,8 +1732,9 @@ export function configureVariables(options?: VariablesConfigOptions, runtime: Co
   runtimeState.templateMismatchPolicy = remoteOptions?.templateMismatchPolicy ?? 'warn'
 
   if (remoteOptions !== undefined) {
-    const apiKey = remoteOptions.apiKey ?? runtime.apiKey
-    if (apiKey === undefined || apiKey === '') {
+    const remoteApiKey = remoteOptions.apiKey?.trim()
+    const apiKey = remoteApiKey !== undefined && remoteApiKey !== '' ? remoteApiKey : runtimeState.apiKey
+    if (apiKey === undefined) {
       throw new Error('Remote variables require an API key. Set LOGFIRE_API_KEY or pass apiKey to configure().')
     }
     runtimeState.provider = new LogfireRemoteVariableProvider({
