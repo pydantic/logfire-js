@@ -1,5 +1,14 @@
 # @pydantic/logfire-cf-workers
 
+## 2.3.4
+
+### Patch Changes
+
+- 63fa180: Trim Logfire credentials and endpoint overrides before choosing a region or sending a request. Treat blank API keys as missing, and use the effective managed-variable API key for both authorization and region selection. Skip blank Node.js minimum levels and Node.js and Worker deployment environment labels. In Node.js, empty OpAMP settings no longer trigger a Fleet configuration-change warning when their effective values stay the same.
+- Updated dependencies [63fa180]
+- Updated dependencies [63fa180]
+  - logfire@0.27.0
+
 ## 2.3.3
 
 ### Patch Changes
