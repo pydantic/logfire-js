@@ -327,6 +327,10 @@ let processRemoveListenerSpy: MockInstance<typeof process.removeListener>
 const processListenerRegistry = new Map<string | symbol, AnyProcessListener[]>()
 const originalOtelResourceAttributes = process.env['OTEL_RESOURCE_ATTRIBUTES']
 
+function processHooks(on: boolean, overrides: Partial<typeof logfireConfig.processHooks> = {}): typeof logfireConfig.processHooks {
+  return { beforeExit: on, sigterm: on, uncaughtException: on, unhandledRejection: on, ...overrides }
+}
+
 function getProcessListeners(event: string | symbol): AnyProcessListener[] {
   return processListenerRegistry.get(event) ?? []
 }
@@ -447,6 +451,7 @@ describe('sdk lifecycle helpers', () => {
       distributedTracing: true,
       instrumentations: [],
       metrics: undefined,
+      processHooks: processHooks(true),
       resourceAttributes: {},
       sampling: undefined,
       serviceName: undefined,
@@ -847,6 +852,85 @@ describe('sdk lifecycle helpers', () => {
     ])
   })
 
+  it('removes the listeners when a reconfigure turns processHooks off, and installs them when one turns it back on', async () => {
+    const events = (calls: unknown[][]): unknown[] => calls.map(([event]) => event)
+    const allEvents = ['beforeExit', 'SIGTERM', 'uncaughtExceptionMonitor', 'unhandledRejection']
+
+    start()
+    expect(events(processOnSpy.mock.calls)).toEqual(allEvents)
+
+    Object.assign(logfireConfig, { processHooks: processHooks(false) })
+    start()
+    await waitForBackgroundLifecycle()
+    expect(events(processRemoveListenerSpy.mock.calls)).toEqual(allEvents)
+    expect(allEvents.map((event) => process.listeners(event as NodeJS.Signals).length)).toEqual([0, 0, 0, 0])
+
+    Object.assign(logfireConfig, { processHooks: processHooks(true) })
+    start()
+    await waitForBackgroundLifecycle()
+    expect(events(processOnSpy.mock.calls)).toEqual([...allEvents, ...allEvents])
+    expect(allEvents.map((event) => process.listeners(event as NodeJS.Signals).length)).toEqual([1, 1, 1, 1])
+  })
+
+  it('installs only the process listeners the object form leaves on', () => {
+    Object.assign(logfireConfig, { processHooks: processHooks(true, { sigterm: false }) })
+    start()
+
+    expect(processOnSpy.mock.calls.map(([event]) => event)).toEqual(['beforeExit', 'uncaughtExceptionMonitor', 'unhandledRejection'])
+    expect(process.listeners('SIGTERM')).toEqual([])
+  })
+
+  it('removes only the listeners an earlier call installed, and applies the new flags on reconfigure', async () => {
+    const events = (calls: unknown[][]): unknown[] => calls.map(([event]) => event)
+    const allEvents = ['beforeExit', 'SIGTERM', 'uncaughtExceptionMonitor', 'unhandledRejection']
+
+    Object.assign(logfireConfig, { processHooks: processHooks(true, { sigterm: false }) })
+    start()
+    const firstSIGTERMListeners = process.listeners('SIGTERM').length
+
+    Object.assign(logfireConfig, { processHooks: processHooks(true, { unhandledRejection: false }) })
+    start()
+    await waitForBackgroundLifecycle()
+
+    expect(firstSIGTERMListeners).toBe(0)
+    expect(events(processRemoveListenerSpy.mock.calls)).toEqual(['beforeExit', 'uncaughtExceptionMonitor', 'unhandledRejection'])
+    expect(events(processOnSpy.mock.calls)).toEqual([
+      'beforeExit',
+      'uncaughtExceptionMonitor',
+      'unhandledRejection',
+      'beforeExit',
+      'SIGTERM',
+      'uncaughtExceptionMonitor',
+    ])
+    expect(allEvents.map((event) => process.listeners(event as NodeJS.Signals).length)).toEqual([1, 1, 1, 0])
+  })
+
+  it('installs no process listeners with processHooks off, on reconfigure too, and shutdown still flushes and releases', async () => {
+    Object.assign(logfireConfig, { processHooks: processHooks(false) })
+    start()
+    const first = mocks.nodeSdkInstances[0]
+    if (first === undefined) {
+      throw new Error('expected first NodeSDK mock instance')
+    }
+
+    start()
+    await waitForBackgroundLifecycle()
+    const second = mocks.nodeSdkInstances[1]
+    if (second === undefined) {
+      throw new Error('expected second NodeSDK mock instance')
+    }
+    expect(first.shutdownCalls).toBe(1)
+    const flushesBeforeShutdown = mocks.traceForceFlushCalls
+
+    await shutdown()
+
+    expect(processOnSpy).not.toHaveBeenCalled()
+    expect(processRemoveListenerSpy).not.toHaveBeenCalled()
+    expect(mocks.traceForceFlushCalls).toBe(flushesBeforeShutdown + 1)
+    expect(second.shutdownCalls).toBe(1)
+    expect(mocks.shutdownVariablesCalls).toBe(1)
+  })
+
   it('pending shutdown from a previous runtime cannot clear a new runtime', async () => {
     let resolvePreviousShutdown!: () => void
     mocks.queueShutdownPromise(
@@ -1009,7 +1093,7 @@ describe('sdk lifecycle helpers', () => {
     expect(processEmitSpy.mock.calls.some(([event]) => (event as unknown) === 'SIGTERM')).toBe(false)
   })
 
-  it('SIGTERM shuts down but does not re-emit when user SIGTERM listeners are present', async () => {
+  it('SIGTERM flushes without shutting down or re-emitting when user SIGTERM listeners are present', async () => {
     start()
     const instance = mocks.nodeSdkInstances[0]
     if (instance === undefined) {
@@ -1021,8 +1105,18 @@ describe('sdk lifecycle helpers', () => {
     logfireListener()
     await waitForBackgroundLifecycle()
 
-    expect(instance.shutdownCalls).toBe(1)
+    expect(mocks.traceForceFlushCalls).toBe(1)
+    expect(mocks.logForceFlushCalls).toBe(1)
+    expect(mocks.metricReaderForceFlushCalls).toBe(1)
+    expect(instance.shutdownCalls).toBe(0)
+    expect(mocks.shutdownVariablesCalls).toBe(0)
+    expect(getProcessListeners('SIGTERM')).toContain(logfireListener)
     expect(processKillSpy).not.toHaveBeenCalled()
+
+    getLatestProcessListener('beforeExit')()
+    await waitForBackgroundLifecycle()
+
+    expect(instance.shutdownCalls).toBe(1)
   })
 
   it('SIGTERM re-emits when Logfire was already removed and no user SIGTERM listener remains', async () => {

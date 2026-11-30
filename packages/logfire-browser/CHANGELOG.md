@@ -1,5 +1,33 @@
 # @pydantic/logfire-browser
 
+## 0.41.6
+
+### Patch Changes
+
+- Updated dependencies [c7e5fcc]
+  - logfire@0.26.5
+
+## 0.41.5
+
+### Patch Changes
+
+- Updated dependencies [4a5cc45]
+  - logfire@0.26.4
+
+## 0.41.4
+
+### Patch Changes
+
+- Updated dependencies [9b571d5]
+  - logfire@0.26.3
+
+## 0.41.3
+
+### Patch Changes
+
+- Updated dependencies [4848119]
+  - @pydantic/logfire-session-replay@0.14.0
+
 ## 0.41.2
 
 ### Patch Changes

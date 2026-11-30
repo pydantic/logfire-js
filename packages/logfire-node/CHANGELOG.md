@@ -1,5 +1,43 @@
 # logfire
 
+## 0.26.3
+
+### Patch Changes
+
+- Updated dependencies [c7e5fcc]
+  - logfire@0.26.5
+
+## 0.26.2
+
+### Patch Changes
+
+- 085fe3e: Keep mysql2 bound parameter values out of query text by default. `db.query.text` is not scrubbed, and the mysql2 instrumentation can format bound parameter values into it, so secrets passed as parameters could reach Logfire. The mysql2 instrumentation now runs with `maskStatement: true`, which leaves parameters as `?` and also masks quoted strings and numbers written into the SQL on a best-effort basis. Set `maskStatement: false` under `nodeAutoInstrumentations['@opentelemetry/instrumentation-mysql2']` to keep literals.
+
+## 0.26.1
+
+### Patch Changes
+
+- Updated dependencies [4a5cc45]
+  - logfire@0.26.4
+
+## 0.26.0
+
+### Minor Changes
+
+- 6e86b32: Let applications turn off single process listeners. `advanced.processHooks` now also takes an object with `beforeExit`, `sigterm`, `uncaughtException` and `unhandledRejection` keys, and a key that is left out stays on. For example, `{ sigterm: false }` lets the application's own `SIGTERM` handler drain work and export what it records, while Logfire keeps reporting uncaught exceptions and unhandled rejections. `true` and `false` keep their meaning.
+- 569d99e: Keep telemetry running while an application's `SIGTERM` handler drains work. When the application has its own `SIGTERM` listener, the SDK's listener now flushes instead of shutting the SDK down, so spans the handler records after waiting for timers or I/O are exported. The application owns shutdown: call `shutdown()` at the end of the handler before `process.exit()`, or let the event loop empty so `beforeExit` shuts the SDK down. When the SDK's listener is the only one, it still shuts down and re-emits the signal.
+
+## 0.25.0
+
+### Minor Changes
+
+- 9b571d5: Let applications own process shutdown. `configure()` installs listeners for `beforeExit`, `SIGTERM`, `uncaughtExceptionMonitor` and `unhandledRejection`. Its `SIGTERM` listener runs before a handler the application registers later and shuts the SDK down, so spans that handler recorded while it drained work, after waiting for timers or I/O, were lost, and its `unhandledRejection` listener kept Node from crashing. Set `advanced.processHooks: false` to install none of them; pass it on every `configure()` call. The application then calls `shutdown()` at the end of its own shutdown, and Node's default crash on an unhandled rejection applies. The default is unchanged.
+
+### Patch Changes
+
+- Updated dependencies [9b571d5]
+  - logfire@0.26.3
+
 ## 0.24.0
 
 ### Minor Changes

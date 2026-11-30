@@ -89,6 +89,27 @@ logfire.configure({
 })
 ```
 
+Logfire keeps SQL text in `db.query.text` unscrubbed, so the mysql2
+instrumentation runs with `maskStatement: true` by default. This keeps bound
+parameter values out of the span. The instrumentation also replaces quoted
+strings and numbers written into the SQL with `?`, but that masking is best
+effort: a quote inside a SQL comment or a string that spans lines can leave a
+literal in place, so pass secrets as parameters. The default applies even when
+you pass your own
+`nodeAutoInstrumentations` map. Set it to `false` to see literals, or pass a
+`maskStatementHook` for custom masking:
+
+```ts
+logfire.configure({
+  nodeAutoInstrumentations: {
+    '@opentelemetry/instrumentation-mysql2': { maskStatement: false },
+  },
+})
+```
+
+Instrumentation instances that you pass through `instrumentations` use their
+own configuration and do not get this default.
+
 ## Manual API
 
 The package re-exports `logfire`, so you can use the same import for setup and spans:
@@ -227,11 +248,18 @@ Logfire installs process hooks for `beforeExit`, `SIGTERM`,
 `uncaughtExceptionMonitor`, and `unhandledRejection`.
 
 On `beforeExit`, Logfire runs a bounded best-effort shutdown. On `SIGTERM`,
-Logfire also runs bounded best-effort shutdown. If Logfire's listener is the
-only `SIGTERM` listener, it then re-emits the signal with
-`process.kill(process.pid, 'SIGTERM')` so Node keeps signal-style termination.
-If your application installs its own `SIGTERM` handler, Logfire leaves process
-termination to that application-level lifecycle code.
+if Logfire's listener is the only `SIGTERM` listener, Logfire runs the same
+shutdown and then re-emits the signal with `process.kill(process.pid, 'SIGTERM')`
+so Node keeps signal-style termination.
+
+If your application installs its own `SIGTERM` handler, Logfire only flushes on
+`SIGTERM` and leaves shutdown and process termination to that handler. The SDK
+keeps running, so spans the handler records while it drains work are exported.
+End the handler with `await logfire.shutdown()`, after the last span it
+records. This matters most when the handler calls `process.exit()`: `beforeExit`
+does not run then, so spans recorded after the flush are otherwise lost. If the
+handler lets the event loop empty instead, `beforeExit` shuts Logfire down as a
+fallback.
 
 Logfire does not install a `SIGINT` handler and does not hook `process.on('exit',
 ...)`, because async telemetry flush cannot complete from the synchronous
@@ -242,6 +270,50 @@ changing Node's default crash behavior. Any telemetry flush scheduled from that
 hook is best-effort only. `unhandledRejection` observes, reports, and flushes on
 the current Logfire path; this SDK does not restore Node's default fatal
 unhandled-rejection behavior.
+
+To own process shutdown yourself, turn the hooks off:
+
+```ts
+logfire.configure({ advanced: { processHooks: false } })
+```
+
+With `processHooks: false`, `configure()` installs none of these listeners and
+removes the ones an earlier call installed. The option applies to each call:
+pass it every time you call `configure()`, because a call without it installs
+the listeners again. With the hooks off, the application must:
+
+- call `await logfire.shutdown()` at the end of its own shutdown, after the
+  last span it records. It flushes and releases everything as usual;
+- handle `SIGTERM`, and exit when its shutdown is done;
+- handle `unhandledRejection` if the process must keep running. Without that
+  handler, Node's default applies: an unhandled rejection crashes the process
+  with exit code 1, and Logfire does not report it;
+- report uncaught exceptions itself, if it wants them in Logfire.
+
+To turn off single listeners, pass an object instead. A key you leave out
+stays on. This keeps the exception reporting and turns off only the `SIGTERM`
+listener, so your own `SIGTERM` handler owns that shutdown:
+
+```ts
+logfire.configure({ advanced: { processHooks: { sigterm: false } } })
+```
+
+Each key you set to `false` hands one duty to the application:
+
+- `beforeExit: false`: call `await logfire.shutdown()` before the process
+  exits on its own, or pending spans are lost;
+- `sigterm: false`: handle `SIGTERM`, call `await logfire.shutdown()` after the
+  last span, and exit;
+- `uncaughtException: false`: report uncaught exceptions itself, if it wants
+  them in Logfire;
+- `unhandledRejection: false`: handle `unhandledRejection` if the process must
+  keep running. Node's default crashes the process with exit code 1. If the
+  `uncaughtException` listener is still on, Logfire records the rejection as an
+  uncaught error, but the process usually exits before that record is exported,
+  so do not rely on it reaching Logfire.
+
+Like `false`, the object applies to each call, so pass it every time you call
+`configure()`.
 
 ## Source Maps
 
