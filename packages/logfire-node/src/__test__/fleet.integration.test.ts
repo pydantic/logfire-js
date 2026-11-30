@@ -10,10 +10,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import type { FleetClient, FleetHook, FleetOptions } from '../fleet'
 
-import { fleetLoader } from '../fleet'
+import { fleetLoader, fleetTarget } from '../fleet'
 import { configure, info, shutdown } from '../index'
 
 const base = { metrics: false as const, sendToLogfire: false, serviceName: 'fleet-itest' }
+
+it('compares empty Fleet environment settings the same as unset settings', () => {
+  const env = {
+    OTEL_OPAMP_ENDPOINT: '',
+    OTEL_OPAMP_HEADERS: '',
+    OTEL_OPAMP_HEARTBEAT_INTERVAL: '',
+    OTEL_OPAMP_STATE_DIR: '',
+  }
+  expect(fleetTarget({}, env)).toBe(fleetTarget({}, {}))
+})
 
 /** The tracer provider the SDK registered behind the global proxy: `NoopTracerProvider` before it starts. */
 function registeredProvider(): string {

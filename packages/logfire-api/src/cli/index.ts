@@ -183,7 +183,8 @@ function buildGlobalOptions(
   // already reads it. Both flags are explicit, so either one wins over it. A blank value is
   // ignored rather than rejected: an unset-looking variable is not the user asking for anything,
   // whereas `--base-url=` is, and stays an error.
-  const selected = baseUrl ?? (region === undefined ? nonEmpty(env['LOGFIRE_BASE_URL']) : undefined)
+  const envUrl = env['LOGFIRE_BASE_URL']?.trim()
+  const selected = baseUrl ?? (region === undefined && envUrl !== '' ? envUrl : undefined)
   const resolvedBaseUrl = resolveSelectedBaseUrl(selected, region)
   const options: GlobalOptions = {}
   if (resolvedBaseUrl !== undefined) {
@@ -193,10 +194,6 @@ function buildGlobalOptions(
     options.region = region
   }
   return options
-}
-
-function nonEmpty(value: string | undefined): string | undefined {
-  return value === undefined || value.trim() === '' ? undefined : value
 }
 
 function assertNoRegionConflict(baseUrl: string | undefined, region: string | undefined, option: string): void {

@@ -58,8 +58,7 @@ describe('CLI entrypoint', () => {
     expect(await request(['whoami'], {})).toBe('https://logfire-us.pydantic.dev/v1/info')
     expect(await request(['--base-url=https://flag.example.com', 'whoami'], selfHosted)).toBe('https://flag.example.com/v1/info')
     expect(await request(['--region=eu', 'whoami'], selfHosted)).toBe('https://logfire-eu.pydantic.dev/v1/info')
-    // A trailing slash is normalized the same way `--base-url` is.
-    expect(await request(['whoami'], { LOGFIRE_BASE_URL: 'https://selfhosted.example.com/' })).toBe(
+    expect(await request(['whoami'], { LOGFIRE_BASE_URL: ' https://selfhosted.example.com/\n' })).toBe(
       'https://selfhosted.example.com/v1/info'
     )
     // Blank is not a request for anything, unlike `--base-url=`, which stays an error.

@@ -16,6 +16,7 @@ description: Environment variables used by the Logfire TypeScript SDK packages.
 | `LOGFIRE_SERVICE_NAME`        | Service name resource metadata.                                                                  |
 | `LOGFIRE_SERVICE_VERSION`     | Service version resource metadata.                                                               |
 | `LOGFIRE_ENVIRONMENT`         | Deployment environment resource metadata.                                                        |
+| `LOGFIRE_FLEET`               | Set to `true` to join Logfire Fleet using the `OTEL_OPAMP_*` variables.                          |
 | `LOGFIRE_CONSOLE`             | Set to `true` to also print spans to the console. Boolean-only.                                  |
 | `LOGFIRE_MIN_LEVEL`           | Minimum manual Logfire level to emit.                                                            |
 | `LOGFIRE_SEND_TO_LOGFIRE`     | Set sending behavior. `true`, `false`, or `if-token-present`.                                    |
@@ -30,15 +31,21 @@ description: Environment variables used by the Logfire TypeScript SDK packages.
 For service metadata, precedence is code configuration, then `LOGFIRE_*`, then
 `OTEL_*`.
 
+An empty or whitespace-only value for a `LOGFIRE_*` variable counts as unset.
+The SDK trims surrounding whitespace from write tokens, API keys, and base URLs.
+
 `LOGFIRE_MIN_LEVEL` accepts `trace`, `debug`, `info`, `notice`, `warning`,
 `error`, or `fatal`. Values are matched case-insensitively. Numeric strings are
 not accepted. Invalid values warn with `console.warn` and are ignored.
 
 `LOGFIRE_SEND_TO_LOGFIRE` accepts `true`, `false`, or `if-token-present`, which
-sends only when a token is present and is the default. All three are matched
-case-insensitively and surrounding whitespace is ignored. The Python SDK
-spellings `1`, `0`, `t`, and `f` are not recognised here: an empty or blank
-value disables sending, and any other unrecognised value enables it.
+sends only when a token is present and is the default. The Python SDK spellings
+`1`, `t`, `0`, and `f` work too. All of them are matched case-insensitively and
+surrounding whitespace is ignored. An empty or blank value counts as unset, so
+the default applies, and any other value makes `configure()` throw.
+If you used a blank value to disable export, set `LOGFIRE_SEND_TO_LOGFIRE=false`
+before upgrading. A blank setting now allows export when any write token is
+available, including one read from local project credentials.
 
 `LOGFIRE_CONSOLE=true` enables Node console output with the default console
 minimum level of `info`. Object-style console options such as
@@ -61,6 +68,8 @@ written by `npx logfire projects use/new` and are not read by browser code.
 | `LOGFIRE_BASE_URL`    | Override the Logfire API base URL.       |
 
 Store production values as Worker secrets.
+The Worker SDK trims its write token and base URL and skips blank deployment
+environment labels.
 
 ## Browser
 

@@ -42,6 +42,10 @@ test('treats a blank LOGFIRE_BASE_URL as unset', () => {
   expect(resolveBaseUrl({ LOGFIRE_BASE_URL: ' ' }, undefined, token)).toBe('https://logfire-eu.pydantic.dev')
 })
 
+test('trims LOGFIRE_BASE_URL before removing the trailing slash', () => {
+  expect(resolveBaseUrl({ LOGFIRE_BASE_URL: ' https://example.com/\n' }, undefined, 'token')).toBe('https://example.com')
+})
+
 test('rejects a LOGFIRE_SEND_TO_LOGFIRE value that is neither a boolean nor the sentinel', () => {
   const token = 'pylf_v1_us_token'
 
@@ -80,9 +84,9 @@ test('reads LOGFIRE_SEND_TO_LOGFIRE=false as disabled', () => {
   expect(resolveSendToLogfire({ LOGFIRE_SEND_TO_LOGFIRE: ' if-token-present ' }, undefined, undefined)).toBe(false)
   expect(resolveSendToLogfire({ LOGFIRE_SEND_TO_LOGFIRE: 'IF-TOKEN-PRESENT' }, undefined, token)).toBe(true)
 
-  // An empty or blank value is not a documented spelling and disables sending.
-  expect(resolveSendToLogfire({ LOGFIRE_SEND_TO_LOGFIRE: '' }, undefined, token)).toBe(false)
-  expect(resolveSendToLogfire({ LOGFIRE_SEND_TO_LOGFIRE: '   ' }, undefined, token)).toBe(false)
+  expect(resolveSendToLogfire({ LOGFIRE_SEND_TO_LOGFIRE: '' }, undefined, token)).toBe(true)
+  expect(resolveSendToLogfire({ LOGFIRE_SEND_TO_LOGFIRE: '   ' }, undefined, token)).toBe(true)
+  expect(resolveSendToLogfire({ LOGFIRE_SEND_TO_LOGFIRE: '' }, undefined, undefined)).toBe(false)
 
   // An explicit option still wins over the environment.
   expect(resolveSendToLogfire({ LOGFIRE_SEND_TO_LOGFIRE: 'false' }, true, token)).toBe(true)

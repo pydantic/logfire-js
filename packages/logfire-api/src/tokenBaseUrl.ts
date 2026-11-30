@@ -70,6 +70,6 @@ export function getBaseUrlFromToken(token: string | undefined): string {
 }
 
 export function resolveLogfireBaseUrl(env: Record<string, string | undefined>, passedUrl: string | undefined, token: string): string {
-  const envUrl = env['LOGFIRE_BASE_URL']
-  return removeTrailingSlash(passedUrl ?? (envUrl !== undefined && envUrl.trim() !== '' ? envUrl : undefined) ?? getBaseUrlFromToken(token))
+  const envUrl = env['LOGFIRE_BASE_URL']?.trim()
+  return removeTrailingSlash(passedUrl?.trim() ?? (envUrl === '' ? undefined : envUrl) ?? getBaseUrlFromToken(token))
 }
