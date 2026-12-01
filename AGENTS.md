@@ -86,7 +86,15 @@ Add a changeset when a package-visible change needs a release note or version bu
 pnpm run changeset-add
 ```
 
-Merging a PR that contains a changeset releases it: the CI release job commits the version bump straight to `main` and publishes to npm. There is no Version Packages PR, so check the bump type in the changeset before merging.
+Merging a PR that contains a changeset releases it: the CI release job commits the version bump straight to `main` and stages the new versions on npm. There is no Version Packages PR, so check the bump type in the changeset before merging.
+
+Releases use npm staged publishing (`stagedPublishing` in `.changeset/config.json`). A staged version is not installable until a maintainer with publish access approves it with 2FA:
+
+- On npmjs.com, open the Staged Packages tab, check each version, and approve it. Batch approval takes several packages with one 2FA prompt; wait until validation finishes, because approval stays disabled until then.
+- Or use the CLI with an interactive npm login (OIDC tokens cannot approve): `npm stage list <package>`, then `npm stage approve <stage-id>`.
+- Approve `logfire` before the packages that depend on it, so a dependent version never resolves to an unapproved one.
+- The release job pushes the git tags and creates the GitHub releases when it stages, before approval. If you reject a staged version with `npm stage reject <stage-id>`, the next release run stages the same version again, because npm still lacks it. To drop it for good, merge a fix with a new changeset, and delete the rejected version's tag and GitHub release.
+- A brand-new package still needs its first publish from a local machine (see the comment in `.github/workflows/main.yml`). `changeset publish` stages that too; approve it the same way, or run `changeset publish --no-stage` to publish it directly.
 
 ## Architecture Notes
 
