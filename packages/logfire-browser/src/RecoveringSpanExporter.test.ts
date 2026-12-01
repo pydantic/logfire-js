@@ -30,9 +30,11 @@ function createExporter(
         headers()
           .then((value) => {
             sentHeaders.push(value)
+            // eslint-disable-next-line promise/no-callback-in-promise -- the fake exporter holds the callback so the test decides when export finishes
             callbacks.push(callback)
           })
           .catch(() => {
+            // eslint-disable-next-line promise/no-callback-in-promise -- the exporter API reports results through this callback
             callback(failure)
           })
       }

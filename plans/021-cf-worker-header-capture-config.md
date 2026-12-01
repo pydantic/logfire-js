@@ -186,7 +186,7 @@ Semantics:
   Returning `true` captures that header.
 - Captured attributes use the normalized lower-case header name.
 - Captured values are arrays: `attrs["http.request.header.x-request-id"] =
-["abc"]`.
+  ["abc"]`.
 
 ### Tasks
 

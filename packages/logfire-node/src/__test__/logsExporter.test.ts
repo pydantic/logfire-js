@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
+import { ExportResultCode } from '@opentelemetry/core'
 import type { LogRecordExporter } from '@opentelemetry/sdk-logs'
 
-const EXPORT_SUCCESS = { code: 0 }
+const EXPORT_SUCCESS = { code: ExportResultCode.SUCCESS }
 
 function makeExporter(): LogRecordExporter {
   return {
