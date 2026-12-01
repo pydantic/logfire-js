@@ -1124,6 +1124,7 @@ describe('startRecording', () => {
       emit: () => calls.push('emit'),
     })
 
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-assignment -- rrweb's MouseInteractions enum lives in @rrweb/types, which this package does not depend on
     lastOptions().hooks?.mouseInteraction?.({ id: 1, type: 2, x: 0, y: 0 })
     emitFromRrweb({ type: EventType.IncrementalSnapshot, data: { source: IncrementalSource.MouseInteraction }, timestamp: 1 })
 
