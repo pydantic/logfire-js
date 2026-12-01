@@ -149,7 +149,7 @@ jobs:
       # Versions are committed straight to main instead of through a Version Packages PR,
       # so merging a PR with a changeset releases it. Pushes made with GITHUB_TOKEN start no
       # workflow runs, so this commit does not loop back into CI. It is pushed before
-      # publishing: if publishing then fails, the next run finds no changesets and publishes
+      # publishing: if publishing then fails, the next run finds no changesets and stages
       # whatever versions npm is missing.
       - name: Version packages
         if: steps.select-mode.outputs.mode == 'version'
@@ -165,6 +165,10 @@ jobs:
       # permission and the npm environment); no registry token is involved. A brand-new
       # package cannot use OIDC for its first publish (npm/cli#8544): publish it once
       # locally, configure its trusted publisher on npmjs.com, and CI takes over.
+      # `stagedPublishing` in .changeset/config.json makes this stage each version instead of
+      # publishing it; a maintainer approves it on npmjs.com with 2FA before it goes live.
+      # Changesets action v2 still pushes tags and creates GitHub releases at staging time,
+      # because it cannot tell a staged version from a published one (changesets/action#700).
       - name: Release
         id: changesets
         uses: changesets/action@v2
