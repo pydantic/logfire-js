@@ -978,7 +978,7 @@ describe('browser Web Vitals reporting', () => {
         landingRoute: () => landing.route,
         routeAt: (index) => (index === 0 ? landing.route : destination.route),
         pageByIndex: (index) => (index === 0 ? landing : destination),
-        pageThatAdded: () => undefined,
+        pageThatAdded: () => 1,
         traversedAt: () => undefined,
         handoffCount: () => 1,
         stop: () => undefined,

@@ -656,8 +656,16 @@ export function routeClockLcp(
   // document clock. So a miss reports a larger value, never a smaller one.
   const addedIndex = tracker.pageThatAdded(metric.attribution.lcpEntry?.element)
   const addedPage = addedIndex === undefined ? undefined : tracker.pageByIndex(addedIndex)
-  const owner =
-    addedIndex !== undefined && addedPage !== undefined && addedIndex < onScreen.index ? { index: addedIndex, page: addedPage } : onScreen
+  const landingPage = tracker.pageByIndex(0)
+  let owner = onScreen
+  if (addedIndex === undefined || addedPage === undefined) {
+    if (landingPage === undefined) {
+      return undefined
+    }
+    owner = { index: 0, page: landingPage }
+  } else if (addedIndex < onScreen.index) {
+    owner = { index: addedIndex, page: addedPage }
+  }
   const attributes: Attributes = { 'web_vital.lcp.handed_off': true }
   const remove: string[] = []
   if (owner.index === 0) {

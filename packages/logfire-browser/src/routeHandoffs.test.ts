@@ -138,11 +138,18 @@ function lcpMetric(paintTime: number | undefined, extra: Partial<{ value: number
     value: extra.value ?? paintTime ?? 0,
     ...(extra.navigationType === undefined ? {} : { navigationType: extra.navigationType }),
     attribution: {
-      ...(paintTime === undefined ? {} : { lcpEntry: { startTime: paintTime } }),
+      // The element is added now, so the page on screen at the call added it.
+      ...(paintTime === undefined ? {} : { lcpEntry: { startTime: paintTime, element: addedElement() } }),
       resourceLoadDuration: 300,
       elementRenderDelay: 3000,
     },
   }
+}
+
+function addedElement(): Element {
+  const element = document.createElement('div')
+  document.body.append(element)
+  return element
 }
 
 function lcpOf(element: Element | null, paintTime: number) {
@@ -531,10 +538,23 @@ describe('route clock LCP ownership by the page that added the element', () => {
     const harness = createHarness()
     harness.navigate('/projects/1', 600)
     harness.settle()
+    const destination = addedElement()
     harness.traverseAt(1000)
 
-    expect(routeClockLcp(lcpMetric(1500), started(harness.tracker), harness.sessionManager)).toBeUndefined()
-    expect(routeClockLcp(lcpMetric(900), started(harness.tracker), harness.sessionManager)?.attributes['web_vital.value']).toBe(300)
+    expect(routeClockLcp(lcpOf(destination, 1500), started(harness.tracker), harness.sessionManager)).toBeUndefined()
+    expect(routeClockLcp(lcpOf(destination, 900), started(harness.tracker), harness.sessionManager)?.attributes['web_vital.value']).toBe(
+      300
+    )
+  })
+
+  it('keeps the document clock when the tracker does not know who added the element', () => {
+    const harness = createHarness()
+    harness.navigate('/projects/1', 600)
+    harness.settle()
+    const metric = lcpMetric(900)
+    const unknown = { ...metric, attribution: { ...metric.attribution, lcpEntry: { startTime: 900 } } }
+
+    expect(routeClockLcp(unknown, started(harness.tracker), harness.sessionManager)?.attributes['web_vital.value']).toBeUndefined()
   })
 
   it('lets a hidden first configure claim the document', () => {
