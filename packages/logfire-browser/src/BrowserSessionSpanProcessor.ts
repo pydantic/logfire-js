@@ -5,6 +5,8 @@ import type { ReadableSpan, Span, SpanProcessor } from '@opentelemetry/sdk-trace
 import type { BrowserSessionManager, BrowserSessionState } from './browserSession'
 import type { BrowserSessionReplayState } from './sessionReplay'
 
+import { ROUTE_HANDOFF_SPAN_NAME } from './routeHandoffs'
+
 const ATTR_SESSION_ID = 'session.id'
 const ATTR_SESSION_REPLAY_ACTIVE = 'logfire.session_replay.active'
 const ATTR_SESSION_REPLAY_MODE = 'logfire.session_replay.mode'
@@ -140,7 +142,11 @@ export class BrowserSessionSpanProcessor implements SpanProcessor {
 
     // Web Vital callbacks can run after a later navigation. Their reporter
     // applies the metric's navigation URL instead of callback-time page state.
-    if (span.instrumentationScope.name === WEB_VITALS_TRACER_NAME && span.name.startsWith('web_vital.')) {
+    // A route handoff describes the page that handed off, which is no longer the current page.
+    if (
+      span.instrumentationScope.name === WEB_VITALS_TRACER_NAME &&
+      (span.name.startsWith('web_vital.') || span.name === ROUTE_HANDOFF_SPAN_NAME)
+    ) {
       return
     }
 

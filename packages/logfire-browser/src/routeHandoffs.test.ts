@@ -1,5 +1,6 @@
+/** @vitest-environment jsdom */
 import type { Tracer } from '@opentelemetry/api'
-import { describe, expect, it } from 'vite-plus/test'
+import { describe, expect, it, vi } from 'vite-plus/test'
 
 import type { BrowserSessionManager } from './browserSession'
 import type { RouteHandoffEnvironment, RouteHandoffTracker } from './routeHandoffs'
@@ -19,12 +20,16 @@ interface RecordedSpan {
   attributes: Record<string, unknown>
 }
 
-function createHarness(options: { startsHidden?: boolean; activationStart?: number; startUrl?: string } = {}) {
+function createHarness(
+  options: { startsHidden?: boolean; activationStart?: number; startUrl?: string; prerendered?: boolean; documentInput?: boolean } = {}
+) {
   let currentUrl = new URL(`https://app.example${options.startUrl ?? '/auth/callback?code=secret&state=secret'}`)
   let time = 0
   const deferred: (() => void)[] = []
   let notifyNavigation: (() => void) | undefined
   let notifyEnd: (() => void) | undefined
+  let activate: (() => void) | undefined
+  let activationStart = options.prerendered === true ? 0 : (options.activationStart ?? 0)
   const spans: RecordedSpan[] = []
   const sessionManager = {
     getRouteName: (url?: URL) => (url === undefined ? undefined : ROUTES[url.pathname]),
@@ -44,7 +49,7 @@ function createHarness(options: { startsHidden?: boolean; activationStart?: numb
       }
     },
   } as unknown as Tracer
-  const environment: RouteHandoffEnvironment = {
+  const environment: Partial<RouteHandoffEnvironment> = {
     now: () => time,
     getUrl: () => currentUrl,
     subscribeNavigation(onNavigate) {
@@ -53,17 +58,29 @@ function createHarness(options: { startsHidden?: boolean; activationStart?: numb
         notifyNavigation = undefined
       }
     },
-    subscribeEnd(onEnd) {
+    activationStart: () => activationStart,
+    startsHidden: () => options.startsHidden ?? false,
+    whenActivated(onActivated) {
+      if (options.prerendered !== true) {
+        onActivated()
+        return () => undefined
+      }
+      activate = onActivated
+      return () => {
+        activate = undefined
+      }
+    },
+    defer: (callback) => {
+      deferred.push(callback)
+    },
+  }
+  if (options.documentInput !== true) {
+    environment.subscribeEnd = (onEnd) => {
       notifyEnd = onEnd
       return () => {
         notifyEnd = undefined
       }
-    },
-    activationStart: () => options.activationStart ?? 0,
-    startsHidden: () => options.startsHidden ?? false,
-    defer: (callback) => {
-      deferred.push(callback)
-    },
+    }
   }
   const tracker = startRouteHandoffs({ sessionManager, tracer, environment })
   return {
@@ -82,6 +99,11 @@ function createHarness(options: { startsHidden?: boolean; activationStart?: numb
     },
     endDocument() {
       notifyEnd?.()
+    },
+    activate(at: number) {
+      time = at
+      activationStart = options.activationStart ?? at
+      activate?.()
     },
     get listening() {
       return notifyNavigation !== undefined
@@ -187,6 +209,53 @@ describe('route handoffs', () => {
     harness.settle()
 
     expect(harness.spans.map((span) => span.attributes['route_handoff.duration'])).toEqual([700])
+  })
+
+  it('resolves a pending redirect at the first input, before the input can navigate', () => {
+    const harness = createHarness()
+    harness.navigate('/projects/1', 700)
+    harness.endDocument()
+    harness.navigate('/settings', 900)
+    harness.settle()
+
+    expect(harness.spans.map((span) => span.attributes['route_handoff.to_route'])).toEqual(['/projects/:id'])
+  })
+
+  it('starts a prerendered document at activation and ignores redirects before it', () => {
+    const harness = createHarness({ prerendered: true, activationStart: 5000 })
+    harness.navigate('/', 1000)
+    harness.settle()
+
+    expect(started(harness.tracker).handoffCount()).toBe(0)
+    expect(harness.listening).toBe(false)
+
+    harness.activate(5000)
+    harness.navigate('/projects/1', 5600)
+    harness.settle()
+
+    expect(harness.spans.map((span) => [span.attributes['logfire.page.route'], span.attributes['route_handoff.duration']])).toEqual([
+      ['/', 600],
+    ])
+  })
+
+  it('keeps tracking after a synthetic click and stops at a trusted one', () => {
+    const addEventListener = vi.spyOn(window, 'addEventListener')
+    const harness = createHarness({ documentInput: true })
+    const clickListener = addEventListener.mock.calls.find(([type]) => type === 'click')?.[1]
+    addEventListener.mockRestore()
+
+    window.dispatchEvent(new MouseEvent('click'))
+    expect(harness.listening).toBe(true)
+
+    // jsdom cannot create a trusted event, so only the trust flag is doubled.
+    const trusted = new Proxy(new MouseEvent('click'), {
+      get: (target, key) => (key === 'isTrusted' ? true : (Reflect.get(target, key, target) as unknown)),
+    })
+    if (typeof clickListener !== 'function') {
+      throw new Error('expected a click listener')
+    }
+    clickListener.call(window, trusted)
+    expect(harness.listening).toBe(false)
   })
 
   it('measures the landing page from activation for a prerendered document', () => {

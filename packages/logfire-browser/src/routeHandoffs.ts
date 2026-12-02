@@ -45,6 +45,8 @@ export interface RouteHandoffEnvironment {
   subscribeEnd: (onEnd: () => void) => () => void
   activationStart: () => number
   startsHidden: () => boolean
+  /** Calls `onActivated` once the document is active, at once for a document that is not prerendered. Returns a function that cancels it. */
+  whenActivated: (onActivated: () => void) => () => void
   defer: (callback: () => void) => void
 }
 
@@ -82,9 +84,24 @@ function readStartsHidden(): boolean {
   return doc.visibilityState === 'hidden' && doc.prerendering !== true
 }
 
-// web-vitals stops observing LCP at the first `keydown` or `click`, and when the page is hidden.
-// A route change before that point is the application's own redirect. A route change after it
-// follows the user, and `reportSoftNavs` owns those navigations.
+function whenDocumentActivated(onActivated: () => void): () => void {
+  const doc = (globalThis as { document?: Document & { prerendering?: boolean } }).document
+  if (doc?.prerendering !== true) {
+    onActivated()
+    return () => undefined
+  }
+  const listener = () => {
+    onActivated()
+  }
+  doc.addEventListener('prerenderingchange', listener, { capture: true, once: true })
+  return () => {
+    doc.removeEventListener('prerenderingchange', listener, true)
+  }
+}
+
+// web-vitals stops observing LCP at the first trusted `keydown` or `click`, and when the page is
+// hidden. A route change before that point is the application's own redirect. A route change after
+// it follows the user, and `reportSoftNavs` owns those navigations.
 function subscribeDocumentEnd(onEnd: () => void): () => void {
   const target = globalThis as unknown as Partial<Pick<Window, 'addEventListener' | 'removeEventListener'>>
   const doc = (globalThis as { document?: Document }).document
@@ -95,18 +112,24 @@ function subscribeDocumentEnd(onEnd: () => void): () => void {
     stop()
     onEnd()
   }
+  // A synthetic `element.click()` from application code does not end LCP observation in web-vitals.
+  const onInput = (event: Event) => {
+    if (event.isTrusted) {
+      end()
+    }
+  }
   const onVisibilityChange = () => {
     if (doc.visibilityState === 'hidden') {
       end()
     }
   }
   const stop = () => {
-    target.removeEventListener?.('keydown', end, true)
-    target.removeEventListener?.('click', end, true)
+    target.removeEventListener?.('keydown', onInput, true)
+    target.removeEventListener?.('click', onInput, true)
     doc.removeEventListener('visibilitychange', onVisibilityChange, true)
   }
-  target.addEventListener('keydown', end, true)
-  target.addEventListener('click', end, true)
+  target.addEventListener('keydown', onInput, true)
+  target.addEventListener('click', onInput, true)
   doc.addEventListener('visibilitychange', onVisibilityChange, true)
   return stop
 }
@@ -119,6 +142,7 @@ function defaultEnvironment(): RouteHandoffEnvironment {
     subscribeEnd: subscribeDocumentEnd,
     activationStart: readActivationStart,
     startsHidden: readStartsHidden,
+    whenActivated: whenDocumentActivated,
     defer: (callback) => {
       setTimeout(callback, 0)
     },
@@ -163,16 +187,18 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
     return undefined
   }
 
-  const landingUrl = environment.getUrl()
-  const pages: HandoffPage[] = [
-    { route: sessionManager.getRouteName(landingUrl), url: landingUrl, startedAt: environment.activationStart() },
-  ]
+  // A prerendered document starts tracking at activation. The user did not see a redirect during
+  // prerendering, and web-vitals measures LCP from activation.
+  const pages: HandoffPage[] = []
   let ended = false
   let pendingAt: number | undefined
+  let stopActivation: (() => void) | undefined
   let stopNavigation: (() => void) | undefined
   let stopEnd: (() => void) | undefined
 
   const stopListening = () => {
+    stopActivation?.()
+    stopActivation = undefined
     stopNavigation?.()
     stopNavigation = undefined
     stopEnd?.()
@@ -222,7 +248,12 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
     reportHandoff(previous, pages.length - 2, next)
   }
 
-  try {
+  const start = () => {
+    if (ended) {
+      return
+    }
+    const landingUrl = environment.getUrl()
+    pages.push({ route: sessionManager.getRouteName(landingUrl), url: landingUrl, startedAt: environment.activationStart() })
     stopNavigation = environment.subscribeNavigation(() => {
       if (ended) {
         return
@@ -235,6 +266,22 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
     stopEnd = environment.subscribeEnd(() => {
       ended = true
       stopListening()
+      // The input handlers of the application run after this capture listener and can navigate.
+      // So a redirect that started before the input resolves now, before its URL can change.
+      resolvePending()
+    })
+  }
+
+  try {
+    stopActivation = environment.whenActivated(() => {
+      stopActivation = undefined
+      try {
+        start()
+      } catch (error) {
+        ended = true
+        stopListening()
+        diag.error('logfire-browser: failed to observe route handoffs', error)
+      }
     })
   } catch (error) {
     stopListening()
@@ -256,7 +303,7 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
       return pages[0]?.route
     },
     handoffCount() {
-      return pages.length - 1
+      return Math.max(pages.length - 1, 0)
     },
     stop() {
       ended = true

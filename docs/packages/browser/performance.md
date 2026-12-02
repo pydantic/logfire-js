@@ -292,7 +292,9 @@ happens:
   position in a redirect chain, 0 for the landing route.
 
 A URL change that keeps the route, such as a query-string update, is not a
-handoff. A route change after the first input follows the user, and
+handoff. A redirect while the browser prerenders the document is not a
+handoff either, because the user does not see it. A synthetic `click()` from
+application code does not end the handoff period. A route change after the first input follows the user, and
 `reportSoftNavs` reports those navigations.
 
 When the winning LCP paint belongs to a later route, the `web_vital.lcp` span
