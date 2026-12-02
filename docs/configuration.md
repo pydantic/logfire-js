@@ -57,7 +57,7 @@ For local Node.js development, you can also let the CLI write project credential
 
 ```bash
 npx logfire --region us auth
-npx logfire init use --name my-project --permission send
+npx logfire init use --name my-project
 ```
 
 `@pydantic/logfire-node` reads `.logfire/logfire_credentials.json` when no explicit `token` and no `LOGFIRE_TOKEN` are set. Token precedence in Node.js is:

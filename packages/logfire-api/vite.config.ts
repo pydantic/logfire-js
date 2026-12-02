@@ -10,7 +10,7 @@ const config: ReturnType<typeof defineConfig> = defineConfig({
     define: defines,
     dts: true,
     deps: {
-      neverBundle: [/^@opentelemetry/u, /^logfire-cli(?:\/|$)/u, /^node:/u, 'handlebars', 'js-yaml', 'p-retry', 'zod'],
+      neverBundle: [/^@opentelemetry/u, /^node:/u, 'handlebars', 'js-yaml', 'p-retry', 'zod'],
     },
     entry: {
       cli: 'src/cli/index.ts',
