@@ -258,6 +258,52 @@ describe('route handoffs', () => {
     expect(harness.listening).toBe(false)
   })
 
+  it('discards a pending redirect on an explicit stop', () => {
+    const harness = createHarness()
+    harness.navigate('/projects/1', 700)
+    started(harness.tracker).stop()
+    harness.navigate('/settings', 900)
+    harness.settle()
+
+    expect(harness.spans).toEqual([])
+  })
+
+  it('reports a hash redirect, and resolves a pending redirect when the page becomes hidden', () => {
+    window.history.replaceState({}, '', '/#/callback')
+    const routes: Record<string, string> = { '#/callback': '/callback', '#/home': '/home' }
+    const spans: RecordedSpan[] = []
+    const tracker = startRouteHandoffs({
+      sessionManager: {
+        getRouteName: (url?: URL) => (url === undefined ? undefined : routes[url.hash]),
+        getUrlAttributes: (url: URL) => ({ full: `${url.origin}${url.pathname}`, path: url.pathname }),
+      } as unknown as BrowserSessionManager,
+      tracer: {
+        startSpan(name: string) {
+          const span: RecordedSpan = { name, attributes: {} }
+          spans.push(span)
+          return {
+            setAttributes: (attributes: Record<string, unknown>) => Object.assign(span.attributes, attributes),
+            end: () => undefined,
+          }
+        },
+      } as unknown as Tracer,
+      environment: { defer: () => undefined },
+    })
+    try {
+      window.dispatchEvent(new HashChangeEvent('hashchange'))
+      window.history.replaceState({}, '', '/#/home')
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+      document.dispatchEvent(new Event('visibilitychange', { bubbles: true }))
+    } finally {
+      Reflect.deleteProperty(document, 'visibilityState')
+      tracker?.stop()
+    }
+
+    expect(spans.map((span) => [span.attributes['logfire.page.route'], span.attributes['route_handoff.to_route']])).toEqual([
+      ['/callback', '/home'],
+    ])
+  })
+
   it('measures the landing page from activation for a prerendered document', () => {
     const harness = createHarness({ activationStart: 5000 })
     harness.navigate('/projects/1', 5600)
@@ -322,9 +368,24 @@ describe('route clock LCP', () => {
     harness.settle()
 
     expect(routeClockLcp(lcpMetric(1200), started(harness.tracker), harness.sessionManager)).toEqual({
-      attributes: { 'web_vital.lcp.handed_off': true },
+      attributes: {
+        'web_vital.lcp.handed_off': true,
+        'logfire.page.route': '/auth/callback',
+        'logfire.page.url.full': 'https://app.example/auth/callback',
+        'logfire.page.url.path': '/auth/callback',
+      },
       remove: [],
     })
+  })
+
+  it('names the landing page the tracker saw, which can follow a redirect during prerendering', () => {
+    const harness = createHarness({ prerendered: true })
+    harness.navigate('/', 1000)
+    harness.activate(5000)
+    harness.navigate('/projects/1', 5600)
+    harness.settle()
+
+    expect(routeClockLcp(lcpMetric(5300), started(harness.tracker), harness.sessionManager)?.attributes['logfire.page.route']).toBe('/')
   })
 
   it('leaves a report unchanged when no handoff happened', () => {

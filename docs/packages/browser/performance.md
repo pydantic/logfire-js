@@ -313,7 +313,8 @@ describes that route:
 
 Every LCP span of a document that handed off carries
 `web_vital.lcp.handed_off: true`. When the landing route painted the winning
-element before it handed off, the span keeps the browser's value and route.
+element before it handed off, the span keeps the browser's value and
+describes the landing route.
 If the paint time is unknown, the span stays as it is. Web Vitals metrics
 always record the browser's value. A document that starts hidden gets no
 handoff spans, because the browser reports no LCP for it.

@@ -126,19 +126,42 @@ function subscribeDocumentEnd(onEnd: () => void): () => void {
   const stop = () => {
     target.removeEventListener?.('keydown', onInput, true)
     target.removeEventListener?.('click', onInput, true)
-    doc.removeEventListener('visibilitychange', onVisibilityChange, true)
+    target.removeEventListener?.('visibilitychange', onVisibilityChange, true)
   }
   target.addEventListener('keydown', onInput, true)
   target.addEventListener('click', onInput, true)
-  doc.addEventListener('visibilitychange', onVisibilityChange, true)
+  // web-vitals reports LCP from a window capture listener when the page is hidden. This listener is
+  // on the window too, and the SDK adds it before the lazy web-vitals import, so it runs first.
+  target.addEventListener('visibilitychange', onVisibilityChange, true)
   return stop
+}
+
+// Without the Navigation API, the shared observer sees only `pushState` and `replaceState`. A hash
+// router can redirect through `location.hash`, so the tracker also listens for hash and history
+// events. A duplicate notification in the same task is harmless, because one is pending at a time.
+function subscribeRouteNavigations(onNavigate: () => void): () => void {
+  const stopHistory = observeFrustrationNavigations(onNavigate)
+  const target = globalThis as unknown as Partial<Pick<Window, 'addEventListener' | 'removeEventListener'>>
+  if (target.addEventListener === undefined || target.removeEventListener === undefined) {
+    return stopHistory
+  }
+  const listener = () => {
+    onNavigate()
+  }
+  target.addEventListener('hashchange', listener)
+  target.addEventListener('popstate', listener)
+  return () => {
+    stopHistory()
+    target.removeEventListener?.('hashchange', listener)
+    target.removeEventListener?.('popstate', listener)
+  }
 }
 
 function defaultEnvironment(): RouteHandoffEnvironment {
   return {
     now: () => globalThis.performance.now(),
     getUrl: readCurrentUrl,
-    subscribeNavigation: observeFrustrationNavigations,
+    subscribeNavigation: subscribeRouteNavigations,
     subscribeEnd: subscribeDocumentEnd,
     activationStart: readActivationStart,
     startsHidden: readStartsHidden,
@@ -307,6 +330,8 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
     },
     stop() {
       ended = true
+      // An explicit stop discards a pending redirect. Its URL can change before the deferred read.
+      pendingAt = undefined
       stopListening()
     },
   }
@@ -356,10 +381,13 @@ export function routeClockLcp(
     return undefined
   }
   const attributes: Attributes = { 'web_vital.lcp.handed_off': true }
+  const remove: string[] = []
   if (owner.index === 0) {
     // The landing page painted its own largest content before it handed off. The report keeps the
     // document clock, and the marker lets a consumer rank the page by its handoff time instead.
-    return { attributes, remove: [] }
+    // The landing page can differ from the document URL after a redirect during prerendering.
+    applyOwnerPage(attributes, remove, owner.page, sessionManager)
+    return { attributes, remove }
   }
 
   const value = Math.max(paintTime - owner.page.startedAt, 0)
@@ -376,21 +404,31 @@ export function routeClockLcp(
   setOwn(attributes, 'web_vital.lcp.resource_load_duration', loadDuration)
   setOwn(attributes, 'web_vital.lcp.element_render_delay', renderDelay)
   setOwn(attributes, 'web_vital.lcp.page_index', owner.index)
-  const remove = ['web_vital.delta', 'web_vital.lcp.time_to_first_byte', ATTR_LOGFIRE_PAGE_ROUTE]
-  if (owner.page.route !== undefined) {
-    setOwn(attributes, ATTR_LOGFIRE_PAGE_ROUTE, owner.page.route)
-    remove.pop()
-  }
+  remove.push('web_vital.delta', 'web_vital.lcp.time_to_first_byte')
   const landingRoute = tracker.landingRoute()
   if (landingRoute !== undefined) {
     setOwn(attributes, 'web_vital.lcp.landing_route', landingRoute)
   }
-  const urlAttributes = pageUrlAttributes(sessionManager, owner.page.url)
+  applyOwnerPage(attributes, remove, owner.page, sessionManager)
+  return { attributes, remove }
+}
+
+function applyOwnerPage(
+  attributes: Attributes,
+  remove: string[],
+  page: HandoffPage,
+  sessionManager: BrowserSessionManager | undefined
+): void {
+  if (page.route === undefined) {
+    remove.push(ATTR_LOGFIRE_PAGE_ROUTE)
+  } else {
+    setOwn(attributes, ATTR_LOGFIRE_PAGE_ROUTE, page.route)
+  }
+  const urlAttributes = pageUrlAttributes(sessionManager, page.url)
   for (const [key, attributeValue] of Object.entries(urlAttributes)) {
     setOwn(attributes, key, attributeValue)
   }
   if (urlAttributes[ATTR_LOGFIRE_PAGE_URL_FULL] === undefined) {
     remove.push(ATTR_LOGFIRE_PAGE_URL_FULL, ATTR_LOGFIRE_PAGE_URL_PATH)
   }
-  return { attributes, remove }
 }
