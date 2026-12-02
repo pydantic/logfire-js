@@ -1,6 +1,6 @@
 /* eslint-disable typescript/no-unsafe-argument, typescript/no-unsafe-assignment, typescript/no-unsafe-call, typescript/no-unsafe-member-access, typescript/no-unsafe-return, typescript/strict-boolean-expressions */
 const scenario = process.argv[2]
-assert(scenario === 'enabled' || scenario === 'disabled', 'usage: verify.mjs enabled|disabled')
+assert(['enabled', 'disabled', 'landing'].includes(scenario), 'usage: verify.mjs enabled|disabled|landing')
 
 const response = await fetch('http://127.0.0.1:4196/receipts')
 assert(response.ok, `receipt request failed: ${String(response.status)}`)
@@ -42,6 +42,16 @@ if (scenario === 'enabled') {
     `LCP sub-parts ${parts.join(', ')} do not add up to ${String(value)}`
   )
   assert(lcp['web_vital.lcp.time_to_first_byte'] === undefined, 'route-clock LCP kept the document TTFB')
+} else if (scenario === 'landing') {
+  // The callback page added the winning element, so the LCP keeps the document clock and route.
+  assert(handoffs.length === 1, `expected one route_handoff span, got ${String(handoffs.length)}`)
+  assert(lcp['web_vital.lcp.handed_off'] === true, 'the LCP span lacks the handoff marker')
+  assert(lcp['web_vital.lcp.clock'] === undefined, 'a landing element moved the LCP to the route clock')
+  assert(lcp['logfire.page.route'] === '/auth/callback', `landing LCP route is ${String(lcp['logfire.page.route'])}`)
+  assert(
+    Number(lcp['web_vital.value']) >= Number(handoffs[0]['route_handoff.duration']),
+    'the landing element painted before the handoff, so the scenario does not test ownership'
+  )
 } else {
   assert(state.routeClock === false, 'disabled fixture enabled the route clock')
   assert(handoffs.length === 0, 'disabled fixture exported a route_handoff span')

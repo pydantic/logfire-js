@@ -14,7 +14,11 @@ declare global {
 }
 
 const routes: Record<string, string> = { '/auth/callback': '/auth/callback', '/projects/1': '/projects/:id' }
-const routeClock = new URL(location.href).searchParams.get('enabled') !== 'false'
+const params = new URL(location.href).searchParams
+const routeClock = params.get('enabled') !== 'false'
+// In the landing mode, the callback page adds its largest element in the task that redirects, so
+// the element paints after the handoff.
+const landingElement = params.get('mode') === 'landing'
 const state: AcceptanceState = { phase: 'starting', routeClock, userAgent: navigator.userAgent }
 window.logfireRouteClockWebVitalsState = state
 
@@ -39,14 +43,23 @@ async function run(): Promise<void> {
   state.phase = 'exchanging'
   updateStatus()
   await delay(600)
+  if (landingElement) {
+    const splash = document.createElement('p')
+    splash.textContent = 'Signing in '.repeat(400)
+    content.replaceChildren(splash)
+  }
   history.replaceState({}, '', '/projects/1')
-  // The destination loads its own data before it paints content that is larger than the callback page.
+  // The destination loads its own data before it paints content.
   await delay(300)
   const heading = document.createElement('h1')
   heading.textContent = 'Project 1'
-  const body = document.createElement('p')
-  body.textContent = 'Live records '.repeat(400)
-  content.replaceChildren(heading, body)
+  if (landingElement) {
+    content.appendChild(heading)
+  } else {
+    const body = document.createElement('p')
+    body.textContent = 'Live records '.repeat(400)
+    content.replaceChildren(heading, body)
+  }
   state.phase = 'ready'
   updateStatus()
 

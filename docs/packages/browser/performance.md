@@ -323,9 +323,11 @@ The route clock has these limits:
 
 - A page without a route name is compared by origin and path. A hash change
   is not a new page for it, so a hash router needs `getRouteName`.
-- The route on screen when the winning element painted owns the LCP. An
-  element that the landing route added but that painted after the handoff
-  counts for the next route.
+- The page that added the winning element to the DOM owns the LCP, also when
+  the element paints after the handoff. The tracker records added elements
+  until the first input. If it cannot tell, for example because the element
+  was removed before the report or a later route reused it, the span keeps the
+  document clock. So a miss reports a larger value, never a smaller one.
 - A trusted `keydown` or `click`, a Back or Forward press, or a hidden page
   ends the handoff period. A navigation on `pointerdown` before a click counts
   as a handoff, because web-vitals also keeps observing LCP after it.

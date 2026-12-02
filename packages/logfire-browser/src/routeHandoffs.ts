@@ -48,6 +48,14 @@ export interface RouteHandoffTracker {
   routeAt(index: number): string | undefined
   /** How many handoffs happened before the first input. */
   handoffCount(): number
+  /** The page at `index`. */
+  pageByIndex(index: number): HandoffPage | undefined
+  /**
+   * The position of the page that added `element` to the DOM. `undefined` means unknown, because
+   * the tracker does not observe the DOM or the report has no element. A detached element (`null`)
+   * and an element that was in the DOM before `configure()` belong to the landing page.
+   */
+  pageThatAdded(element: Element | null | undefined): number | undefined
   stop(): void
 }
 
@@ -304,7 +312,59 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
   let stopNavigation: (() => void) | undefined
   let stopEnd: (() => void) | undefined
 
+  // Until the first input, the tracker records which page added each DOM node. A paint of an
+  // element that an earlier page added belongs to that page, even if it paints after the handoff.
+  const addedBy = new WeakMap<Node, number>()
+  let unassignedNodes: Node[] = []
+  let domObserver: MutationObserver | undefined
+  const recordAddedNodes = (records: MutationRecord[]) => {
+    for (const record of records) {
+      for (const node of record.addedNodes) {
+        if (addedBy.has(node)) {
+          continue
+        }
+        // A node added while a URL change waits for its route belongs to the page that the change
+        // resolves to.
+        if (pendingAt === undefined) {
+          addedBy.set(node, pages.length - 1)
+        } else {
+          unassignedNodes.push(node)
+        }
+      }
+    }
+  }
+  const takeDomRecords = () => {
+    if (domObserver !== undefined) {
+      recordAddedNodes(domObserver.takeRecords())
+    }
+  }
+  const assignWaitingNodes = () => {
+    for (const node of unassignedNodes) {
+      if (!addedBy.has(node)) {
+        addedBy.set(node, pages.length - 1)
+      }
+    }
+    unassignedNodes = []
+  }
+  const observeDom = () => {
+    const root = (globalThis as { document?: Document }).document?.documentElement
+    if (typeof MutationObserver !== 'function' || root === undefined) {
+      return
+    }
+    try {
+      domObserver = new MutationObserver(recordAddedNodes)
+      domObserver.observe(root, { childList: true, subtree: true })
+    } catch (error) {
+      domObserver = undefined
+      diag.error('logfire-browser: failed to observe route handoff DOM changes', error)
+    }
+  }
+  let domObserved = false
+
   const stopListening = () => {
+    takeDomRecords()
+    domObserver?.disconnect()
+    domObserver = undefined
     stopActivation?.()
     stopActivation = undefined
     stopNavigation?.()
@@ -357,6 +417,15 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
   // The route is read one task after the URL change, because some routers change the URL before
   // the route. The handoff time is the URL change, when the previous page stopped owning the screen.
   const resolvePending = () => {
+    takeDomRecords()
+    try {
+      resolvePendingPage()
+    } finally {
+      assignWaitingNodes()
+    }
+  }
+
+  const resolvePendingPage = () => {
     const at = pendingAt
     pendingAt = undefined
     if (at === undefined || pages.length >= MAX_PAGES) {
@@ -389,6 +458,8 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
     }
     const landingUrl = environment.getUrl()
     pages.push({ route: sessionManager.getRouteName(landingUrl), url: landingUrl, startedAt: environment.activationStart() })
+    observeDom()
+    domObserved = domObserver !== undefined
     stopNavigation = environment.subscribeNavigation(() => {
       if (ended) {
         return
@@ -397,6 +468,8 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
       // query-string update in the same task does not start the next page.
       const key = urlKey(environment.getUrl())
       if (pendingAt === undefined) {
+        // Nodes added before this URL change belong to the page that is on screen now.
+        takeDomRecords()
         pendingAt = environment.now()
         pendingUrlKey = key
         environment.defer(resolvePending)
@@ -489,6 +562,26 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
       // An explicit stop discards a pending redirect. Its URL can change before the deferred read.
       pendingAt = undefined
       stopListening()
+      assignWaitingNodes()
+    },
+    pageByIndex(index) {
+      return pages[index]
+    },
+    pageThatAdded(element) {
+      if (!domObserved || element === undefined) {
+        return undefined
+      }
+      if (element === null) {
+        return 0
+      }
+      takeDomRecords()
+      for (let node: Node | null = element; node !== null; node = node.parentNode) {
+        const index = addedBy.get(node)
+        if (index !== undefined) {
+          return index
+        }
+      }
+      return 0
     },
   }
 }
@@ -497,7 +590,7 @@ interface RouteClockLcpMetric {
   value: number
   navigationType?: string
   attribution: {
-    lcpEntry?: { startTime: number }
+    lcpEntry?: { startTime: number; element?: Element | null }
     resourceLoadDuration?: number
     elementRenderDelay?: number
   }
@@ -532,10 +625,17 @@ export function routeClockLcp(
   if (typeof paintTime !== 'number' || !Number.isFinite(paintTime)) {
     return undefined
   }
-  const owner = tracker.pageAt(paintTime)
-  if (owner === undefined) {
+  const onScreen = tracker.pageAt(paintTime)
+  if (onScreen === undefined) {
     return undefined
   }
+  // The page that added the element owns its paint, if that page is earlier than the page on
+  // screen. When the tracker cannot tell, the paint belongs to the landing page, which keeps the
+  // document clock. So a miss reports a larger value, never a smaller one.
+  const addedIndex = tracker.pageThatAdded(metric.attribution.lcpEntry?.element)
+  const addedPage = addedIndex === undefined ? undefined : tracker.pageByIndex(addedIndex)
+  const owner =
+    addedIndex !== undefined && addedPage !== undefined && addedIndex < onScreen.index ? { index: addedIndex, page: addedPage } : onScreen
   const attributes: Attributes = { 'web_vital.lcp.handed_off': true }
   const remove: string[] = []
   if (owner.index === 0) {

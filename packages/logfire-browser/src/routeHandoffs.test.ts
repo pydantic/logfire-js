@@ -141,6 +141,11 @@ function lcpMetric(paintTime: number | undefined, extra: Partial<{ value: number
   }
 }
 
+function lcpOf(element: Element | null, paintTime: number) {
+  const metric = lcpMetric(paintTime)
+  return { ...metric, attribution: { ...metric.attribution, lcpEntry: { startTime: paintTime, element } } }
+}
+
 function started(tracker: RouteHandoffTracker | undefined): RouteHandoffTracker {
   if (tracker === undefined) {
     throw new Error('expected a route handoff tracker')
@@ -456,6 +461,59 @@ describe('route handoffs', () => {
 
     expect(harness.tracker).toBeUndefined()
     expect(harness.listening).toBe(false)
+  })
+})
+
+describe('route clock LCP ownership by the page that added the element', () => {
+  it('keeps the document clock for an element the landing page added that painted after the handoff', () => {
+    const harness = createHarness()
+    const spinner = document.createElement('img')
+    document.body.append(spinner)
+    harness.navigate('/projects/1', 600)
+    harness.settle()
+
+    expect(routeClockLcp(lcpOf(spinner, 900), started(harness.tracker), harness.sessionManager)?.attributes).toEqual({
+      'web_vital.lcp.handed_off': true,
+      'logfire.page.route': '/auth/callback',
+      'logfire.page.url.full': 'https://app.example/auth/callback',
+      'logfire.page.url.path': '/auth/callback',
+    })
+    spinner.remove()
+  })
+
+  it('re-clocks an element that the destination added, also in the task of the redirect', () => {
+    const harness = createHarness()
+    harness.navigate('/projects/1', 600)
+    const heading = document.createElement('h1')
+    const text = document.createElement('span')
+    heading.append(text)
+    document.body.append(heading)
+    harness.settle()
+
+    const change = routeClockLcp(lcpOf(text, 900), started(harness.tracker), harness.sessionManager)
+    expect([change?.attributes['logfire.page.route'], change?.attributes['web_vital.value']]).toEqual(['/projects/:id', 300])
+    heading.remove()
+  })
+
+  it('keeps the document clock for an element that was detached before the report', () => {
+    const harness = createHarness()
+    harness.navigate('/projects/1', 600)
+    harness.settle()
+
+    expect(routeClockLcp(lcpOf(null, 900), started(harness.tracker), harness.sessionManager)?.attributes['web_vital.value']).toBeUndefined()
+  })
+
+  it('credits an element that existed before configure to the landing page', () => {
+    const existing = document.createElement('div')
+    document.body.append(existing)
+    const harness = createHarness()
+    harness.navigate('/projects/1', 600)
+    harness.settle()
+
+    expect(routeClockLcp(lcpOf(existing, 900), started(harness.tracker), harness.sessionManager)?.attributes['logfire.page.route']).toBe(
+      '/auth/callback'
+    )
+    existing.remove()
   })
 })
 
