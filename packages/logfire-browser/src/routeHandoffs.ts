@@ -44,6 +44,8 @@ export interface RouteHandoffTracker {
   pageAt(time: number): { index: number; page: HandoffPage } | undefined
   /** The route of the landing page, if the SDK observed one. */
   landingRoute(): string | undefined
+  /** The route of the page at `index`. The landing page can learn its route after `configure()`. */
+  routeAt(index: number): string | undefined
   /** How many handoffs happened before the first input. */
   handoffCount(): number
   stop(): void
@@ -219,12 +221,14 @@ function urlKey(url: URL | undefined): string | undefined {
 }
 
 // Two routes are compared by name. If either page has no route name, for example because the
-// router was not ready yet, the pages are compared by URL.
+// router was not ready yet, the pages are compared by origin and path. The hash is left out,
+// because an in-page anchor is not a new page. So a hash router needs route names.
 function isSamePage(previous: HandoffPage, next: HandoffPage): boolean {
   if (previous.route !== undefined && next.route !== undefined) {
     return previous.route === next.route
   }
-  return urlKey(previous.url) === urlKey(next.url)
+  const path = (url: URL | undefined) => (url === undefined ? undefined : `${url.origin}${url.pathname}`)
+  return path(previous.url) === path(next.url)
 }
 
 function pageUrlAttributes(sessionManager: BrowserSessionManager | undefined, url: URL | undefined): Attributes {
@@ -275,6 +279,21 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
     stopEnd = undefined
   }
 
+  // A route callback can start to answer after `configure()`, for example when it reads a router
+  // that does not exist yet. The session manager remembers the route that it later saw for the
+  // document URL, so the landing page uses that route.
+  const routeAt = (index: number): string | undefined => {
+    const page = pages[index]
+    if (page === undefined || page.route !== undefined || index !== 0 || page.url === undefined) {
+      return page?.route
+    }
+    try {
+      return sessionManager.getNavigationRouteName(page.url)
+    } catch {
+      return undefined
+    }
+  }
+
   const reportHandoff = (from: HandoffPage, index: number, to: HandoffPage) => {
     try {
       const attributes: Attributes = {
@@ -283,8 +302,9 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
         'route_handoff.index': index,
         ...pageUrlAttributes(sessionManager, pageUrlAt(from, Number.POSITIVE_INFINITY)),
       }
-      if (from.route !== undefined) {
-        setOwn(attributes, ATTR_LOGFIRE_PAGE_ROUTE, from.route)
+      const fromRoute = routeAt(index)
+      if (fromRoute !== undefined) {
+        setOwn(attributes, ATTR_LOGFIRE_PAGE_ROUTE, fromRoute)
       }
       if (to.route !== undefined) {
         setOwn(attributes, 'route_handoff.to_route', to.route)
@@ -351,21 +371,28 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
         pendingUrlKey = key
       }
     })
-    stopEnd = environment.subscribeEnd((inputTime) => {
-      ended = true
-      stopListening()
-      // An application listener that runs before this one can navigate in response to the input.
-      // That navigation follows the user, so it is not a handoff.
-      if (inputTime !== undefined && pendingAt !== undefined && pendingAt >= inputTime) {
-        pendingAt = undefined
-      }
-      // Most input handlers of the application run after this capture listener and can navigate.
-      // So a redirect that started before the input resolves now, before its URL can change.
-      resolvePending()
-    })
+  }
+
+  // The end listener starts before activation. On a prerendered document, web-vitals adds its own
+  // hide listener at activation, so this one still runs first.
+  const onEnd = (inputTime?: number) => {
+    ended = true
+    stopListening()
+    if (pages.length === 0) {
+      return
+    }
+    // An application listener that runs before this one can navigate in response to the input.
+    // That navigation follows the user, so it is not a handoff.
+    if (inputTime !== undefined && pendingAt !== undefined && pendingAt >= inputTime) {
+      pendingAt = undefined
+    }
+    // Most input handlers of the application run after this capture listener and can navigate.
+    // So a redirect that started before the input resolves now, before its URL can change.
+    resolvePending()
   }
 
   try {
+    stopEnd = environment.subscribeEnd(onEnd)
     stopActivation = environment.whenActivated(() => {
       stopActivation = undefined
       try {
@@ -393,8 +420,9 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
       return pages[0] === undefined ? undefined : { index: 0, page: pages[0] }
     },
     landingRoute() {
-      return pages[0]?.route
+      return routeAt(0)
     },
+    routeAt,
     handoffCount() {
       return Math.max(pages.length - 1, 0)
     },
@@ -456,7 +484,7 @@ export function routeClockLcp(
     // The landing page painted its own largest content before it handed off. The report keeps the
     // document clock, and the marker lets a consumer rank the page by its handoff time instead.
     // The landing page can differ from the document URL after a redirect during prerendering.
-    applyOwnerPage(attributes, remove, owner.page, pageUrlAt(owner.page, paintTime), sessionManager)
+    applyOwnerPage(attributes, remove, tracker.routeAt(0), true, pageUrlAt(owner.page, paintTime), sessionManager)
     return { attributes, remove }
   }
 
@@ -479,21 +507,24 @@ export function routeClockLcp(
   if (landingRoute !== undefined) {
     setOwn(attributes, 'web_vital.lcp.landing_route', landingRoute)
   }
-  applyOwnerPage(attributes, remove, owner.page, pageUrlAt(owner.page, paintTime), sessionManager)
+  applyOwnerPage(attributes, remove, tracker.routeAt(owner.index), false, pageUrlAt(owner.page, paintTime), sessionManager)
   return { attributes, remove }
 }
 
 function applyOwnerPage(
   attributes: Attributes,
   remove: string[],
-  page: HandoffPage,
+  route: string | undefined,
+  isLandingPage: boolean,
   url: URL | undefined,
   sessionManager: BrowserSessionManager | undefined
 ): void {
-  if (page.route === undefined) {
+  if (route !== undefined) {
+    setOwn(attributes, ATTR_LOGFIRE_PAGE_ROUTE, route)
+  } else if (!isLandingPage) {
+    // The page context of the report names the document route. That is the landing page, so the
+    // route stays on a landing paint and leaves a later page's paint.
     remove.push(ATTR_LOGFIRE_PAGE_ROUTE)
-  } else {
-    setOwn(attributes, ATTR_LOGFIRE_PAGE_ROUTE, page.route)
   }
   const urlAttributes = pageUrlAttributes(sessionManager, url)
   for (const [key, attributeValue] of Object.entries(urlAttributes)) {

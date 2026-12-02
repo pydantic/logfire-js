@@ -2,7 +2,7 @@
 import type { Tracer } from '@opentelemetry/api'
 import { beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
-import type { BrowserSessionManager } from './browserSession'
+import { BrowserSessionManager } from './browserSession'
 import type { RouteHandoffEnvironment, RouteHandoffTracker } from './routeHandoffs'
 
 import { resetRouteHandoffsForTests, routeClockLcp, startRouteHandoffs } from './routeHandoffs'
@@ -32,6 +32,7 @@ function createHarness(
     prerendered?: boolean
     documentInput?: boolean
     inputSeen?: boolean
+    sessionManager?: BrowserSessionManager
   } = {}
 ) {
   let currentUrl = new URL(`https://app.example${options.startUrl ?? '/auth/callback?code=secret&state=secret'}`)
@@ -42,10 +43,12 @@ function createHarness(
   let activate: (() => void) | undefined
   let activationStart = options.prerendered === true ? 0 : (options.activationStart ?? 0)
   const spans: RecordedSpan[] = []
-  const sessionManager = {
-    getRouteName: (url?: URL) => (url === undefined ? undefined : ROUTES[url.pathname]),
-    getUrlAttributes: (url: URL) => ({ full: `${url.origin}${url.pathname}`, path: url.pathname }),
-  } as unknown as BrowserSessionManager
+  const sessionManager =
+    options.sessionManager ??
+    ({
+      getRouteName: (url?: URL) => (url === undefined ? undefined : ROUTES[url.pathname]),
+      getUrlAttributes: (url: URL) => ({ full: `${url.origin}${url.pathname}`, path: url.pathname }),
+    } as unknown as BrowserSessionManager)
   const tracer = {
     startSpan(name: string) {
       const span: RecordedSpan = { name, attributes: {} }
@@ -339,6 +342,32 @@ describe('route handoffs', () => {
     expect(routeClockLcp(lcpMetric(2500), started(harness.tracker), sessionManager)?.attributes['logfire.page.url.full']).toBe(
       'https://app.example/projects/1?tab=live'
     )
+  })
+
+  it('names a landing page whose route the session manager learned after configure', () => {
+    let route: string | undefined
+    const sessionManager = new BrowserSessionManager({ getRouteName: () => route, storage: null })
+    const harness = createHarness({ sessionManager })
+    // The router becomes ready, and a span on the landing page records its route.
+    route = '/auth/callback'
+    sessionManager.getRouteName(new URL('https://app.example/auth/callback?code=secret&state=secret'))
+    route = '/projects/:id'
+    harness.navigate('/projects/1', 1800)
+    harness.settle()
+
+    expect(harness.spans.map((span) => span.attributes['logfire.page.route'])).toEqual(['/auth/callback'])
+    expect(routeClockLcp(lcpMetric(1200), started(harness.tracker), sessionManager)?.attributes['logfire.page.route']).toBe(
+      '/auth/callback'
+    )
+    expect(routeClockLcp(lcpMetric(1200), started(harness.tracker), sessionManager)?.remove).toEqual([])
+  })
+
+  it('does not count a hash change of a page without a route name as a handoff', () => {
+    const harness = createHarness({ startUrl: '/pricing' })
+    harness.navigate('/pricing#plans', 2800)
+    harness.settle()
+
+    expect(harness.spans).toEqual([])
   })
 
   it('discards a pending redirect on an explicit stop', () => {

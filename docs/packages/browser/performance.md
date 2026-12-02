@@ -294,9 +294,7 @@ happens:
 A URL change that keeps the route, such as a query-string update, is not a
 handoff. A redirect while the browser prerenders the document is not a
 handoff either, because the user does not see it. A synthetic `click()` from
-application code does not end the handoff period. In a browser without the Navigation
-API, a hash change is timed when its `hashchange` event arrives, which can be
-later than the URL change. A route change after the first input follows the user, and
+application code does not end the handoff period. A route change after the first input follows the user, and
 `reportSoftNavs` reports those navigations.
 
 When the winning LCP paint belongs to a later route, the `web_vital.lcp` span
@@ -320,6 +318,24 @@ describes the landing route.
 If the paint time is unknown, the span stays as it is. Web Vitals metrics
 always record the browser's value. A document that starts hidden gets no
 handoff spans, because the browser reports no LCP for it.
+
+The route clock has these limits:
+
+- A page without a route name is compared by origin and path. A hash change
+  is not a new page for it, so a hash router needs `getRouteName`.
+- The route on screen when the winning element painted owns the LCP. An
+  element that the landing route added but that painted after the handoff
+  counts for the next route.
+- Only a trusted `keydown` or `click`, or a hidden page, ends the handoff
+  period, as in web-vitals. A Back button press or a navigation on
+  `pointerdown` before that counts as a handoff.
+- Each `configure()` starts its own chain at the current page. After the
+  first input of the document, a new `configure()` does not track.
+- An application capture listener that the page adds before `configure()` can
+  navigate on the first input before the tracker sees that input. A redirect
+  that was still pending then is not reported.
+- In a browser without the Navigation API, a hash change is timed when its
+  `hashchange` event arrives, which can be later than the URL change.
 
 ## Long Animation Frames
 
