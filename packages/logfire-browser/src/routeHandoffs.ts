@@ -24,6 +24,19 @@ interface HandoffPage {
   route: string | undefined
   url: URL | undefined
   startedAt: number
+  /** Later URLs of the same route, such as `/projects/2` after `/projects/1`, and when each started. */
+  laterUrls?: { url: URL | undefined; at: number }[]
+}
+
+// A page can change its URL without a new route. This returns the URL the page showed at `time`.
+function pageUrlAt(page: HandoffPage, time: number): URL | undefined {
+  let url = page.url
+  for (const change of page.laterUrls ?? []) {
+    if (change.at <= time) {
+      url = change.url
+    }
+  }
+  return url
 }
 
 export interface RouteHandoffTracker {
@@ -241,7 +254,7 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
         'logfire.span_type': 'log',
         'route_handoff.duration': to.startedAt - from.startedAt,
         'route_handoff.index': index,
-        ...pageUrlAttributes(sessionManager, from.url),
+        ...pageUrlAttributes(sessionManager, pageUrlAt(from, Number.POSITIVE_INFINITY)),
       }
       if (from.route !== undefined) {
         setOwn(attributes, ATTR_LOGFIRE_PAGE_ROUTE, from.route)
@@ -275,8 +288,13 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
       return
     }
     if (isSamePage(previous, next)) {
-      // The route name of the same page became available. The page keeps its clock.
+      // The page keeps its clock. Its route name can become available, and its URL can change.
       previous.route ??= next.route
+      previous.laterUrls ??= []
+      const laterUrls = previous.laterUrls
+      if (urlKey(pageUrlAt(previous, at)) !== urlKey(url) && laterUrls.length < MAX_PAGES) {
+        laterUrls.push({ url, at })
+      }
       return
     }
     pages.push(next)
@@ -405,7 +423,7 @@ export function routeClockLcp(
     // The landing page painted its own largest content before it handed off. The report keeps the
     // document clock, and the marker lets a consumer rank the page by its handoff time instead.
     // The landing page can differ from the document URL after a redirect during prerendering.
-    applyOwnerPage(attributes, remove, owner.page, sessionManager)
+    applyOwnerPage(attributes, remove, owner.page, pageUrlAt(owner.page, paintTime), sessionManager)
     return { attributes, remove }
   }
 
@@ -428,7 +446,7 @@ export function routeClockLcp(
   if (landingRoute !== undefined) {
     setOwn(attributes, 'web_vital.lcp.landing_route', landingRoute)
   }
-  applyOwnerPage(attributes, remove, owner.page, sessionManager)
+  applyOwnerPage(attributes, remove, owner.page, pageUrlAt(owner.page, paintTime), sessionManager)
   return { attributes, remove }
 }
 
@@ -436,6 +454,7 @@ function applyOwnerPage(
   attributes: Attributes,
   remove: string[],
   page: HandoffPage,
+  url: URL | undefined,
   sessionManager: BrowserSessionManager | undefined
 ): void {
   if (page.route === undefined) {
@@ -443,7 +462,7 @@ function applyOwnerPage(
   } else {
     setOwn(attributes, ATTR_LOGFIRE_PAGE_ROUTE, page.route)
   }
-  const urlAttributes = pageUrlAttributes(sessionManager, page.url)
+  const urlAttributes = pageUrlAttributes(sessionManager, url)
   for (const [key, attributeValue] of Object.entries(urlAttributes)) {
     setOwn(attributes, key, attributeValue)
   }

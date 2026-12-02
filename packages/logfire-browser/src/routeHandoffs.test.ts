@@ -267,6 +267,24 @@ describe('route handoffs', () => {
     expect(harness.spans.map((span) => span.attributes['route_handoff.duration'])).toEqual([1500])
   })
 
+  it('keeps the clock of a route across its URL changes and reports the URL of each moment', () => {
+    const harness = createHarness()
+    harness.navigate('/projects/1', 1000)
+    harness.settle()
+    harness.navigate('/projects/2', 2000)
+    harness.settle()
+    const tracker = started(harness.tracker)
+
+    expect(tracker.handoffCount()).toBe(1)
+    expect(routeClockLcp(lcpMetric(1500), tracker, harness.sessionManager)?.attributes['logfire.page.url.path']).toBe('/projects/1')
+    const late = routeClockLcp(lcpMetric(2500), tracker, harness.sessionManager)?.attributes
+    expect([late?.['logfire.page.url.path'], late?.['web_vital.value']]).toEqual(['/projects/2', 1500])
+
+    harness.navigate('/settings', 3000)
+    harness.settle()
+    expect(harness.spans.map((span) => span.attributes['logfire.page.url.path'])).toEqual(['/auth/callback', '/projects/2'])
+  })
+
   it('keeps the clock of a page whose route name becomes available later', () => {
     const harness = createHarness({ startUrl: '/unnamed?code=secret' })
     ROUTES['/unnamed'] = '/unnamed'
