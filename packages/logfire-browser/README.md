@@ -240,7 +240,8 @@ The callback has this contract:
   fall back to the URL.
 - Do not put ids, slugs, or user data in the value.
 - The SDK calls the callback for every new span. With Web Vitals it also calls
-  it in `configure()`, and with `reportSoftNavs` one task after each URL change.
+  it in `configure()`, and with `reportSoftNavs` or `routeClock` one task after
+  each URL change.
   Keep it synchronous and cheap. Read router state, or a variable that the
   application updates on navigation.
 - Change the value together with the URL. A span that starts after the URL
@@ -762,6 +763,99 @@ Soft-navigation spans use the metric's sanitized navigation URL. They carry
 it otherwise. Web Vitals metrics do not carry the route. To add a
 low-cardinality route dimension to metrics, derive it from the metric's
 `navigationURL` in `rum.webVitals.metrics.attributes`.
+
+### Routes that redirect before the first input
+
+An application can show a route that redirects to another route before the
+user does anything, such as a sign-in callback that exchanges a code and then
+opens the app. The browser measures one LCP for the whole document, so by
+default that LCP belongs to the first route, even when a later route painted
+the largest element. Enable `routeClock` to give each route its own time:
+
+```js
+logfire.configure({
+  traceUrl: '/client-traces',
+  rum: {
+    session: { getRouteName },
+    webVitals: {
+      routeClock: true,
+    },
+  },
+})
+```
+
+With `routeClock`, a route that hands the screen to another route before the
+first `keydown` or `click` reports a `route_handoff` span when the handoff
+happens:
+
+- `logfire.page.route` and `logfire.page.url.*` describe the route that
+  handed off.
+- `route_handoff.duration` is the time in milliseconds from the start of that
+  route (the document start, or the activation of a prerendered document) to
+  the URL change.
+- `route_handoff.to_route` is the next route, and `route_handoff.index` is the
+  position in a redirect chain, 0 for the landing route.
+
+A URL change that keeps the route, such as a query-string update, is not a
+handoff. A redirect while the browser prerenders the document is not a
+handoff either, because the user does not see it. A synthetic `click()` from
+application code does not end the handoff period. A route change after the first input follows the user, and
+`reportSoftNavs` reports those navigations.
+
+When the winning LCP paint belongs to a later route, the `web_vital.lcp` span
+describes that route:
+
+- `logfire.page.route` and `logfire.page.url.*` are the painting route.
+- `web_vital.value` and `web_vital.rating` are measured from the start of
+  that route. `web_vital.lcp.document_value` keeps the browser's value.
+- `web_vital.lcp.resource_load_delay`, `web_vital.lcp.resource_load_duration`,
+  and `web_vital.lcp.element_render_delay` still add up to the value. Time
+  before the route started leaves the earliest part first.
+- `web_vital.lcp.clock` is `route`, `web_vital.lcp.page_index` is the
+  route's position in the chain, and `web_vital.lcp.landing_route` is the
+  first route.
+- The span has no `web_vital.delta` and no `web_vital.lcp.time_to_first_byte`.
+
+Every LCP span of a document that handed off carries
+`web_vital.lcp.handed_off: true`. When the landing route painted the winning
+element before it handed off, the span keeps the browser's value and
+describes the landing route.
+If the paint time is unknown, the span stays as it is. Web Vitals metrics
+always record the browser's value. A document that starts hidden, or a
+prerendered document that activates in a hidden tab, gets no handoff spans,
+because the browser reports no LCP for it.
+
+The route clock has these limits:
+
+- A page without a route name is compared by origin and path. A hash change
+  is not a new page for it, so a hash router needs `getRouteName`.
+- The page that added the winning element to the DOM owns the LCP, also when
+  the element paints after the handoff. The tracker records added elements
+  until the first input. An element added after a URL change, before the
+  tracker reads the route one task later, counts for the next page if the URL
+  change started one. An element added before the URL change counts for the
+  earlier page. If the tracker cannot
+  tell, for example because the element was removed before the report, the
+  span keeps the document clock. A router that changes the route before the
+  outgoing page stops adding content can still credit that content to the next
+  route.
+- A trusted `keydown` or `click`, a Back or Forward press, or a hidden page
+  ends the handoff period. A paint after a Back or Forward press keeps the
+  document clock. A navigation on `pointerdown` before a click counts as a
+  handoff, because web-vitals also keeps observing LCP after it. Without the
+  Navigation API, a Back press that changes only the hash looks like a hash
+  redirect and counts as a handoff.
+- Only the first `configure()` of a document tracks handoffs, also when it
+  cannot track because the page is hidden. A later `configure()` keeps the
+  document clock. So does a first `configure()` after the first input, in a
+  browser that exposes the `first-input` entry, such as Chromium. Call
+  `configure()` at startup. A first `configure()` after a redirect treats the
+  current page as the landing page and measures it from the document start.
+- An application capture listener that the page adds before `configure()` can
+  navigate on the first input before the tracker sees that input. A redirect
+  that was still pending then is not reported.
+- In a browser without the Navigation API, a hash change is timed when its
+  `hashchange` event arrives, which can be later than the URL change.
 
 ## RUM Long Animation Frames
 

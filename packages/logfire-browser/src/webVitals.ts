@@ -13,9 +13,11 @@ import type {
 
 import type { BrowserWebVitalsMetricOptions, BrowserWebVitalsMetricRecorder } from './browserMetrics'
 import type { BrowserSessionManager } from './browserSession'
+import type { RouteHandoffTracker } from './routeHandoffs'
 import { normalizeScriptEntry } from './scriptAttributes'
 
 import { setOwn } from './ownRecord'
+import { routeClockLcp } from './routeHandoffs'
 import { generateStableSelector } from './webVitalSelector'
 import { generateDefaultTarget, generateStableDefaultTarget, splitWebVitalTarget } from './webVitalTarget'
 
@@ -35,6 +37,16 @@ export interface BrowserWebVitalsOptions {
    * navigations. Defaults to false. Currently supported in Chromium 151+.
    */
   reportSoftNavs?: boolean
+  /**
+   * Measure each document LCP from the start of the route that painted it.
+   * A route that redirects to another route before the first `keydown` or
+   * `click` reports a `route_handoff` span with the time it held the screen.
+   * When the winning paint belongs to a later route, the LCP span carries
+   * that route, a value from that route's start, and the browser's value in
+   * `web_vital.lcp.document_value`. Web Vitals metrics keep the browser's
+   * value. Defaults to false.
+   */
+  routeClock?: boolean
   /**
    * Customize how DOM targets are stringified by `web-vitals/attribution`.
    * Defaults to `component:<name>` for an element that has, or is inside an
@@ -78,6 +90,7 @@ interface WebVitalsAttributionModule {
 
 interface BrowserWebVitalsStartOptions extends BrowserWebVitalsOptions {
   metricRecorder?: BrowserWebVitalsMetricRecorder
+  routeHandoffs?: RouteHandoffTracker | undefined
   sessionManager?: BrowserSessionManager
   tracer: Tracer
 }
@@ -87,6 +100,7 @@ let currentMetricRecorder: BrowserWebVitalsMetricRecorder | undefined
 let currentTracer: Tracer | undefined
 let currentOwner: { active: boolean } | undefined
 let currentSessionManager: BrowserSessionManager | undefined
+let currentRouteHandoffs: RouteHandoffTracker | undefined
 let registeredObserverOptions: ObserverOptions | undefined
 let observerOptionsDuringStartup: ObserverOptions | undefined
 const registeredWebVitals = new Set<WebVitalName>()
@@ -112,6 +126,7 @@ interface ReportOptionSource {
 function createHandle(
   metricRecorder: BrowserWebVitalsMetricRecorder | undefined,
   sessionManager: BrowserSessionManager | undefined,
+  routeHandoffs: RouteHandoffTracker | undefined,
   tracer: Tracer,
   owner: { active: boolean }
 ): BrowserWebVitalsHandle {
@@ -132,6 +147,9 @@ function createHandle(
       }
       if (currentSessionManager === sessionManager) {
         currentSessionManager = undefined
+      }
+      if (currentRouteHandoffs === routeHandoffs) {
+        currentRouteHandoffs = undefined
       }
       if (currentOwner === owner) {
         currentOwner = undefined
@@ -354,10 +372,19 @@ function reportWebVitalSpan(
   }
 
   try {
+    const attributes = { ...createMetricAttributes(metric), ...createPageContextAttributes(metric, sessionManager) }
+    if (metric.name === 'LCP' && currentRouteHandoffs !== undefined) {
+      const change = routeClockLcp(metric, currentRouteHandoffs, sessionManager)
+      if (change !== undefined) {
+        for (const key of change.remove) {
+          Reflect.deleteProperty(attributes, key)
+        }
+        Object.assign(attributes, change.attributes)
+      }
+    }
     const span = tracer.startSpan(`web_vital.${metric.name.toLowerCase()}`)
     try {
-      span.setAttributes(createMetricAttributes(metric))
-      span.setAttributes(createPageContextAttributes(metric, sessionManager))
+      span.setAttributes(attributes)
     } finally {
       span.end()
     }
@@ -467,6 +494,7 @@ export async function startBrowserWebVitals(options: BrowserWebVitalsStartOption
   }
   currentTracer = options.tracer
   currentSessionManager = options.sessionManager
+  currentRouteHandoffs = options.routeHandoffs
   currentOwner = owner
 
   const observerOptions = normalizeObserverOptions(options)
@@ -501,6 +529,9 @@ export async function startBrowserWebVitals(options: BrowserWebVitalsStartOption
     if (currentSessionManager === options.sessionManager) {
       currentSessionManager = undefined
     }
+    if (currentRouteHandoffs === options.routeHandoffs) {
+      currentRouteHandoffs = undefined
+    }
     if (currentOwner === owner) {
       currentOwner = undefined
     }
@@ -509,7 +540,7 @@ export async function startBrowserWebVitals(options: BrowserWebVitalsStartOption
   if (registeredObserverOptions !== undefined && !sameObserverOptions(registeredObserverOptions, observerOptions)) {
     diag.warn('logfire-browser: Web Vitals observer options are fixed by the first successful startup; ignoring changed options')
   }
-  return createHandle(options.metricRecorder, options.sessionManager, options.tracer, owner)
+  return createHandle(options.metricRecorder, options.sessionManager, options.routeHandoffs, options.tracer, owner)
 }
 
 export function resetBrowserWebVitalsForTests(): void {
@@ -518,6 +549,7 @@ export function resetBrowserWebVitalsForTests(): void {
   currentTracer = undefined
   currentOwner = undefined
   currentSessionManager = undefined
+  currentRouteHandoffs = undefined
   registeredObserverOptions = undefined
   observerOptionsDuringStartup = undefined
   registeredWebVitals.clear()

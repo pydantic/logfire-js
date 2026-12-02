@@ -21,7 +21,9 @@ const BROWSER_URL_ATTRIBUTES = new Set([
   'logfire.page.route',
   'logfire.page.url.full',
   'logfire.page.url.path',
+  'route_handoff.to_route',
   'web_vital.inp.script.source_url',
+  'web_vital.lcp.landing_route',
   'web_vital.lcp.url',
 ])
 const MAIN_THREAD_WINDOW_SCRIPT_URL_PATTERN = /^browser\.main_thread_window\.script\.\d+\.source_url$/u
