@@ -66,6 +66,7 @@ import { startBrowserLongAnimationFrames } from './longAnimationFrames'
 import type { BrowserLongAnimationFramesOptions } from './longAnimationFrames'
 import { BrowserSessionReplayState, snapshotErrorForReplay, startBrowserSessionReplay } from './sessionReplay'
 import type { BrowserSessionReplayControl, BrowserSessionReplayOptions, BrowserSessionReplayStopOptions } from './sessionReplay'
+import { startRouteHandoffs } from './routeHandoffs'
 import { observeDocumentPage, observeNavigatedPages, startBrowserWebVitals } from './webVitals'
 import type { BrowserWebVitalsOptions } from './webVitals'
 import { DocumentHideChunkingExporter } from './DocumentHideChunkingExporter'
@@ -1040,12 +1041,18 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
     webVitalsOptions?.reportSoftNavs === true && browserSessionManager !== undefined
       ? observeNavigatedPages(browserSessionManager)
       : undefined
+  // Synchronous, because an application can redirect before the Web Vitals module loads.
+  const routeHandoffs =
+    webVitalsOptions?.routeClock === true && browserSessionManager !== undefined
+      ? startRouteHandoffs({ sessionManager: browserSessionManager, tracer: tracerProvider.getTracer('logfire-web-vitals') })
+      : undefined
   const webVitalsStartupPromise =
     webVitalsOptions === undefined
       ? undefined
       : webVitalsMetricOptions === undefined
         ? startBrowserWebVitals({
             ...webVitalsOptions,
+            routeHandoffs,
             ...(browserSessionManager === undefined ? {} : { sessionManager: browserSessionManager }),
             tracer: tracerProvider.getTracer('logfire-web-vitals'),
           }).catch((error: unknown) => {
@@ -1058,6 +1065,7 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
               diag.warn('logfire-browser: browser metrics did not start; continuing Web Vitals with span reporting only')
               return startBrowserWebVitals({
                 ...webVitalsOptions,
+                routeHandoffs,
                 ...(browserSessionManager === undefined ? {} : { sessionManager: browserSessionManager }),
                 tracer: tracerProvider.getTracer('logfire-web-vitals'),
               })
@@ -1065,6 +1073,7 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
 
             return startBrowserWebVitals({
               ...webVitalsOptions,
+              routeHandoffs,
               metricRecorder: browserMetrics.createWebVitalsMetricRecorder(webVitalsMetricOptions),
               ...(browserSessionManager === undefined ? {} : { sessionManager: browserSessionManager }),
               tracer: tracerProvider.getTracer('logfire-web-vitals'),
@@ -1138,6 +1147,7 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
       stopFrustration?.()
       removeDocumentHideFlush()
       removeNavigatedPageObserver?.()
+      routeHandoffs?.stop()
       removeGlobalErrorCapture?.()
       if (logfireApiConfig.onReportError === onReportError) {
         logfireApiConfig.onReportError = previousOnReportError

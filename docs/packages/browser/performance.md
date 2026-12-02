@@ -259,6 +259,63 @@ it otherwise. Web Vitals metrics do not carry the route. To add a
 low-cardinality route dimension to metrics, derive it from the metric's
 `navigationURL` in `rum.webVitals.metrics.attributes`.
 
+### Routes that redirect before the first input
+
+An application can show a route that redirects to another route before the
+user does anything, such as a sign-in callback that exchanges a code and then
+opens the app. The browser measures one LCP for the whole document, so by
+default that LCP belongs to the first route, even when a later route painted
+the largest element. Enable `routeClock` to give each route its own time:
+
+```js
+logfire.configure({
+  traceUrl: '/client-traces',
+  rum: {
+    session: { getRouteName },
+    webVitals: {
+      routeClock: true,
+    },
+  },
+})
+```
+
+With `routeClock`, a route that hands the screen to another route before the
+first `keydown` or `click` reports a `route_handoff` span when the handoff
+happens:
+
+- `logfire.page.route` and `logfire.page.url.*` describe the route that
+  handed off.
+- `route_handoff.duration` is the time in milliseconds from the start of that
+  route (the document start, or the activation of a prerendered document) to
+  the URL change.
+- `route_handoff.to_route` is the next route, and `route_handoff.index` is the
+  position in a redirect chain, 0 for the landing route.
+
+A URL change that keeps the route, such as a query-string update, is not a
+handoff. A route change after the first input follows the user, and
+`reportSoftNavs` reports those navigations.
+
+When the winning LCP paint belongs to a later route, the `web_vital.lcp` span
+describes that route:
+
+- `logfire.page.route` and `logfire.page.url.*` are the painting route.
+- `web_vital.value` and `web_vital.rating` are measured from the start of
+  that route. `web_vital.lcp.document_value` keeps the browser's value.
+- `web_vital.lcp.resource_load_delay`, `web_vital.lcp.resource_load_duration`,
+  and `web_vital.lcp.element_render_delay` still add up to the value. Time
+  before the route started leaves the earliest part first.
+- `web_vital.lcp.clock` is `route`, `web_vital.lcp.page_index` is the
+  route's position in the chain, and `web_vital.lcp.landing_route` is the
+  first route.
+- The span has no `web_vital.delta` and no `web_vital.lcp.time_to_first_byte`.
+
+Every LCP span of a document that handed off carries
+`web_vital.lcp.handed_off: true`. When the landing route painted the winning
+element before it handed off, the span keeps the browser's value and route.
+If the paint time is unknown, the span stays as it is. Web Vitals metrics
+always record the browser's value. A document that starts hidden gets no
+handoff spans, because the browser reports no LCP for it.
+
 ## Long Animation Frames
 
 Enable `rum.longAnimationFrames` to detect and diagnose severe main-thread

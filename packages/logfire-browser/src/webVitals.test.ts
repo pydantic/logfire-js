@@ -966,6 +966,55 @@ describe('browser Web Vitals reporting', () => {
     }
   )
 
+  it('reports an LCP painted after a route handoff on the painted route and its clock', async () => {
+    setLocation('https://example.com/projects/1')
+    const sessionManager = new BrowserSessionManager({ getRouteName: () => '/projects/:id', storage: null })
+    const landing = { route: '/auth/callback', url: new URL('https://example.com/auth/callback?code=secret'), startedAt: 0 }
+    const destination = { route: '/projects/:id', url: new URL('https://example.com/projects/1?tab=live'), startedAt: 1800 }
+    await startWebVitals({
+      sessionManager,
+      routeHandoffs: {
+        pageAt: (time) => (time >= destination.startedAt ? { index: 1, page: destination } : { index: 0, page: landing }),
+        landingRoute: () => landing.route,
+        handoffCount: () => 1,
+        stop: () => undefined,
+      },
+    })
+
+    report('LCP', {
+      ...createMetric('LCP', {
+        elementRenderDelay: 3000,
+        lcpEntry: { startTime: 5400 },
+        resourceLoadDelay: 900,
+        resourceLoadDuration: 300,
+        target: 'component:live-view-row',
+        timeToFirstByte: 1200,
+      }),
+      navigationURL: 'https://example.com/auth/callback?code=secret',
+      rating: 'poor',
+      value: 5400,
+    })
+
+    const attributes = mocks.spans[0]?.attributes
+    expect(attributes).toMatchObject({
+      'logfire.page.route': '/projects/:id',
+      'logfire.page.url.full': 'https://example.com/projects/1',
+      'logfire.page.url.path': '/projects/1',
+      'web_vital.lcp.clock': 'route',
+      'web_vital.lcp.document_value': 5400,
+      'web_vital.lcp.element_render_delay': 3000,
+      'web_vital.lcp.handed_off': true,
+      'web_vital.lcp.landing_route': '/auth/callback',
+      'web_vital.lcp.page_index': 1,
+      'web_vital.lcp.resource_load_delay': 300,
+      'web_vital.lcp.resource_load_duration': 300,
+      'web_vital.rating': 'needs-improvement',
+      'web_vital.value': 3600,
+    })
+    expect(attributes).not.toHaveProperty('web_vital.delta')
+    expect(attributes).not.toHaveProperty('web_vital.lcp.time_to_first_byte')
+  })
+
   it('maps LCP attribution from target and emits the compatibility element alias', async () => {
     await startWebVitals()
 

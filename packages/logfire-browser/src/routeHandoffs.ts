@@ -1,0 +1,349 @@
+import type { Attributes, Tracer } from '@opentelemetry/api'
+import { diag } from '@opentelemetry/api'
+
+import type { BrowserSessionManager } from './browserSession'
+
+import { observeFrustrationNavigations } from './frustrationNavigation'
+import { setOwn } from './ownRecord'
+
+const ATTR_LOGFIRE_PAGE_ROUTE = 'logfire.page.route'
+const ATTR_LOGFIRE_PAGE_URL_FULL = 'logfire.page.url.full'
+const ATTR_LOGFIRE_PAGE_URL_PATH = 'logfire.page.url.path'
+
+export const ROUTE_HANDOFF_SPAN_NAME = 'route_handoff'
+
+// The LCP thresholds of `web-vitals` (`LCPThresholds`). This module runs before the lazy
+// `web-vitals` import, so it keeps its own copy.
+const LCP_GOOD_MS = 2500
+const LCP_POOR_MS = 4000
+
+// A redirect chain longer than this is a loop, not a sequence of handoffs.
+const MAX_PAGES = 20
+
+interface HandoffPage {
+  route: string | undefined
+  url: URL | undefined
+  startedAt: number
+}
+
+export interface RouteHandoffTracker {
+  /** The page on screen at `time` on the performance clock, and its position. Position 0 is the landing page. */
+  pageAt(time: number): { index: number; page: HandoffPage } | undefined
+  /** The route of the landing page, if the SDK observed one. */
+  landingRoute(): string | undefined
+  /** How many handoffs happened before the first input. */
+  handoffCount(): number
+  stop(): void
+}
+
+export interface RouteHandoffEnvironment {
+  now: () => number
+  getUrl: () => URL | undefined
+  /** Calls `onNavigate` synchronously for each URL change. Returns a function that stops it. */
+  subscribeNavigation: (onNavigate: () => void) => () => void
+  /** Calls `onEnd` once at the first `keydown` or `click`, or when the document becomes hidden. */
+  subscribeEnd: (onEnd: () => void) => () => void
+  activationStart: () => number
+  startsHidden: () => boolean
+  defer: (callback: () => void) => void
+}
+
+export interface RouteHandoffOptions {
+  sessionManager: BrowserSessionManager
+  tracer: Tracer
+  environment?: Partial<RouteHandoffEnvironment>
+}
+
+function readCurrentUrl(): URL | undefined {
+  try {
+    const href = (globalThis as { location?: { href?: string } }).location?.href
+    return href === undefined || href === '' ? undefined : new URL(href)
+  } catch {
+    return undefined
+  }
+}
+
+function readActivationStart(): number {
+  try {
+    const [entry] = globalThis.performance.getEntriesByType('navigation') as (PerformanceEntry & { activationStart?: number })[]
+    const activationStart = entry?.activationStart
+    return typeof activationStart === 'number' && Number.isFinite(activationStart) && activationStart > 0 ? activationStart : 0
+  } catch {
+    return 0
+  }
+}
+
+function readStartsHidden(): boolean {
+  const doc = (globalThis as { document?: Document & { prerendering?: boolean } }).document
+  if (doc === undefined) {
+    return true
+  }
+  // A prerendered document is hidden until activation, and web-vitals measures it from activation.
+  return doc.visibilityState === 'hidden' && doc.prerendering !== true
+}
+
+// web-vitals stops observing LCP at the first `keydown` or `click`, and when the page is hidden.
+// A route change before that point is the application's own redirect. A route change after it
+// follows the user, and `reportSoftNavs` owns those navigations.
+function subscribeDocumentEnd(onEnd: () => void): () => void {
+  const target = globalThis as unknown as Partial<Pick<Window, 'addEventListener' | 'removeEventListener'>>
+  const doc = (globalThis as { document?: Document }).document
+  if (target.addEventListener === undefined || target.removeEventListener === undefined || doc === undefined) {
+    return () => undefined
+  }
+  const end = () => {
+    stop()
+    onEnd()
+  }
+  const onVisibilityChange = () => {
+    if (doc.visibilityState === 'hidden') {
+      end()
+    }
+  }
+  const stop = () => {
+    target.removeEventListener?.('keydown', end, true)
+    target.removeEventListener?.('click', end, true)
+    doc.removeEventListener('visibilitychange', onVisibilityChange, true)
+  }
+  target.addEventListener('keydown', end, true)
+  target.addEventListener('click', end, true)
+  doc.addEventListener('visibilitychange', onVisibilityChange, true)
+  return stop
+}
+
+function defaultEnvironment(): RouteHandoffEnvironment {
+  return {
+    now: () => globalThis.performance.now(),
+    getUrl: readCurrentUrl,
+    subscribeNavigation: observeFrustrationNavigations,
+    subscribeEnd: subscribeDocumentEnd,
+    activationStart: readActivationStart,
+    startsHidden: readStartsHidden,
+    defer: (callback) => {
+      setTimeout(callback, 0)
+    },
+  }
+}
+
+function routeKey(page: Pick<HandoffPage, 'route' | 'url'>): string | undefined {
+  if (page.route !== undefined) {
+    return `route:${page.route}`
+  }
+  // A URL without a route is compared by path, because the query string of a redirect page can
+  // change without a new page, and it can carry secrets.
+  return page.url === undefined ? undefined : `url:${page.url.origin}${page.url.pathname}${page.url.hash}`
+}
+
+function pageUrlAttributes(sessionManager: BrowserSessionManager | undefined, url: URL | undefined): Attributes {
+  const attributes: Attributes = {}
+  if (url === undefined || sessionManager === undefined) {
+    return attributes
+  }
+  try {
+    const urlAttributes = sessionManager.getUrlAttributes(url)
+    if (urlAttributes !== undefined) {
+      setOwn(attributes, ATTR_LOGFIRE_PAGE_URL_FULL, urlAttributes.full)
+      setOwn(attributes, ATTR_LOGFIRE_PAGE_URL_PATH, urlAttributes.path)
+    }
+  } catch {
+    // A consumer URL callback must not suppress the report.
+  }
+  return attributes
+}
+
+/**
+ * Records the pages that a document shows before the first input. Each page that hands the screen
+ * to another route before then gets a `route_handoff` span, sent when the handoff happens.
+ * Returns `undefined` for a document that starts hidden, as web-vitals reports no LCP for it.
+ */
+export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTracker | undefined {
+  const environment = { ...defaultEnvironment(), ...options.environment }
+  const { sessionManager, tracer } = options
+  if (environment.startsHidden()) {
+    return undefined
+  }
+
+  const landingUrl = environment.getUrl()
+  const pages: HandoffPage[] = [
+    { route: sessionManager.getRouteName(landingUrl), url: landingUrl, startedAt: environment.activationStart() },
+  ]
+  let ended = false
+  let pendingAt: number | undefined
+  let stopNavigation: (() => void) | undefined
+  let stopEnd: (() => void) | undefined
+
+  const stopListening = () => {
+    stopNavigation?.()
+    stopNavigation = undefined
+    stopEnd?.()
+    stopEnd = undefined
+  }
+
+  const reportHandoff = (from: HandoffPage, index: number, to: HandoffPage) => {
+    try {
+      const attributes: Attributes = {
+        'logfire.span_type': 'log',
+        'route_handoff.duration': to.startedAt - from.startedAt,
+        'route_handoff.index': index,
+        ...pageUrlAttributes(sessionManager, from.url),
+      }
+      if (from.route !== undefined) {
+        setOwn(attributes, ATTR_LOGFIRE_PAGE_ROUTE, from.route)
+      }
+      if (to.route !== undefined) {
+        setOwn(attributes, 'route_handoff.to_route', to.route)
+      }
+      const span = tracer.startSpan(ROUTE_HANDOFF_SPAN_NAME)
+      try {
+        span.setAttributes(attributes)
+      } finally {
+        span.end()
+      }
+    } catch (error) {
+      diag.error('logfire-browser: failed to report a route handoff', error)
+    }
+  }
+
+  // The route is read one task after the URL change, because some routers change the URL before
+  // the route. The handoff time is the URL change, when the previous page stopped owning the screen.
+  const resolvePending = () => {
+    const at = pendingAt
+    pendingAt = undefined
+    if (at === undefined || pages.length >= MAX_PAGES) {
+      return
+    }
+    const url = environment.getUrl()
+    const next: HandoffPage = { route: sessionManager.getRouteName(url), url, startedAt: at }
+    const previous = pages[pages.length - 1]
+    if (previous === undefined || routeKey(previous) === routeKey(next)) {
+      return
+    }
+    pages.push(next)
+    reportHandoff(previous, pages.length - 2, next)
+  }
+
+  try {
+    stopNavigation = environment.subscribeNavigation(() => {
+      if (ended) {
+        return
+      }
+      if (pendingAt === undefined) {
+        pendingAt = environment.now()
+        environment.defer(resolvePending)
+      }
+    })
+    stopEnd = environment.subscribeEnd(() => {
+      ended = true
+      stopListening()
+    })
+  } catch (error) {
+    stopListening()
+    diag.error('logfire-browser: failed to observe route handoffs', error)
+    return undefined
+  }
+
+  return {
+    pageAt(time) {
+      for (let index = pages.length - 1; index >= 0; index--) {
+        const page = pages[index]
+        if (page !== undefined && page.startedAt <= time) {
+          return { index, page }
+        }
+      }
+      return pages[0] === undefined ? undefined : { index: 0, page: pages[0] }
+    },
+    landingRoute() {
+      return pages[0]?.route
+    },
+    handoffCount() {
+      return pages.length - 1
+    },
+    stop() {
+      ended = true
+      stopListening()
+    },
+  }
+}
+
+interface RouteClockLcpMetric {
+  value: number
+  navigationType?: string
+  attribution: {
+    lcpEntry?: { startTime: number }
+    resourceLoadDuration?: number
+    elementRenderDelay?: number
+  }
+}
+
+function rateLcp(value: number): 'good' | 'needs-improvement' | 'poor' {
+  return value > LCP_POOR_MS ? 'poor' : value > LCP_GOOD_MS ? 'needs-improvement' : 'good'
+}
+
+function finiteOrZero(value: number | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+}
+
+/**
+ * Returns how a document LCP report changes when its winning paint belongs to a later page.
+ * `undefined` means the report stays as it is: no handoff happened, the paint time is unknown, or
+ * the metric belongs to a soft navigation or a back/forward cache restore.
+ * `remove` lists attributes that do not apply to the page's own clock.
+ */
+export function routeClockLcp(
+  metric: RouteClockLcpMetric,
+  tracker: RouteHandoffTracker,
+  sessionManager: BrowserSessionManager | undefined
+): { attributes: Attributes; remove: string[] } | undefined {
+  if (metric.navigationType === 'soft-navigation' || metric.navigationType === 'back-forward-cache') {
+    return undefined
+  }
+  if (tracker.handoffCount() === 0) {
+    return undefined
+  }
+  const paintTime = metric.attribution.lcpEntry?.startTime
+  if (typeof paintTime !== 'number' || !Number.isFinite(paintTime)) {
+    return undefined
+  }
+  const owner = tracker.pageAt(paintTime)
+  if (owner === undefined) {
+    return undefined
+  }
+  const attributes: Attributes = { 'web_vital.lcp.handed_off': true }
+  if (owner.index === 0) {
+    // The landing page painted its own largest content before it handed off. The report keeps the
+    // document clock, and the marker lets a consumer rank the page by its handoff time instead.
+    return { attributes, remove: [] }
+  }
+
+  const value = Math.max(paintTime - owner.page.startedAt, 0)
+  // The sub-parts are re-based on the page's clock, so they still add up to the value. Time spent
+  // before the page started is not this page's time, so it leaves the earliest part first.
+  const renderDelay = Math.min(finiteOrZero(metric.attribution.elementRenderDelay), value)
+  const loadDuration = Math.min(finiteOrZero(metric.attribution.resourceLoadDuration), value - renderDelay)
+  const loadDelay = value - renderDelay - loadDuration
+  setOwn(attributes, 'web_vital.value', value)
+  setOwn(attributes, 'web_vital.rating', rateLcp(value))
+  setOwn(attributes, 'web_vital.lcp.clock', 'route')
+  setOwn(attributes, 'web_vital.lcp.document_value', metric.value)
+  setOwn(attributes, 'web_vital.lcp.resource_load_delay', loadDelay)
+  setOwn(attributes, 'web_vital.lcp.resource_load_duration', loadDuration)
+  setOwn(attributes, 'web_vital.lcp.element_render_delay', renderDelay)
+  setOwn(attributes, 'web_vital.lcp.page_index', owner.index)
+  const remove = ['web_vital.delta', 'web_vital.lcp.time_to_first_byte', ATTR_LOGFIRE_PAGE_ROUTE]
+  if (owner.page.route !== undefined) {
+    setOwn(attributes, ATTR_LOGFIRE_PAGE_ROUTE, owner.page.route)
+    remove.pop()
+  }
+  const landingRoute = tracker.landingRoute()
+  if (landingRoute !== undefined) {
+    setOwn(attributes, 'web_vital.lcp.landing_route', landingRoute)
+  }
+  const urlAttributes = pageUrlAttributes(sessionManager, owner.page.url)
+  for (const [key, attributeValue] of Object.entries(urlAttributes)) {
+    setOwn(attributes, key, attributeValue)
+  }
+  if (urlAttributes[ATTR_LOGFIRE_PAGE_URL_FULL] === undefined) {
+    remove.push(ATTR_LOGFIRE_PAGE_URL_FULL, ATTR_LOGFIRE_PAGE_URL_PATH)
+  }
+  return { attributes, remove }
+}
