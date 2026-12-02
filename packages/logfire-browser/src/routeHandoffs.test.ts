@@ -1,11 +1,11 @@
 /** @vitest-environment jsdom */
 import type { Tracer } from '@opentelemetry/api'
-import { describe, expect, it, vi } from 'vite-plus/test'
+import { beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import type { BrowserSessionManager } from './browserSession'
 import type { RouteHandoffEnvironment, RouteHandoffTracker } from './routeHandoffs'
 
-import { routeClockLcp, startRouteHandoffs } from './routeHandoffs'
+import { resetRouteHandoffsForTests, routeClockLcp, startRouteHandoffs } from './routeHandoffs'
 
 const ROUTES: Record<string, string> = {
   '/auth/callback': '/auth/callback',
@@ -20,14 +20,25 @@ interface RecordedSpan {
   attributes: Record<string, unknown>
 }
 
+beforeEach(() => {
+  resetRouteHandoffsForTests()
+})
+
 function createHarness(
-  options: { startsHidden?: boolean; activationStart?: number; startUrl?: string; prerendered?: boolean; documentInput?: boolean } = {}
+  options: {
+    startsHidden?: boolean
+    activationStart?: number
+    startUrl?: string
+    prerendered?: boolean
+    documentInput?: boolean
+    inputSeen?: boolean
+  } = {}
 ) {
   let currentUrl = new URL(`https://app.example${options.startUrl ?? '/auth/callback?code=secret&state=secret'}`)
   let time = 0
   const deferred: (() => void)[] = []
   let notifyNavigation: (() => void) | undefined
-  let notifyEnd: (() => void) | undefined
+  let notifyEnd: ((inputTime?: number) => void) | undefined
   let activate: (() => void) | undefined
   let activationStart = options.prerendered === true ? 0 : (options.activationStart ?? 0)
   const spans: RecordedSpan[] = []
@@ -60,6 +71,7 @@ function createHarness(
     },
     activationStart: () => activationStart,
     startsHidden: () => options.startsHidden ?? false,
+    inputSeen: () => options.inputSeen ?? false,
     whenActivated(onActivated) {
       if (options.prerendered !== true) {
         onActivated()
@@ -97,8 +109,8 @@ function createHarness(
         callback()
       }
     },
-    endDocument() {
-      notifyEnd?.()
+    endDocument(inputTime?: number) {
+      notifyEnd?.(inputTime)
     },
     activate(at: number) {
       time = at
@@ -298,6 +310,35 @@ describe('route handoffs', () => {
     expect(harness.spans).toEqual([])
     expect(started(harness.tracker).handoffCount()).toBe(0)
     expect(started(harness.tracker).landingRoute()).toBe('/unnamed')
+  })
+
+  it('does not report a navigation that an earlier application input listener started', () => {
+    const harness = createHarness()
+    harness.navigate('/settings', 900)
+    harness.endDocument(900)
+    harness.settle()
+
+    expect(harness.spans).toEqual([])
+  })
+
+  it('does not track a document that already had its first input', () => {
+    expect(createHarness({ inputSeen: true }).tracker).toBeUndefined()
+  })
+
+  it('records a query-only URL change of the same route', () => {
+    const harness = createHarness()
+    harness.navigate('/projects/1?tab=overview', 1000)
+    harness.settle()
+    harness.navigate('/projects/1?tab=live', 2000)
+    harness.settle()
+
+    const sessionManager = {
+      getRouteName: (url?: URL) => harness.sessionManager.getRouteName(url),
+      getUrlAttributes: (url: URL) => ({ full: url.href, path: url.pathname }),
+    } as unknown as BrowserSessionManager
+    expect(routeClockLcp(lcpMetric(2500), started(harness.tracker), sessionManager)?.attributes['logfire.page.url.full']).toBe(
+      'https://app.example/projects/1?tab=live'
+    )
   })
 
   it('discards a pending redirect on an explicit stop', () => {

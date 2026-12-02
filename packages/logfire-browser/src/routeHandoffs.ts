@@ -54,8 +54,13 @@ export interface RouteHandoffEnvironment {
   getUrl: () => URL | undefined
   /** Calls `onNavigate` synchronously for each URL change. Returns a function that stops it. */
   subscribeNavigation: (onNavigate: () => void) => () => void
-  /** Calls `onEnd` once at the first `keydown` or `click`, or when the document becomes hidden. */
-  subscribeEnd: (onEnd: () => void) => () => void
+  /**
+   * Calls `onEnd` once at the first `keydown` or `click`, with the input time on the performance
+   * clock, or when the document becomes hidden. Returns a function that stops it.
+   */
+  subscribeEnd: (onEnd: (inputTime?: number) => void) => () => void
+  /** True if the document already had its first input, for example before a second `configure()`. */
+  inputSeen: () => boolean
   activationStart: () => number
   startsHidden: () => boolean
   /** Calls `onActivated` once the document is active, at once for a document that is not prerendered. Returns a function that cancels it. */
@@ -115,20 +120,41 @@ function whenDocumentActivated(onActivated: () => void): () => void {
 // web-vitals stops observing LCP at the first trusted `keydown` or `click`, and when the page is
 // hidden. A route change before that point is the application's own redirect. A route change after
 // it follows the user, and `reportSoftNavs` owns those navigations.
-function subscribeDocumentEnd(onEnd: () => void): () => void {
+// The first input ends the period for the whole document, also for a tracker that a later
+// `configure()` starts.
+let documentInputSeen = false
+
+export function resetRouteHandoffsForTests(): void {
+  documentInputSeen = false
+}
+
+function readInputSeen(): boolean {
+  if (documentInputSeen) {
+    return true
+  }
+  try {
+    // Chromium buffers the first input of the document, so a late `configure()` can see it.
+    return globalThis.performance.getEntriesByType('first-input').length > 0
+  } catch {
+    return false
+  }
+}
+
+function subscribeDocumentEnd(onEnd: (inputTime?: number) => void): () => void {
   const target = globalThis as unknown as Partial<Pick<Window, 'addEventListener' | 'removeEventListener'>>
   const doc = (globalThis as { document?: Document }).document
   if (target.addEventListener === undefined || target.removeEventListener === undefined || doc === undefined) {
     return () => undefined
   }
-  const end = () => {
+  const end = (inputTime?: number) => {
     stop()
-    onEnd()
+    onEnd(inputTime)
   }
   // A synthetic `element.click()` from application code does not end LCP observation in web-vitals.
   const onInput = (event: Event) => {
     if (event.isTrusted) {
-      end()
+      documentInputSeen = true
+      end(event.timeStamp)
     }
   }
   const onVisibilityChange = () => {
@@ -176,6 +202,7 @@ function defaultEnvironment(): RouteHandoffEnvironment {
     getUrl: readCurrentUrl,
     subscribeNavigation: subscribeRouteNavigations,
     subscribeEnd: subscribeDocumentEnd,
+    inputSeen: readInputSeen,
     activationStart: readActivationStart,
     startsHidden: readStartsHidden,
     whenActivated: whenDocumentActivated,
@@ -225,7 +252,7 @@ function pageUrlAttributes(sessionManager: BrowserSessionManager | undefined, ur
 export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTracker | undefined {
   const environment = { ...defaultEnvironment(), ...options.environment }
   const { sessionManager, tracer } = options
-  if (environment.startsHidden()) {
+  if (environment.startsHidden() || environment.inputSeen()) {
     return undefined
   }
 
@@ -292,7 +319,8 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
       previous.route ??= next.route
       previous.laterUrls ??= []
       const laterUrls = previous.laterUrls
-      if (urlKey(pageUrlAt(previous, at)) !== urlKey(url) && laterUrls.length < MAX_PAGES) {
+      // The full URL is compared here, because a `urlAttributes` callback can keep the query string.
+      if (pageUrlAt(previous, at)?.href !== url?.href && laterUrls.length < MAX_PAGES) {
         laterUrls.push({ url, at })
       }
       return
@@ -323,10 +351,15 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
         pendingUrlKey = key
       }
     })
-    stopEnd = environment.subscribeEnd(() => {
+    stopEnd = environment.subscribeEnd((inputTime) => {
       ended = true
       stopListening()
-      // The input handlers of the application run after this capture listener and can navigate.
+      // An application listener that runs before this one can navigate in response to the input.
+      // That navigation follows the user, so it is not a handoff.
+      if (inputTime !== undefined && pendingAt !== undefined && pendingAt >= inputTime) {
+        pendingAt = undefined
+      }
+      // Most input handlers of the application run after this capture listener and can navigate.
       // So a redirect that started before the input resolves now, before its URL can change.
       resolvePending()
     })
