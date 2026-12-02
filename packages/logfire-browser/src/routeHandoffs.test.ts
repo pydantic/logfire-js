@@ -638,6 +638,27 @@ describe('route clock LCP ownership by the page that added the element', () => {
     destination.remove()
   })
 
+  it('walks nested additions of one batch once', () => {
+    const harness = createHarness()
+    harness.navigate('/projects/1', 600)
+    harness.settle()
+    const top = document.createElement('div')
+    document.body.append(top)
+    let parent: Element = top
+    for (let depth = 0; depth < 50; depth++) {
+      const child = document.createElement('div')
+      parent.append(child)
+      parent = child
+    }
+    const walk = vi.spyOn(Element.prototype, 'querySelectorAll')
+    harness.navigate('/settings', 800)
+
+    expect(walk).toHaveBeenCalledTimes(1)
+    expect(harness.tracker?.pageThatAdded(parent)).toBe(1)
+    walk.mockRestore()
+    top.remove()
+  })
+
   it('credits a new element that the destination moves in the same task to the destination', () => {
     const harness = createHarness()
     harness.navigate('/projects/1', 600)

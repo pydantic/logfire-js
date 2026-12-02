@@ -324,13 +324,20 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
   const addedBy = new WeakMap<Node, number>()
   let domObserver: MutationObserver | undefined
   // A moved node keeps the page that first added it. So each added subtree marks its descendants,
-  // and the tree that exists at the start belongs to the landing page.
-  const markOwner = (node: Node, index: number) => {
+  // and the tree that exists at the start belongs to the landing page. One batch reads the final
+  // tree, so a node that an earlier subtree of the batch covered needs no walk of its own. Nested
+  // additions then cost one walk, not one walk for each level.
+  const markOwner = (node: Node, index: number, covered: Set<Node>) => {
+    if (covered.has(node)) {
+      return
+    }
+    covered.add(node)
     if (!addedBy.has(node)) {
       addedBy.set(node, index)
     }
     if (node instanceof Element) {
       for (const descendant of node.querySelectorAll('*')) {
+        covered.add(descendant)
         if (!addedBy.has(descendant)) {
           addedBy.set(descendant, index)
         }
@@ -342,10 +349,11 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
   // route in a microtask or in an earlier task than the deferred read.
   let pendingNodes: Node[] = []
   const recordAddedNodes = (records: MutationRecord[]) => {
+    const covered = new Set<Node>()
     for (const record of records) {
       for (const node of record.addedNodes) {
         if (pendingAt === undefined) {
-          markOwner(node, pages.length - 1)
+          markOwner(node, pages.length - 1, covered)
         } else {
           pendingNodes.push(node)
         }
@@ -355,8 +363,9 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
   const assignPendingNodes = () => {
     const nodes = pendingNodes
     pendingNodes = []
+    const covered = new Set<Node>()
     for (const node of nodes) {
-      markOwner(node, pages.length - 1)
+      markOwner(node, pages.length - 1, covered)
     }
   }
   const takeDomRecords = () => {
@@ -370,7 +379,7 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
       return
     }
     try {
-      markOwner(root, 0)
+      markOwner(root, 0, new Set())
       domObserver = new MutationObserver(recordAddedNodes)
       domObserver.observe(root, { childList: true, subtree: true })
     } catch (error) {
