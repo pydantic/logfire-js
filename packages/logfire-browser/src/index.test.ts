@@ -383,6 +383,16 @@ vi.mock('./webVitals', () => ({
   startBrowserWebVitals: async (options: unknown) => mocks.startBrowserWebVitals(options),
 }))
 
+const routeHandoffMocks = vi.hoisted(() => {
+  const tracker = { stop: () => undefined }
+  return { start: vi.fn<(options: unknown) => typeof tracker>(() => tracker), tracker }
+})
+
+vi.mock('./routeHandoffs', () => ({
+  ROUTE_HANDOFF_SPAN_NAME: 'route_handoff',
+  startRouteHandoffs: (options: unknown) => routeHandoffMocks.start(options),
+}))
+
 vi.mock('./longAnimationFrames', () => ({
   startBrowserLongAnimationFrames: (options: unknown) => mocks.startBrowserLongAnimationFrames(options),
 }))
@@ -2591,6 +2601,22 @@ describe('browser metrics config', () => {
     expect(startCall.sessionManager).toBeDefined()
     const spanProcessors = getLatestSpanProcessors()
     expect(spanProcessors[0]).toBeInstanceOf(BrowserSessionSpanProcessor)
+  })
+
+  it.each([true, {}, { routeClock: false }] as const)('does not track route handoffs for rum.webVitals %j', async (webVitals) => {
+    const before = routeHandoffMocks.start.mock.calls.length
+    cleanup = configure({ rum: { webVitals }, traceUrl: 'http://localhost:8989/client-traces' })
+    await waitForConfigureMicrotasks()
+
+    expect(routeHandoffMocks.start.mock.calls.length).toBe(before)
+    expect((mocks.webVitalsStartCalls[0] as { routeHandoffs?: unknown }).routeHandoffs).toBeUndefined()
+  })
+
+  it('passes the route handoff tracker to Web Vitals when rum.webVitals.routeClock is true', async () => {
+    cleanup = configure({ rum: { webVitals: { routeClock: true } }, traceUrl: 'http://localhost:8989/client-traces' })
+    await waitForConfigureMicrotasks()
+
+    expect((mocks.webVitalsStartCalls[0] as { routeHandoffs?: unknown }).routeHandoffs).toBe(routeHandoffMocks.tracker)
   })
 
   it('passes soft-navigation configuration with the metric recorder', async () => {
