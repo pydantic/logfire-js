@@ -56,6 +56,8 @@ export interface RouteHandoffTracker {
    * and an element that was in the DOM before `configure()` belong to the landing page.
    */
   pageThatAdded(element: Element | null | undefined): number | undefined
+  /** When a Back or Forward press ended the period, on the performance clock. */
+  traversedAt(): number | undefined
   stop(): void
 }
 
@@ -297,10 +299,15 @@ function pageUrlAttributes(sessionManager: BrowserSessionManager | undefined, ur
 export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTracker | undefined {
   const environment = { ...defaultEnvironment(), ...options.environment }
   const { sessionManager, tracer } = options
-  if (documentTrackerStarted || environment.startsHidden() || environment.inputSeen()) {
+  if (documentTrackerStarted) {
     return undefined
   }
+  // A `configure()` that cannot track also claims the document, so a later one cannot start a
+  // chain from a later page with the document start as its clock.
   documentTrackerStarted = true
+  if (environment.startsHidden() || environment.inputSeen()) {
+    return undefined
+  }
 
   // A prerendered document starts tracking at activation. The user did not see a redirect during
   // prerendering, and web-vitals measures LCP from activation.
@@ -315,20 +322,14 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
   // Until the first input, the tracker records which page added each DOM node. A paint of an
   // element that an earlier page added belongs to that page, even if it paints after the handoff.
   const addedBy = new WeakMap<Node, number>()
-  let unassignedNodes: Node[] = []
   let domObserver: MutationObserver | undefined
   const recordAddedNodes = (records: MutationRecord[]) => {
     for (const record of records) {
       for (const node of record.addedNodes) {
-        if (addedBy.has(node)) {
-          continue
-        }
-        // A node added while a URL change waits for its route belongs to the page that the change
-        // resolves to.
-        if (pendingAt === undefined) {
+        // A node added while a URL change waits for its route can belong to either page. It counts
+        // for the earlier page, so an unclear paint keeps the earlier clock and a larger value.
+        if (!addedBy.has(node)) {
           addedBy.set(node, pages.length - 1)
-        } else {
-          unassignedNodes.push(node)
         }
       }
     }
@@ -337,14 +338,6 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
     if (domObserver !== undefined) {
       recordAddedNodes(domObserver.takeRecords())
     }
-  }
-  const assignWaitingNodes = () => {
-    for (const node of unassignedNodes) {
-      if (!addedBy.has(node)) {
-        addedBy.set(node, pages.length - 1)
-      }
-    }
-    unassignedNodes = []
   }
   const observeDom = () => {
     const root = (globalThis as { document?: Document }).document?.documentElement
@@ -360,6 +353,7 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
     }
   }
   let domObserved = false
+  let traversalTime: number | undefined
 
   const stopListening = () => {
     takeDomRecords()
@@ -418,11 +412,7 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
   // the route. The handoff time is the URL change, when the previous page stopped owning the screen.
   const resolvePending = () => {
     takeDomRecords()
-    try {
-      resolvePendingPage()
-    } finally {
-      assignWaitingNodes()
-    }
+    resolvePendingPage()
   }
 
   const resolvePendingPage = () => {
@@ -490,6 +480,9 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
     }
     ended = true
     stopListening()
+    if (traversal !== undefined) {
+      traversalTime = environment.now()
+    }
     if (pages.length === 0) {
       return true
     }
@@ -562,7 +555,9 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
       // An explicit stop discards a pending redirect. Its URL can change before the deferred read.
       pendingAt = undefined
       stopListening()
-      assignWaitingNodes()
+    },
+    traversedAt() {
+      return traversalTime
     },
     pageByIndex(index) {
       return pages[index]
@@ -623,6 +618,12 @@ export function routeClockLcp(
   }
   const paintTime = metric.attribution.lcpEntry?.startTime
   if (typeof paintTime !== 'number' || !Number.isFinite(paintTime)) {
+    return undefined
+  }
+  // web-vitals keeps observing LCP after a Back or Forward press, but the tracker does not. So a
+  // later paint keeps the document clock.
+  const traversedAt = tracker.traversedAt()
+  if (traversedAt !== undefined && paintTime >= traversedAt) {
     return undefined
   }
   const onScreen = tracker.pageAt(paintTime)

@@ -118,6 +118,10 @@ function createHarness(
     traverse(traversal: 'certain' | 'possible') {
       return notifyEnd?.({ traversal })
     },
+    traverseAt(at: number) {
+      time = at
+      return notifyEnd?.({ traversal: 'certain' })
+    },
     activate(at: number) {
       time = at
       activationStart = options.activationStart ?? at
@@ -481,18 +485,46 @@ describe('route clock LCP ownership by the page that added the element', () => {
     spinner.remove()
   })
 
-  it('re-clocks an element that the destination added, also in the task of the redirect', () => {
+  it('re-clocks an element that the destination added after the handoff', () => {
     const harness = createHarness()
     harness.navigate('/projects/1', 600)
+    harness.settle()
     const heading = document.createElement('h1')
     const text = document.createElement('span')
     heading.append(text)
     document.body.append(heading)
-    harness.settle()
 
     const change = routeClockLcp(lcpOf(text, 900), started(harness.tracker), harness.sessionManager)
     expect([change?.attributes['logfire.page.route'], change?.attributes['web_vital.value']]).toEqual(['/projects/:id', 300])
     heading.remove()
+  })
+
+  it('keeps the document clock for an element added while the URL change waits for its route', () => {
+    const harness = createHarness()
+    harness.navigate('/projects/1', 600)
+    const splash = document.createElement('p')
+    document.body.append(splash)
+    harness.settle()
+
+    expect(
+      routeClockLcp(lcpOf(splash, 900), started(harness.tracker), harness.sessionManager)?.attributes['web_vital.value']
+    ).toBeUndefined()
+    splash.remove()
+  })
+
+  it('leaves a paint after a Back or Forward press unchanged', () => {
+    const harness = createHarness()
+    harness.navigate('/projects/1', 600)
+    harness.settle()
+    harness.traverseAt(1000)
+
+    expect(routeClockLcp(lcpMetric(1500), started(harness.tracker), harness.sessionManager)).toBeUndefined()
+    expect(routeClockLcp(lcpMetric(900), started(harness.tracker), harness.sessionManager)?.attributes['web_vital.value']).toBe(300)
+  })
+
+  it('lets a hidden first configure claim the document', () => {
+    expect(createHarness({ startsHidden: true }).tracker).toBeUndefined()
+    expect(createHarness().tracker).toBeUndefined()
   })
 
   it('keeps the document clock for an element that was detached before the report', () => {

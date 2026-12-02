@@ -830,15 +830,24 @@ The route clock has these limits:
   is not a new page for it, so a hash router needs `getRouteName`.
 - The page that added the winning element to the DOM owns the LCP, also when
   the element paints after the handoff. The tracker records added elements
-  until the first input. If it cannot tell, for example because the element
-  was removed before the report or a later route reused it, the span keeps the
-  document clock. So a miss reports a larger value, never a smaller one.
+  until the first input. An element added while a URL change waits for its
+  route, in the same task, counts for the earlier page. If the tracker cannot
+  tell, for example because the element was removed before the report, the
+  span keeps the document clock. A router that changes the route before the
+  outgoing page stops adding content can still credit that content to the next
+  route.
 - A trusted `keydown` or `click`, a Back or Forward press, or a hidden page
-  ends the handoff period. A navigation on `pointerdown` before a click counts
-  as a handoff, because web-vitals also keeps observing LCP after it.
-- Only the first `configure()` of a document tracks handoffs. A later
-  `configure()` keeps the document clock. So does a first `configure()` after
-  the first input of the document.
+  ends the handoff period. A paint after a Back or Forward press keeps the
+  document clock. A navigation on `pointerdown` before a click counts as a
+  handoff, because web-vitals also keeps observing LCP after it. Without the
+  Navigation API, a Back press that changes only the hash looks like a hash
+  redirect and counts as a handoff.
+- Only the first `configure()` of a document tracks handoffs, also when it
+  cannot track because the page is hidden. A later `configure()` keeps the
+  document clock. So does a first `configure()` after the first input, in a
+  browser that exposes the `first-input` entry, such as Chromium. Call
+  `configure()` at startup. A first `configure()` after a redirect treats the
+  current page as the landing page and measures it from the document start.
 - An application capture listener that the page adds before `configure()` can
   navigate on the first input before the tracker sees that input. A redirect
   that was still pending then is not reported.
