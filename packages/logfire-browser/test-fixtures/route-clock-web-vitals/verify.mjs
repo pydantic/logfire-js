@@ -1,6 +1,6 @@
 /* eslint-disable typescript/no-unsafe-argument, typescript/no-unsafe-assignment, typescript/no-unsafe-call, typescript/no-unsafe-member-access, typescript/no-unsafe-return, typescript/strict-boolean-expressions */
 const scenario = process.argv[2]
-assert(['enabled', 'disabled', 'landing'].includes(scenario), 'usage: verify.mjs enabled|disabled|landing')
+assert(['enabled', 'disabled', 'landing', 'microtask'].includes(scenario), 'usage: verify.mjs enabled|disabled|landing|microtask')
 
 const response = await fetch('http://127.0.0.1:4196/receipts')
 assert(response.ok, `receipt request failed: ${String(response.status)}`)
@@ -16,7 +16,8 @@ const lcps = spans.filter((span) => span.name === 'web_vital.lcp').map(attribute
 assert(lcps.length === 1, `expected one LCP span, got ${String(lcps.length)}`)
 const [lcp] = lcps
 
-if (scenario === 'enabled') {
+// In the microtask scenario, the destination renders before the tracker reads its route.
+if (scenario === 'enabled' || scenario === 'microtask') {
   assert(state.routeClock === true, 'enabled fixture did not enable the route clock')
   assert(handoffs.length === 1, `expected one route_handoff span, got ${String(handoffs.length)}`)
   const [handoff] = handoffs

@@ -324,7 +324,7 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
   const addedBy = new WeakMap<Node, number>()
   let domObserver: MutationObserver | undefined
   // A moved node keeps the page that first added it. So each added subtree marks its descendants,
-  // and a node that leaves the DOM without a mark was there before `configure()`.
+  // and the tree that exists at the start belongs to the landing page.
   const markOwner = (node: Node, index: number) => {
     if (!addedBy.has(node)) {
       addedBy.set(node, index)
@@ -337,20 +337,26 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
       }
     }
   }
+  // A node added after a URL change waits until the route is read. Then it belongs to the next page
+  // if the URL change started one, and to the current page if not. A framework can render the next
+  // route in a microtask or in an earlier task than the deferred read.
+  let pendingNodes: Node[] = []
   const recordAddedNodes = (records: MutationRecord[]) => {
-    // The records arrive in a batch, after the DOM already holds the final tree. So removals are
-    // marked first, before an added container's descendant scan can claim a node moved into it.
-    for (const record of records) {
-      for (const node of record.removedNodes) {
-        markOwner(node, 0)
-      }
-    }
     for (const record of records) {
       for (const node of record.addedNodes) {
-        // A node added while a URL change waits for its route can belong to either page. It counts
-        // for the earlier page, so an unclear paint keeps the earlier clock and a larger value.
-        markOwner(node, pages.length - 1)
+        if (pendingAt === undefined) {
+          markOwner(node, pages.length - 1)
+        } else {
+          pendingNodes.push(node)
+        }
       }
+    }
+  }
+  const assignPendingNodes = () => {
+    const nodes = pendingNodes
+    pendingNodes = []
+    for (const node of nodes) {
+      markOwner(node, pages.length - 1)
     }
   }
   const takeDomRecords = () => {
@@ -364,6 +370,7 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
       return
     }
     try {
+      markOwner(root, 0)
       domObserver = new MutationObserver(recordAddedNodes)
       domObserver.observe(root, { childList: true, subtree: true })
     } catch (error) {
@@ -432,6 +439,7 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
   const resolvePending = () => {
     takeDomRecords()
     resolvePendingPage()
+    assignPendingNodes()
   }
 
   const resolvePendingPage = () => {
@@ -465,6 +473,12 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
 
   const start = () => {
     if (ended) {
+      return
+    }
+    // A prerendered document can activate in a hidden tab. web-vitals then reports no LCP.
+    if (environment.startsHidden()) {
+      ended = true
+      stopListening()
       return
     }
     const landingUrl = environment.getUrl()
@@ -575,6 +589,7 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
       ended = true
       // An explicit stop discards a pending redirect. Its URL can change before the deferred read.
       pendingAt = undefined
+      assignPendingNodes()
       stopListening()
     },
     traversedAt() {
@@ -645,7 +660,7 @@ export function routeClockLcp(
   // later paint keeps the document clock.
   const traversedAt = tracker.traversedAt()
   if (traversedAt !== undefined && paintTime >= traversedAt) {
-    return undefined
+    return { attributes: { 'web_vital.lcp.handed_off': true }, remove: [] }
   }
   const onScreen = tracker.pageAt(paintTime)
   if (onScreen === undefined) {

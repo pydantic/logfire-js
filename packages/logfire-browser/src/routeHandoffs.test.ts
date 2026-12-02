@@ -42,6 +42,7 @@ function createHarness(
   let notifyEnd: ((signal: RouteHandoffEndSignal) => boolean) | undefined
   let activate: (() => void) | undefined
   let activationStart = options.prerendered === true ? 0 : (options.activationStart ?? 0)
+  let hidden = options.startsHidden ?? false
   const spans: RecordedSpan[] = []
   const sessionManager =
     options.sessionManager ??
@@ -73,7 +74,7 @@ function createHarness(
       }
     },
     activationStart: () => activationStart,
-    startsHidden: () => options.startsHidden ?? false,
+    startsHidden: () => hidden,
     inputSeen: () => options.inputSeen ?? false,
     whenActivated(onActivated) {
       if (options.prerendered !== true) {
@@ -126,6 +127,9 @@ function createHarness(
       time = at
       activationStart = options.activationStart ?? at
       activate?.()
+    },
+    hide() {
+      hidden = true
     },
     get listening() {
       return notifyNavigation !== undefined
@@ -482,6 +486,17 @@ describe('route handoffs', () => {
     expect(harness.spans.map((span) => span.attributes['route_handoff.duration'])).toEqual([600])
   })
 
+  it('stops a prerendered document that activates in a hidden tab', () => {
+    const harness = createHarness({ prerendered: true })
+    harness.hide()
+    harness.activate(5000)
+    harness.navigate('/projects/1', 5600)
+    harness.settle()
+
+    expect(harness.spans).toEqual([])
+    expect(harness.listening).toBe(false)
+  })
+
   it('does not track a document that starts hidden', () => {
     const harness = createHarness({ startsHidden: true })
 
@@ -521,11 +536,23 @@ describe('route clock LCP ownership by the page that added the element', () => {
     heading.remove()
   })
 
-  it('keeps the document clock for an element added while the URL change waits for its route', () => {
+  it('credits an element added while the URL change waits for its route to the next page', () => {
     const harness = createHarness()
     harness.navigate('/projects/1', 600)
+    const heading = document.createElement('h1')
+    document.body.append(heading)
+    harness.settle()
+
+    const change = routeClockLcp(lcpOf(heading, 900), started(harness.tracker), harness.sessionManager)
+    expect([change?.attributes['logfire.page.route'], change?.attributes['web_vital.value']]).toEqual(['/projects/:id', 300])
+    heading.remove()
+  })
+
+  it('keeps the document clock for an element added in the same task before the URL change', () => {
+    const harness = createHarness()
     const splash = document.createElement('p')
     document.body.append(splash)
+    harness.navigate('/projects/1', 600)
     harness.settle()
 
     expect(
@@ -534,14 +561,44 @@ describe('route clock LCP ownership by the page that added the element', () => {
     splash.remove()
   })
 
-  it('leaves a paint after a Back or Forward press unchanged', () => {
+  it('credits an element added during a URL change that keeps the page to that page', () => {
+    const harness = createHarness()
+    harness.navigate('/auth/callback?step=2', 300)
+    const status = document.createElement('p')
+    document.body.append(status)
+    harness.settle()
+    harness.navigate('/projects/1', 600)
+    harness.settle()
+
+    expect(
+      routeClockLcp(lcpOf(status, 900), started(harness.tracker), harness.sessionManager)?.attributes['web_vital.value']
+    ).toBeUndefined()
+    status.remove()
+  })
+
+  it('credits an element added during a URL change that an input cancels to the current page', () => {
+    const harness = createHarness()
+    harness.navigate('/projects/1', 600)
+    const status = document.createElement('p')
+    document.body.append(status)
+    harness.endDocument(500)
+
+    expect(harness.tracker?.handoffCount()).toBe(0)
+    expect(harness.tracker?.pageThatAdded(status)).toBe(0)
+    status.remove()
+  })
+
+  it('keeps the document clock for a paint after a Back or Forward press', () => {
     const harness = createHarness()
     harness.navigate('/projects/1', 600)
     harness.settle()
     const destination = addedElement()
     harness.traverseAt(1000)
 
-    expect(routeClockLcp(lcpOf(destination, 1500), started(harness.tracker), harness.sessionManager)).toBeUndefined()
+    expect(routeClockLcp(lcpOf(destination, 1500), started(harness.tracker), harness.sessionManager)).toEqual({
+      attributes: { 'web_vital.lcp.handed_off': true },
+      remove: [],
+    })
     expect(routeClockLcp(lcpOf(destination, 900), started(harness.tracker), harness.sessionManager)?.attributes['web_vital.value']).toBe(
       300
     )
@@ -578,6 +635,38 @@ describe('route clock LCP ownership by the page that added the element', () => {
       routeClockLcp(lcpOf(image, 900), started(harness.tracker), harness.sessionManager)?.attributes['web_vital.value']
     ).toBeUndefined()
     splash.remove()
+    destination.remove()
+  })
+
+  it('credits a new element that the destination moves in the same task to the destination', () => {
+    const harness = createHarness()
+    harness.navigate('/projects/1', 600)
+    harness.settle()
+    const first = document.createElement('section')
+    const second = document.createElement('section')
+    document.body.append(first, second)
+    const image = document.createElement('img')
+    first.append(image)
+    second.append(image)
+
+    expect(routeClockLcp(lcpOf(image, 900), started(harness.tracker), harness.sessionManager)?.attributes['web_vital.value']).toBe(300)
+    first.remove()
+    second.remove()
+  })
+
+  it('credits a new element inside a moved existing container to the destination', () => {
+    const existing = document.createElement('div')
+    document.body.append(existing)
+    const harness = createHarness()
+    harness.navigate('/projects/1', 600)
+    harness.settle()
+    const heading = document.createElement('h1')
+    existing.append(heading)
+    const destination = document.createElement('main')
+    document.body.append(destination)
+    destination.append(existing)
+
+    expect(routeClockLcp(lcpOf(heading, 900), started(harness.tracker), harness.sessionManager)?.attributes['web_vital.value']).toBe(300)
     destination.remove()
   })
 

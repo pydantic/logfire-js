@@ -316,8 +316,9 @@ Every LCP span of a document that handed off carries
 element before it handed off, the span keeps the browser's value and
 describes the landing route.
 If the paint time is unknown, the span stays as it is. Web Vitals metrics
-always record the browser's value. A document that starts hidden gets no
-handoff spans, because the browser reports no LCP for it.
+always record the browser's value. A document that starts hidden, or a
+prerendered document that activates in a hidden tab, gets no handoff spans,
+because the browser reports no LCP for it.
 
 The route clock has these limits:
 
@@ -325,8 +326,10 @@ The route clock has these limits:
   is not a new page for it, so a hash router needs `getRouteName`.
 - The page that added the winning element to the DOM owns the LCP, also when
   the element paints after the handoff. The tracker records added elements
-  until the first input. An element added while a URL change waits for its
-  route, in the same task, counts for the earlier page. If the tracker cannot
+  until the first input. An element added after a URL change, before the
+  tracker reads the route one task later, counts for the next page if the URL
+  change started one. An element added before the URL change counts for the
+  earlier page. If the tracker cannot
   tell, for example because the element was removed before the report, the
   span keeps the document clock. A router that changes the route before the
   outgoing page stops adding content can still credit that content to the next

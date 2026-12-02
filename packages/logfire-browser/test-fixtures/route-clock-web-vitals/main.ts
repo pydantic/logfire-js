@@ -19,6 +19,8 @@ const routeClock = params.get('enabled') !== 'false'
 // In the landing mode, the callback page adds its largest element in the task that redirects, so
 // the element paints after the handoff.
 const landingElement = params.get('mode') === 'landing'
+// In the microtask mode, the destination renders in a microtask after the URL change, as Vue does.
+const microtaskRender = params.get('mode') === 'microtask'
 const state: AcceptanceState = { phase: 'starting', routeClock, userAgent: navigator.userAgent }
 window.logfireRouteClockWebVitalsState = state
 
@@ -49,8 +51,12 @@ async function run(): Promise<void> {
     content.replaceChildren(splash)
   }
   history.replaceState({}, '', '/projects/1')
-  // The destination loads its own data before it paints content.
-  await delay(300)
+  if (microtaskRender) {
+    await Promise.resolve()
+  } else {
+    // The destination loads its own data before it paints content.
+    await delay(300)
+  }
   const heading = document.createElement('h1')
   heading.textContent = 'Project 1'
   if (landingElement) {

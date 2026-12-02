@@ -52,7 +52,7 @@ test.describe('browser soft-navigation Web Vitals', () => {
 })
 
 test.describe('browser route-clock Web Vitals', () => {
-  for (const scenario of ['enabled', 'disabled', 'landing'] as const) {
+  for (const scenario of ['enabled', 'disabled', 'landing', 'microtask'] as const) {
     test(scenario, async ({ page, request }, testInfo) => {
       expect((await request.post('http://127.0.0.1:4196/receipts/reset')).ok()).toBe(true)
       await page.goto(
