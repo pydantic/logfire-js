@@ -258,6 +258,30 @@ describe('route handoffs', () => {
     expect(harness.listening).toBe(false)
   })
 
+  it('times a redirect at its own URL change, not at an earlier query update in the same task', () => {
+    const harness = createHarness()
+    harness.navigate('/auth/callback', 100)
+    harness.navigate('/projects/1', 1500)
+    harness.settle()
+
+    expect(harness.spans.map((span) => span.attributes['route_handoff.duration'])).toEqual([1500])
+  })
+
+  it('keeps the clock of a page whose route name becomes available later', () => {
+    const harness = createHarness({ startUrl: '/unnamed?code=secret' })
+    ROUTES['/unnamed'] = '/unnamed'
+    try {
+      harness.navigate('/unnamed', 1000)
+      harness.settle()
+    } finally {
+      Reflect.deleteProperty(ROUTES, '/unnamed')
+    }
+
+    expect(harness.spans).toEqual([])
+    expect(started(harness.tracker).handoffCount()).toBe(0)
+    expect(started(harness.tracker).landingRoute()).toBe('/unnamed')
+  })
+
   it('discards a pending redirect on an explicit stop', () => {
     const harness = createHarness()
     harness.navigate('/projects/1', 700)

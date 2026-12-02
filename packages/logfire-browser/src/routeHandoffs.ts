@@ -172,13 +172,19 @@ function defaultEnvironment(): RouteHandoffEnvironment {
   }
 }
 
-function routeKey(page: Pick<HandoffPage, 'route' | 'url'>): string | undefined {
-  if (page.route !== undefined) {
-    return `route:${page.route}`
+// A URL is compared without its query string, because the query string of a redirect page can
+// change without a new page, and it can carry secrets.
+function urlKey(url: URL | undefined): string | undefined {
+  return url === undefined ? undefined : `${url.origin}${url.pathname}${url.hash}`
+}
+
+// Two routes are compared by name. If either page has no route name, for example because the
+// router was not ready yet, the pages are compared by URL.
+function isSamePage(previous: HandoffPage, next: HandoffPage): boolean {
+  if (previous.route !== undefined && next.route !== undefined) {
+    return previous.route === next.route
   }
-  // A URL without a route is compared by path, because the query string of a redirect page can
-  // change without a new page, and it can carry secrets.
-  return page.url === undefined ? undefined : `url:${page.url.origin}${page.url.pathname}${page.url.hash}`
+  return urlKey(previous.url) === urlKey(next.url)
 }
 
 function pageUrlAttributes(sessionManager: BrowserSessionManager | undefined, url: URL | undefined): Attributes {
@@ -215,6 +221,7 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
   const pages: HandoffPage[] = []
   let ended = false
   let pendingAt: number | undefined
+  let pendingUrlKey: string | undefined
   let stopActivation: (() => void) | undefined
   let stopNavigation: (() => void) | undefined
   let stopEnd: (() => void) | undefined
@@ -264,7 +271,12 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
     const url = environment.getUrl()
     const next: HandoffPage = { route: sessionManager.getRouteName(url), url, startedAt: at }
     const previous = pages[pages.length - 1]
-    if (previous === undefined || routeKey(previous) === routeKey(next)) {
+    if (previous === undefined) {
+      return
+    }
+    if (isSamePage(previous, next)) {
+      // The route name of the same page became available. The page keeps its clock.
+      previous.route ??= next.route
       return
     }
     pages.push(next)
@@ -281,9 +293,16 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
       if (ended) {
         return
       }
+      // The handoff time is the last URL change to a new path before the deferred read. An earlier
+      // query-string update in the same task does not start the next page.
+      const key = urlKey(environment.getUrl())
       if (pendingAt === undefined) {
         pendingAt = environment.now()
+        pendingUrlKey = key
         environment.defer(resolvePending)
+      } else if (key !== pendingUrlKey) {
+        pendingAt = environment.now()
+        pendingUrlKey = key
       }
     })
     stopEnd = environment.subscribeEnd(() => {
