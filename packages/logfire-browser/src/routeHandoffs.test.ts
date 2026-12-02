@@ -374,6 +374,21 @@ describe('route handoffs', () => {
     expect(routeClockLcp(lcpMetric(1200), started(harness.tracker), sessionManager)?.remove).toEqual([])
   })
 
+  it('reports a hash redirect from a landing page whose route name arrived late', () => {
+    let route: string | undefined
+    const sessionManager = new BrowserSessionManager({ getRouteName: () => route, storage: null })
+    const harness = createHarness({ sessionManager, startUrl: '/#/callback' })
+    route = '/callback'
+    sessionManager.getRouteName(new URL('https://app.example/#/callback'))
+    route = '/home'
+    harness.navigate('/#/home', 700)
+    harness.settle()
+
+    expect(harness.spans.map((span) => [span.attributes['logfire.page.route'], span.attributes['route_handoff.to_route']])).toEqual([
+      ['/callback', '/home'],
+    ])
+  })
+
   it('does not count a hash change of a page without a route name as a handoff', () => {
     const harness = createHarness({ startUrl: '/pricing' })
     harness.navigate('/pricing#plans', 2800)
@@ -525,6 +540,41 @@ describe('route clock LCP ownership by the page that added the element', () => {
   it('lets a hidden first configure claim the document', () => {
     expect(createHarness({ startsHidden: true }).tracker).toBeUndefined()
     expect(createHarness().tracker).toBeUndefined()
+  })
+
+  it('keeps the owner of an element that the destination moves to another container', () => {
+    const harness = createHarness()
+    const splash = document.createElement('div')
+    const image = document.createElement('img')
+    splash.append(image)
+    document.body.append(splash)
+    harness.navigate('/projects/1', 600)
+    harness.settle()
+    const destination = document.createElement('main')
+    document.body.append(destination)
+    destination.append(image)
+
+    expect(
+      routeClockLcp(lcpOf(image, 900), started(harness.tracker), harness.sessionManager)?.attributes['web_vital.value']
+    ).toBeUndefined()
+    splash.remove()
+    destination.remove()
+  })
+
+  it('credits an element that existed before configure to the landing page after a move', () => {
+    const existing = document.createElement('img')
+    document.body.append(existing)
+    const harness = createHarness()
+    harness.navigate('/projects/1', 600)
+    harness.settle()
+    const destination = document.createElement('main')
+    document.body.append(destination)
+    destination.append(existing)
+
+    expect(
+      routeClockLcp(lcpOf(existing, 900), started(harness.tracker), harness.sessionManager)?.attributes['web_vital.value']
+    ).toBeUndefined()
+    destination.remove()
   })
 
   it('keeps the document clock for an element that was detached before the report', () => {
