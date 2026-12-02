@@ -831,11 +831,12 @@ The route clock has these limits:
 - The route on screen when the winning element painted owns the LCP. An
   element that the landing route added but that painted after the handoff
   counts for the next route.
-- Only a trusted `keydown` or `click`, or a hidden page, ends the handoff
-  period, as in web-vitals. A Back button press or a navigation on
-  `pointerdown` before that counts as a handoff.
-- Each `configure()` starts its own chain at the current page. After the
-  first input of the document, a new `configure()` does not track.
+- A trusted `keydown` or `click`, a Back or Forward press, or a hidden page
+  ends the handoff period. A navigation on `pointerdown` before a click counts
+  as a handoff, because web-vitals also keeps observing LCP after it.
+- Only the first `configure()` of a document tracks handoffs. A later
+  `configure()` keeps the document clock. So does a first `configure()` after
+  the first input of the document.
 - An application capture listener that the page adds before `configure()` can
   navigate on the first input before the tracker sees that input. A redirect
   that was still pending then is not reported.

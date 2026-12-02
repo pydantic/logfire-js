@@ -57,10 +57,11 @@ export interface RouteHandoffEnvironment {
   /** Calls `onNavigate` synchronously for each URL change. Returns a function that stops it. */
   subscribeNavigation: (onNavigate: () => void) => () => void
   /**
-   * Calls `onEnd` once at the first `keydown` or `click`, with the input time on the performance
-   * clock, or when the document becomes hidden. Returns a function that stops it.
+   * Calls `onEnd` at the first trusted `keydown` or `click`, at a history traversal such as the Back
+   * button, and when the document becomes hidden. It stops when `onEnd` returns true. Returns a
+   * function that stops it.
    */
-  subscribeEnd: (onEnd: (inputTime?: number) => void) => () => void
+  subscribeEnd: (onEnd: (signal: RouteHandoffEndSignal) => boolean) => () => void
   /** True if the document already had its first input, for example before a second `configure()`. */
   inputSeen: () => boolean
   activationStart: () => number
@@ -68,6 +69,16 @@ export interface RouteHandoffEnvironment {
   /** Calls `onActivated` once the document is active, at once for a document that is not prerendered. Returns a function that cancels it. */
   whenActivated: (onActivated: () => void) => () => void
   defer: (callback: () => void) => void
+}
+
+export interface RouteHandoffEndSignal {
+  /** The time of the trusted input on the performance clock. */
+  inputTime?: number
+  /**
+   * `certain` for a history traversal. `possible` for a `popstate` event without the Navigation
+   * API, which a hash navigation also fires.
+   */
+  traversal?: 'certain' | 'possible'
 }
 
 export interface RouteHandoffOptions {
@@ -126,8 +137,13 @@ function whenDocumentActivated(onActivated: () => void): () => void {
 // `configure()` starts.
 let documentInputSeen = false
 
+// One tracker serves the document. A later `configure()` gets none, so it keeps the document clock
+// and cannot restart the chain from a later page.
+let documentTrackerStarted = false
+
 export function resetRouteHandoffsForTests(): void {
   documentInputSeen = false
+  documentTrackerStarted = false
 }
 
 function readInputSeen(): boolean {
@@ -142,32 +158,50 @@ function readInputSeen(): boolean {
   }
 }
 
-function subscribeDocumentEnd(onEnd: (inputTime?: number) => void): () => void {
+function subscribeDocumentEnd(onEnd: (signal: RouteHandoffEndSignal) => boolean): () => void {
   const target = globalThis as unknown as Partial<Pick<Window, 'addEventListener' | 'removeEventListener'>>
   const doc = (globalThis as { document?: Document }).document
   if (target.addEventListener === undefined || target.removeEventListener === undefined || doc === undefined) {
     return () => undefined
   }
-  const end = (inputTime?: number) => {
-    stop()
-    onEnd(inputTime)
+  const end = (signal: RouteHandoffEndSignal) => {
+    if (onEnd(signal)) {
+      stop()
+    }
   }
   // A synthetic `element.click()` from application code does not end LCP observation in web-vitals.
   const onInput = (event: Event) => {
     if (event.isTrusted) {
       documentInputSeen = true
-      end(event.timeStamp)
+      end({ inputTime: event.timeStamp })
     }
   }
   const onVisibilityChange = () => {
     if (doc.visibilityState === 'hidden') {
-      end()
+      end({})
     }
+  }
+  // A Back or Forward press follows the user, so it ends the period like an input.
+  const navigation = (globalThis as { navigation?: EventTarget }).navigation
+  const onEntryChange = (event: Event) => {
+    if ((event as Event & { navigationType?: string }).navigationType === 'traverse') {
+      end({ traversal: 'certain' })
+    }
+  }
+  const onPopState = () => {
+    end({ traversal: 'possible' })
   }
   const stop = () => {
     target.removeEventListener?.('keydown', onInput, true)
     target.removeEventListener?.('click', onInput, true)
     target.removeEventListener?.('visibilitychange', onVisibilityChange, true)
+    navigation?.removeEventListener('currententrychange', onEntryChange)
+    target.removeEventListener?.('popstate', onPopState)
+  }
+  if (navigation === undefined) {
+    target.addEventListener('popstate', onPopState)
+  } else {
+    navigation.addEventListener('currententrychange', onEntryChange)
   }
   target.addEventListener('keydown', onInput, true)
   target.addEventListener('click', onInput, true)
@@ -178,8 +212,9 @@ function subscribeDocumentEnd(onEnd: (inputTime?: number) => void): () => void {
 }
 
 // Without the Navigation API, the shared observer sees only `pushState` and `replaceState`. A hash
-// router can redirect through `location.hash`, so the tracker also listens for hash and history
-// events. A duplicate notification in the same task is harmless, because one is pending at a time.
+// router can redirect through `location.hash`, so the tracker also listens for hash changes. A
+// duplicate notification in the same task is harmless, because one is pending at a time. A history
+// traversal ends the period instead, so it is not a navigation here.
 function subscribeRouteNavigations(onNavigate: () => void): () => void {
   const stopHistory = observeFrustrationNavigations(onNavigate)
   const target = globalThis as unknown as Partial<Pick<Window, 'addEventListener' | 'removeEventListener'>>
@@ -190,11 +225,9 @@ function subscribeRouteNavigations(onNavigate: () => void): () => void {
     onNavigate()
   }
   target.addEventListener('hashchange', listener)
-  target.addEventListener('popstate', listener)
   return () => {
     stopHistory()
     target.removeEventListener?.('hashchange', listener)
-    target.removeEventListener?.('popstate', listener)
   }
 }
 
@@ -256,9 +289,10 @@ function pageUrlAttributes(sessionManager: BrowserSessionManager | undefined, ur
 export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTracker | undefined {
   const environment = { ...defaultEnvironment(), ...options.environment }
   const { sessionManager, tracer } = options
-  if (environment.startsHidden() || environment.inputSeen()) {
+  if (documentTrackerStarted || environment.startsHidden() || environment.inputSeen()) {
     return undefined
   }
+  documentTrackerStarted = true
 
   // A prerendered document starts tracking at activation. The user did not see a redirect during
   // prerendering, and web-vitals measures LCP from activation.
@@ -375,20 +409,44 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
 
   // The end listener starts before activation. On a prerendered document, web-vitals adds its own
   // hide listener at activation, so this one still runs first.
-  const onEnd = (inputTime?: number) => {
+  const onEnd = ({ inputTime, traversal }: RouteHandoffEndSignal): boolean => {
+    if (traversal === 'possible' && isHashNavigation()) {
+      // A `popstate` event that changed only the hash can be a hash redirect. The `hashchange`
+      // listener reports it.
+      return false
+    }
     ended = true
     stopListening()
     if (pages.length === 0) {
-      return
+      return true
     }
-    // An application listener that runs before this one can navigate in response to the input.
-    // That navigation follows the user, so it is not a handoff.
-    if (inputTime !== undefined && pendingAt !== undefined && pendingAt >= inputTime) {
+    if (traversal !== undefined) {
+      // The pending navigation is the traversal itself, or it was overwritten by the traversal.
+      pendingAt = undefined
+    } else if (inputTime !== undefined && pendingAt !== undefined && pendingAt >= inputTime) {
+      // An application listener that runs before this one can navigate in response to the input.
+      // That navigation follows the user, so it is not a handoff.
       pendingAt = undefined
     }
     // Most input handlers of the application run after this capture listener and can navigate.
     // So a redirect that started before the input resolves now, before its URL can change.
     resolvePending()
+    return true
+  }
+
+  const isHashNavigation = (): boolean => {
+    const page = pages.at(-1)
+    const previous = page === undefined ? undefined : pageUrlAt(page, Number.POSITIVE_INFINITY)
+    const current = environment.getUrl()
+    if (previous === undefined || current === undefined) {
+      return false
+    }
+    return (
+      previous.origin === current.origin &&
+      previous.pathname === current.pathname &&
+      previous.search === current.search &&
+      previous.hash !== current.hash
+    )
   }
 
   try {

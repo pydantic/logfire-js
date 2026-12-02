@@ -3,7 +3,7 @@ import type { Tracer } from '@opentelemetry/api'
 import { beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import { BrowserSessionManager } from './browserSession'
-import type { RouteHandoffEnvironment, RouteHandoffTracker } from './routeHandoffs'
+import type { RouteHandoffEndSignal, RouteHandoffEnvironment, RouteHandoffTracker } from './routeHandoffs'
 
 import { resetRouteHandoffsForTests, routeClockLcp, startRouteHandoffs } from './routeHandoffs'
 
@@ -39,7 +39,7 @@ function createHarness(
   let time = 0
   const deferred: (() => void)[] = []
   let notifyNavigation: (() => void) | undefined
-  let notifyEnd: ((inputTime?: number) => void) | undefined
+  let notifyEnd: ((signal: RouteHandoffEndSignal) => boolean) | undefined
   let activate: (() => void) | undefined
   let activationStart = options.prerendered === true ? 0 : (options.activationStart ?? 0)
   const spans: RecordedSpan[] = []
@@ -113,7 +113,10 @@ function createHarness(
       }
     },
     endDocument(inputTime?: number) {
-      notifyEnd?.(inputTime)
+      notifyEnd?.(inputTime === undefined ? {} : { inputTime })
+    },
+    traverse(traversal: 'certain' | 'possible') {
+      return notifyEnd?.({ traversal })
     },
     activate(at: number) {
       time = at
@@ -368,6 +371,30 @@ describe('route handoffs', () => {
     harness.settle()
 
     expect(harness.spans).toEqual([])
+  })
+
+  it('ends at a history traversal, which is not a handoff', () => {
+    const harness = createHarness()
+    harness.navigate('/settings', 900)
+    harness.traverse('certain')
+    harness.settle()
+
+    expect(harness.spans).toEqual([])
+    expect(harness.listening).toBe(false)
+  })
+
+  it('keeps tracking at a popstate that changed only the hash', () => {
+    const harness = createHarness({ startUrl: '/' })
+    harness.navigate('/#/home', 300)
+
+    expect(harness.traverse('possible')).toBe(false)
+    expect(harness.listening).toBe(true)
+  })
+
+  it('starts one tracker per document', () => {
+    createHarness()
+
+    expect(createHarness().tracker).toBeUndefined()
   })
 
   it('discards a pending redirect on an explicit stop', () => {
