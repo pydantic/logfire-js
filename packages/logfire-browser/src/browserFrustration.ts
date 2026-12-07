@@ -8,6 +8,9 @@ import { observeFrustrationNavigations } from './frustrationNavigation'
 import { InteractionFrustrationDetector } from './interactionFrustration'
 import type { BrowserFrustrationOptions, FrustrationSignal } from './interactionFrustration'
 
+const ATTR_SESSION_REPLAY_ID = 'logfire.session_replay.id'
+const PENDING_REPLAY_RETRY_MS = 1000
+
 interface StartOptions extends BrowserFrustrationOptions {
   sessionManager: BrowserSessionManager
   replayState: BrowserSessionReplayState
@@ -33,11 +36,12 @@ export function startBrowserFrustration(options: StartOptions): () => void {
   let scheduledDeadline: number | undefined
   let hadSelection = false
   let lastClickedTarget: Element | undefined
-  const emit = (signal: FrustrationSignal) => {
-    if (!active || emitted >= 50) {
-      return
-    }
-    emitted++
+  // A full recording links spans only after its minimum duration. A click before then keeps the
+  // id of its recording here, keyed by the click's attribute snapshot.
+  const pendingReplayIds = new WeakMap<Attributes, string>()
+  let held: { signal: FrustrationSignal; detectedAt: number }[] = []
+  let heldTimer: ReturnType<typeof setTimeout> | undefined
+  const write = (signal: FrustrationSignal, detectedAt: number, replayAttributes?: Attributes) => {
     try {
       const span = options.tracer.startSpan(
         `browser.${signal.kind}`,
@@ -56,12 +60,92 @@ export function startBrowserFrustration(options: StartOptions): () => void {
         'logfire.interaction.detector_version': 1,
         'logfire.interaction.click_count': signal.count,
         'logfire.interaction.delay_ms': signal.delay,
-        'logfire.interaction.detected_at': Date.now(),
+        'logfire.interaction.detected_at': detectedAt,
         'logfire.interaction.response': signal.response ?? (signal.kind === 'rage_click' ? 'not_assessed' : 'none_observed'),
       })
+      if (replayAttributes !== undefined) {
+        span.setAttributes(replayAttributes)
+      }
       span.end(signal.click.timestamp)
     } catch (error) {
       diag.error('logfire-browser: frustration reporting failed', error)
+    }
+  }
+  /**
+   * Writes the signal and returns true, or returns false while its recording can still pass the
+   * minimum duration. A `final` call always writes. The span then links to the recording only if
+   * the recording passed the minimum.
+   */
+  const report = (signal: FrustrationSignal, detectedAt: number, final: boolean): boolean => {
+    const recordingId = pendingReplayIds.get(signal.click.attributes)
+    if (recordingId === undefined) {
+      write(signal, detectedAt)
+      return true
+    }
+    let state: ReturnType<BrowserSessionReplayState['getState']>
+    let pending: string | undefined
+    try {
+      state = options.replayState.getState()
+      pending = options.replayState.getPendingRecordingId()
+    } catch {
+      state = undefined
+      pending = undefined
+    }
+    if (state?.recordingId === recordingId) {
+      write(signal, detectedAt, {
+        'logfire.session_replay.active': state.active,
+        'logfire.session_replay.mode': state.mode,
+        [ATTR_SESSION_REPLAY_ID]: recordingId,
+      })
+      return true
+    }
+    if (pending === recordingId && !final) {
+      return false
+    }
+    write(signal, detectedAt)
+    return true
+  }
+  const releaseHeld = (final: boolean) => {
+    const waiting = held
+    held = []
+    for (const entry of waiting) {
+      if (!report(entry.signal, entry.detectedAt, final)) {
+        held.push(entry)
+      }
+    }
+    if (final && heldTimer !== undefined) {
+      clearTimeout(heldTimer)
+      heldTimer = undefined
+    }
+  }
+  const scheduleHeld = () => {
+    if (heldTimer !== undefined || held.length === 0) {
+      return
+    }
+    // The recorder reports no event when it passes the minimum duration, so check again later.
+    heldTimer = setTimeout(() => {
+      heldTimer = undefined
+      releaseHeld(false)
+      scheduleHeld()
+    }, PENDING_REPLAY_RETRY_MS)
+  }
+  const releaseHeldOnHide = () => {
+    if (document.visibilityState === 'hidden') {
+      releaseHeld(true)
+    }
+  }
+  const releaseHeldOnPageHide = () => {
+    releaseHeld(true)
+  }
+  const emit = (signal: FrustrationSignal) => {
+    if (!active || emitted >= 50) {
+      return
+    }
+    emitted++
+    const detectedAt = Date.now()
+    if (!report(signal, detectedAt, false)) {
+      held.push({ signal, detectedAt })
+      scheduleHeld()
     }
   }
   const detector = new InteractionFrustrationDetector(options, emit)
@@ -150,6 +234,17 @@ export function startBrowserFrustration(options: StartOptions): () => void {
         ...snapshotBrowserSpanAttributes(options.sessionManager, options.replayState, session),
         'logfire.interaction.target_tag': target.tagName.toLowerCase(),
         'logfire.interaction.id': `${session.id}:${String(Date.now())}:${String(++nextInteraction)}`,
+      }
+      if (attributes[ATTR_SESSION_REPLAY_ID] === undefined) {
+        let pendingReplayId: string | undefined
+        try {
+          pendingReplayId = options.replayState.getPendingRecordingId()
+        } catch {
+          pendingReplayId = undefined
+        }
+        if (pendingReplayId !== undefined) {
+          pendingReplayIds.set(attributes, pendingReplayId)
+        }
       }
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- reset and session callbacks can deactivate mid-click.
       if (!active) {
@@ -314,6 +409,13 @@ export function startBrowserFrustration(options: StartOptions): () => void {
   const stop = () => {
     active = false
     reset()
+    releaseHeld(true)
+    release(() => {
+      document.removeEventListener('visibilitychange', releaseHeldOnHide)
+    })
+    release(() => {
+      window.removeEventListener('pagehide', releaseHeldOnPageHide, true)
+    })
     release(() => unsubscribeSession?.())
     release(() => stopNavigations?.())
     release(() => {
@@ -340,6 +442,11 @@ export function startBrowserFrustration(options: StartOptions): () => void {
       }
     })
     document.addEventListener('click', click, true)
+    // The hide flush listens on `window` in the bubble phase and registers first. `visibilitychange`
+    // reaches `document` before it, and a capture listener on `window` runs before it at the target,
+    // so the held spans end before that flush.
+    document.addEventListener('visibilitychange', releaseHeldOnHide)
+    window.addEventListener('pagehide', releaseHeldOnPageHide, true)
     if (observer !== undefined) {
       for (const name of intentEvents) {
         document.addEventListener(name, userIntent, { capture: true, passive: true })
