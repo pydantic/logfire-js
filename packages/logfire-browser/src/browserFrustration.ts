@@ -17,8 +17,15 @@ interface StartOptions extends BrowserFrustrationOptions {
   tracer: Tracer
 }
 
+export interface BrowserFrustrationHandle {
+  /** Stops detection and writes held signals. */
+  (): void
+  /** Writes held signals now, so a provider flush that follows carries them. */
+  flushHeld: () => void
+}
+
 /** Optional browser observers. No DOM content or arbitrary element attributes are exported. */
-export function startBrowserFrustration(options: StartOptions): () => void {
+export function startBrowserFrustration(options: StartOptions): BrowserFrustrationHandle {
   const selectors = [...(options.ignoreSelectors ?? [])]
   // Validate before installing listeners.
   for (const selector of selectors) {
@@ -46,7 +53,11 @@ export function startBrowserFrustration(options: StartOptions): () => void {
       const span = options.tracer.startSpan(
         `browser.${signal.kind}`,
         { startTime: signal.click.timestamp },
-        ROOT_CONTEXT.setValue(INTERACTION_CONTEXT, signal.click.attributes)
+        // Customer onStart processors see the replay attributes, as they do on other spans.
+        ROOT_CONTEXT.setValue(
+          INTERACTION_CONTEXT,
+          replayAttributes === undefined ? signal.click.attributes : { ...signal.click.attributes, ...replayAttributes }
+        )
       )
       span.setAttributes({
         'logfire.span_type': 'log',
@@ -63,9 +74,6 @@ export function startBrowserFrustration(options: StartOptions): () => void {
         'logfire.interaction.detected_at': detectedAt,
         'logfire.interaction.response': signal.response ?? (signal.kind === 'rage_click' ? 'not_assessed' : 'none_observed'),
       })
-      if (replayAttributes !== undefined) {
-        span.setAttributes(replayAttributes)
-      }
       span.end(signal.click.timestamp)
     } catch (error) {
       diag.error('logfire-browser: frustration reporting failed', error)
@@ -459,5 +467,9 @@ export function startBrowserFrustration(options: StartOptions): () => void {
     stop()
     throw error
   }
-  return stop
+  return Object.assign(stop, {
+    flushHeld: () => {
+      releaseHeld(true)
+    },
+  })
 }

@@ -813,7 +813,11 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
   }
 
   const sharedApiConfigSnapshot = snapshotSharedLogfireApiConfig()
+  // Assigned once frustration reporting starts. Its held signals must reach the provider before
+  // a flush, or a flush before an account switch would leave them to send later.
+  const heldFrustration: { flush?: () => void } = {}
   const flushNewestFirst = async () => {
+    heldFrustration.flush?.()
     await traceExporter.withNewestFirstFlush(async () => tracerProvider.forceFlush())
     await recoveringExporter?.forceFlush()
   }
@@ -1116,6 +1120,9 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
           }
         })()
       : undefined
+  if (stopFrustration !== undefined) {
+    heldFrustration.flush = stopFrustration.flushHeld
+  }
 
   let cleanupPromise: Promise<void> | undefined
 

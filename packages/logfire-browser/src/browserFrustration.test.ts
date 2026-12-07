@@ -1,13 +1,14 @@
 /** @vitest-environment jsdom */
 import { InMemorySpanExporter, SimpleSpanProcessor, WebTracerProvider } from '@opentelemetry/sdk-trace-web'
-import type { SpanProcessor } from '@opentelemetry/sdk-trace-web'
+import type { Span, SpanProcessor } from '@opentelemetry/sdk-trace-web'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { BrowserSessionManager } from './browserSession'
 import { BrowserSessionSpanProcessor } from './BrowserSessionSpanProcessor'
 import { BrowserSessionReplayState } from './sessionReplay'
 import { startBrowserFrustration } from './browserFrustration'
+import type { BrowserFrustrationHandle } from './browserFrustration'
 
-let stop: (() => void) | undefined
+let stop: BrowserFrustrationHandle | undefined
 let provider: WebTracerProvider | undefined
 let session: BrowserSessionManager | undefined
 
@@ -25,13 +26,13 @@ afterEach(async () => {
   vi.useRealTimers()
 })
 
-function start(onSignal?: () => void) {
+function start(onSignal?: (span: Span) => void) {
   session = new BrowserSessionManager({ storage: null })
   const exporter = new InMemorySpanExporter()
   const callback: SpanProcessor = {
     onStart(span) {
       if (span.name.startsWith('browser.')) {
-        onSignal?.()
+        onSignal?.(span)
       }
     },
     onEnd: () => undefined,
@@ -451,6 +452,33 @@ describe('frustration observation lifecycle', () => {
       } finally {
         window.removeEventListener('pagehide', flush)
       }
+    })
+
+    it('shows the replay link to span processors when the span starts', async () => {
+      const seen: unknown[] = []
+      const { click, replayState } = start((span) => {
+        seen.push(span.attributes['logfire.session_replay.id'])
+      })
+      const replay = pendingReplay(replayState)
+      click()
+      click()
+      click()
+      replay.uploading = true
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(seen).toEqual(['early-recording'])
+    })
+
+    it('writes held signals on flushHeld without waiting for the recording', () => {
+      const { click, exporter, replayState } = start()
+      pendingReplay(replayState)
+      click()
+      click()
+      click()
+      expect(exporter.getFinishedSpans()).toEqual([])
+      stop?.flushHeld()
+      const rage = exporter.getFinishedSpans().find((span) => span.name === 'browser.rage_click')
+      expect(rage).toBeDefined()
+      expect(rage?.attributes['logfire.session_replay.id']).toBeUndefined()
     })
 
     it('reports a held signal when reporting stops', () => {
