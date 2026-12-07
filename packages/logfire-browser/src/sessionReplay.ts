@@ -196,6 +196,19 @@ export class BrowserSessionReplayState {
     }
     return { active: true, mode, ...(recordingId === undefined ? {} : { recordingId }) }
   }
+
+  /**
+   * Returns the id of a full recording that has not passed its minimum duration yet. `getState()`
+   * does not link spans to such a recording, because it can still end without an upload.
+   */
+  getPendingRecordingId(): string | undefined {
+    const replay = this.replay
+    if (replay?.recording !== true || replay.mode !== 'full' || replay.uploading !== false) {
+      return undefined
+    }
+    const recordingId = replay.getRecordingId?.()
+    return recordingId === undefined || recordingId.length === 0 ? undefined : recordingId
+  }
 }
 
 interface BrowserSessionReplayTelemetryOptions {
