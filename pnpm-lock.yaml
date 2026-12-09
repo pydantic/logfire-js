@@ -160,7 +160,7 @@ importers:
         version: 7.0.2
       vite-plus:
         specifier: 1.8.0
-        version: 1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(playwright@1.62.1)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0)
+        version: 1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(playwright@1.65.2)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0)
 
   examples/agent-sandboxes:
     dependencies:
@@ -414,7 +414,7 @@ importers:
         version: link:../../packages/logfire-api
       next:
         specifier: ^16.3.8
-        version: 16.3.8(@opentelemetry/api@1.9.1)(@playwright/test@1.62.1)(@types/node@22.19.5)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)
+        version: 16.3.8(@opentelemetry/api@1.9.1)(@playwright/test@1.65.2)(@types/node@22.19.5)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)
       react:
         specifier: ^19.0.0
         version: 19.2.3
@@ -475,7 +475,7 @@ importers:
         version: link:../../packages/logfire-api
       next:
         specifier: ^16.3.8
-        version: 16.3.8(@opentelemetry/api@1.9.1)(@playwright/test@1.62.1)(@types/node@20.19.28)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)
+        version: 16.3.8(@opentelemetry/api@1.9.1)(@playwright/test@1.65.2)(@types/node@20.19.28)(react-dom@19.2.3(react@19.2.3))(react@19.2.3)
       react:
         specifier: ^19.0.0
         version: 19.2.3
@@ -871,8 +871,8 @@ importers:
         version: 0.8.3
     devDependencies:
       '@playwright/test':
-        specifier: 1.62.1
-        version: 1.62.1
+        specifier: 1.65.2
+        version: 1.65.2
       '@rrweb/replay':
         specifier: 2.1.1
         version: 2.1.1
@@ -2965,8 +2965,8 @@ packages:
     resolution: {integrity: sha512-YT6htikBOBQ00XDxZpRZLZ0anEDo7h9s4+YvjRU0/Ng/cLd0D6SZQ3tsms4g/GDer/z8UKlegC5iptEfyRXJcw==}
     engines: {node: ^12.22.0 || ^14.17.0 || >=16.0.0}
 
-  '@playwright/test@1.62.1':
-    resolution: {integrity: sha512-DTcUc8qii+cpHvtOwggMtBRMjKZHXYWdw8syRYu2vtzuq4Wxphqq4NfCs5Zt44L6mA8rfDfj+PHnxFc/FeK6mQ==}
+  '@playwright/test@1.65.2':
+    resolution: {integrity: sha512-YCNiTHPXCL7V3SOXfjAW27WcmwhqtInvsSbz8by1nRKZ7n6/GGgZfXtEx2ALLs+yUpiMptPFCT9V4HskTVw8Tg==}
     engines: {node: '>=20'}
     hasBin: true
 
@@ -4241,11 +4241,6 @@ packages:
     resolution: {integrity: sha512-Rx/WycZ60HOaqLKAi6cHRKKI7zxWbJ31MhntmtwMoaTeF7XFH9hhBp8vITaMidfljRQ6eYWCKkaTK+ykVJHP2A==}
     engines: {node: '>= 0.8'}
 
-  fsevents@2.3.2:
-    resolution: {integrity: sha512-xiqMQR4xAeHTuB9uWm+fFRcIOgKBMiOBP+eXiyT7jsgVCq1bkVygt00oASowB7EdtpOHaaPgKt812P9ab+DDKA==}
-    engines: {node: ^8.16.0 || ^10.6.0 || >=11.0.0}
-    os: [darwin]
-
   fsevents@2.3.3:
     resolution: {integrity: sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw==}
     engines: {node: ^8.16.0 || ^10.6.0 || >=11.0.0}
@@ -4847,13 +4842,13 @@ packages:
   pkg-types@2.3.3:
     resolution: {integrity: sha512-j/lCFdcppV0JxWpCEITdbDltBxPP6cHT+yNJ6Go2OgoSA9518X847X9z0p6LtA4Nc16+eQzCZjRrWanTGvHJ5w==}
 
-  playwright-core@1.62.1:
-    resolution: {integrity: sha512-wPYSwEBJY9GHraISXqyqtx0na0LpO3XEX7jNDhntbex7tzUS7kLnZsOlFruFJB4Hi/rhDMjXGqHewDZ68nYZVw==}
+  playwright-core@1.65.2:
+    resolution: {integrity: sha512-aHu9F46Mx5ha9iiB+VLZMUUtex3PBw4am9MHptc0IXaJhz++6YXsH96eEyThwCwMkIUiB8TdZcwXqnb3xKDzmA==}
     engines: {node: '>=20'}
     hasBin: true
 
-  playwright@1.62.1:
-    resolution: {integrity: sha512-0M+L3LAD8/nm554LOla9Ayx0j0tmFZ0FBcoQ7F1VuVHpM/XpiC8RcDzBQB8W5+hA8L22THxELzeF+2WcUzvcLg==}
+  playwright@1.65.2:
+    resolution: {integrity: sha512-Bfg9lfUnqknFzjWrvz2GMckl656TWYwDHiR+T8MQK1V+Sp1D+ODuxpcsnMQ31BYH+LBiKs6kXRMInesqO8F41w==}
     engines: {node: '>=20'}
     hasBin: true
 
@@ -7741,9 +7736,9 @@ snapshots:
 
   '@oxlint/plugins@1.94.0': {}
 
-  '@playwright/test@1.62.1':
+  '@playwright/test@1.65.2':
     dependencies:
-      playwright: 1.62.1
+      playwright: 1.65.2
 
   '@pnpm/deps.graph-sequencer@1100.0.1': {}
 
@@ -8995,9 +8990,6 @@ snapshots:
 
   fresh@2.0.0: {}
 
-  fsevents@2.3.2:
-    optional: true
-
   fsevents@2.3.3:
     optional: true
 
@@ -9400,7 +9392,7 @@ snapshots:
 
   neo-async@2.6.2: {}
 
-  next@16.3.8(@opentelemetry/api@1.9.1)(@playwright/test@1.62.1)(@types/node@20.19.28)(react-dom@19.2.3(react@19.2.3))(react@19.2.3):
+  next@16.3.8(@opentelemetry/api@1.9.1)(@playwright/test@1.65.2)(@types/node@20.19.28)(react-dom@19.2.3(react@19.2.3))(react@19.2.3):
     dependencies:
       '@next/env': 16.3.8
       '@swc/helpers': 0.5.23
@@ -9420,14 +9412,14 @@ snapshots:
       '@next/swc-win32-arm64-msvc': 16.3.8
       '@next/swc-win32-x64-msvc': 16.3.8
       '@opentelemetry/api': 1.9.1
-      '@playwright/test': 1.62.1
+      '@playwright/test': 1.65.2
       sharp: 0.35.5(@types/node@20.19.28)
     transitivePeerDependencies:
       - '@babel/core'
       - '@types/node'
       - babel-plugin-macros
 
-  next@16.3.8(@opentelemetry/api@1.9.1)(@playwright/test@1.62.1)(@types/node@22.19.5)(react-dom@19.2.3(react@19.2.3))(react@19.2.3):
+  next@16.3.8(@opentelemetry/api@1.9.1)(@playwright/test@1.65.2)(@types/node@22.19.5)(react-dom@19.2.3(react@19.2.3))(react@19.2.3):
     dependencies:
       '@next/env': 16.3.8
       '@swc/helpers': 0.5.23
@@ -9447,7 +9439,7 @@ snapshots:
       '@next/swc-win32-arm64-msvc': 16.3.8
       '@next/swc-win32-x64-msvc': 16.3.8
       '@opentelemetry/api': 1.9.1
-      '@playwright/test': 1.62.1
+      '@playwright/test': 1.65.2
       sharp: 0.35.5(@types/node@22.19.5)
     transitivePeerDependencies:
       - '@babel/core'
@@ -9485,7 +9477,7 @@ snapshots:
     dependencies:
       wrappy: 1.0.2
 
-  oxfmt@0.79.0(vite-plus@1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(playwright@1.62.1)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0)):
+  oxfmt@0.79.0(vite-plus@1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(playwright@1.65.2)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0)):
     dependencies:
       tinypool: 2.2.0
     optionalDependencies:
@@ -9508,9 +9500,9 @@ snapshots:
       '@oxfmt/binding-win32-arm64-msvc': 0.79.0
       '@oxfmt/binding-win32-ia32-msvc': 0.79.0
       '@oxfmt/binding-win32-x64-msvc': 0.79.0
-      vite-plus: 1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(playwright@1.62.1)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0)
+      vite-plus: 1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(playwright@1.65.2)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0)
 
-  oxlint@1.94.0(vite-plus@1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(playwright@1.62.1)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0)):
+  oxlint@1.94.0(vite-plus@1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(playwright@1.65.2)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0)):
     optionalDependencies:
       '@oxlint/binding-android-arm-eabi': 1.94.0
       '@oxlint/binding-android-arm64': 1.94.0
@@ -9531,7 +9523,7 @@ snapshots:
       '@oxlint/binding-win32-arm64-msvc': 1.94.0
       '@oxlint/binding-win32-ia32-msvc': 1.94.0
       '@oxlint/binding-win32-x64-msvc': 1.94.0
-      vite-plus: 1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(playwright@1.62.1)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0)
+      vite-plus: 1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(playwright@1.65.2)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0)
 
   p-retry@6.2.1:
     dependencies:
@@ -9593,13 +9585,11 @@ snapshots:
       exsolve: 1.1.3
       pathe: 2.0.3
 
-  playwright-core@1.62.1: {}
+  playwright-core@1.65.2: {}
 
-  playwright@1.62.1:
+  playwright@1.65.2:
     dependencies:
-      playwright-core: 1.62.1
-    optionalDependencies:
-      fsevents: 2.3.2
+      playwright-core: 1.65.2
 
   pngjs@7.0.0: {}
 
@@ -10187,7 +10177,7 @@ snapshots:
 
   verkit@0.5.0: {}
 
-  vite-plus@1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(playwright@1.62.1)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0):
+  vite-plus@1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(playwright@1.65.2)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0):
     dependencies:
       '@oxc-project/runtime': 0.159.0
       '@oxc-project/types': 0.159.0
@@ -10199,8 +10189,8 @@ snapshots:
       '@vitest/snapshot': 5.1.1
       '@vitest/spy': 5.1.1
       '@vitest/utils': 5.1.1
-      oxfmt: 0.79.0(vite-plus@1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(playwright@1.62.1)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0))
-      oxlint: 1.94.0(vite-plus@1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(playwright@1.62.1)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0))
+      oxfmt: 0.79.0(vite-plus@1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(playwright@1.65.2)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0))
+      oxlint: 1.94.0(vite-plus@1.8.0(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(playwright@1.65.2)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0))
       tsrs: 7.1.0-beta.tsrs4
       vite: '@voidzero-dev/vite-plus-core@8.3.8001(@types/node@22.19.5)(esbuild@0.28.1)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0)'
       vitest: 5.1.1(@opentelemetry/api@1.9.1)(@types/node@22.19.5)(@vitest/browser-preview@5.1.1)(@vitest/ui@5.1.1)(esbuild@0.28.1)(jsdom@29.1.1)(tsx@4.22.4)(typescript@7.0.2)(yaml@2.9.0)
@@ -10213,7 +10203,7 @@ snapshots:
       '@voidzero-dev/vite-plus-linux-x64-musl': 1.8.0
       '@voidzero-dev/vite-plus-win32-arm64-msvc': 1.8.0
       '@voidzero-dev/vite-plus-win32-x64-msvc': 1.8.0
-      playwright: 1.62.1
+      playwright: 1.65.2
     transitivePeerDependencies:
       - '@arethetypeswrong/core'
       - '@astrojs/compiler-rs'
