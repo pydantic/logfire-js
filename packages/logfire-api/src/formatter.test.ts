@@ -93,6 +93,10 @@ describe('message template format specs', () => {
   test('ignores a spec it does not understand', () => {
     expect(format('{name:>8}', { name: 'ab' })).toBe('ab')
   })
+
+  test.each(['.2%', '.2e', '.>8', ',.2f', '.101f'])('leaves a number unrounded for the unsupported spec %s', (spec) => {
+    expect(format(`{value:${spec}}`, { value: 0.1234 })).toBe('0.1234')
+  })
 })
 
 describe('truncateString', () => {

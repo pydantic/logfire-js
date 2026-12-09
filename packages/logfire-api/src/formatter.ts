@@ -42,11 +42,14 @@ class ChunksFormatter {
       return String(value)
     }
 
-    // Simple number formatting for demonstration
+    // Only a bare `.Nf` maps onto `toFixed`. Other specs that contain a dot (`.2%`, `.2e`, `.>8`) mean
+    // something else in Python, and rounding the value for them would print a wrong number.
     if (typeof value === 'number') {
-      if (formatSpec.includes('.')) {
-        const [, precision] = formatSpec.split('.') as [string, string]
-        return value.toFixed(parseInt(precision, 10))
+      const precisionMatch = /^\.(\d+)f$/u.exec(formatSpec)
+      // `toFixed` throws above 100 digits
+      const precision = precisionMatch ? parseInt(precisionMatch[1] as string, 10) : -1
+      if (precision >= 0 && precision <= 100) {
+        return value.toFixed(precision)
       }
     }
 
