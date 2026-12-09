@@ -88,7 +88,7 @@ class ChunksFormatter {
   parse(formatString: string): [string, null | string, null | string, null | string][] {
     // Internal regex to parse format strings (similar to Python's Formatter.parse).
     // Keep it local so the global flag's `lastIndex` state cannot leak between parses.
-    const parseRegex = /(\{\{)|(\}\})|(\{([^{}]*)(?::([^{}]*))?\})/gu
+    const parseRegex = /(\{\{)|(\}\})|(\{([^{}:]*)(?::([^{}]*))?\})/gu
     const result: [string, null | string, null | string, null | string][] = []
     let lastIndex = 0
     let literalText = ''
