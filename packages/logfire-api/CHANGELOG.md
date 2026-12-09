@@ -1,5 +1,11 @@
 # @pydantic/logfire-api
 
+## 0.28.1
+
+### Patch Changes
+
+- f1ee3ad: Apply format specs in message templates, so `{value:.2f}` formats the number instead of falling back to the raw template.
+
 ## 0.28.0
 
 ### Minor Changes
