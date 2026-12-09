@@ -1,5 +1,11 @@
 # @pydantic/logfire-session-replay
 
+## 0.14.1
+
+### Patch Changes
+
+- 8562a4f: Keep recording after a RUM session rotation when the browser grants the new recording's lock late. A new recording's lock no longer has a wait bound, because no other document can hold it; a late grant used to end recording for the rest of the session.
+
 ## 0.14.0
 
 ### Minor Changes
