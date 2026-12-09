@@ -2,7 +2,7 @@ import { isUserActivityEvent } from './activity'
 import { captureConsole, captureNavigation, captureNetwork } from './capture'
 import { startRecording } from './recorder'
 import { MAX_RECORDING_DURATION_MS, RECORDING_STORAGE_KEY, RecordingIdentity } from './recordingIdentity'
-import { claimRecordingLock, recordingLockManager } from './recordingLock'
+import { claimRecordingLock, RECORDING_LOCK_WAIT_MS, recordingLockManager } from './recordingLock'
 import type { RecordingLock } from './recordingLock'
 import { decideSamplingMode } from './sampling'
 import { markSdkInternalError } from './sdkInternalError'
@@ -334,6 +334,11 @@ function startController(resolvedConfig: ResolvedSessionReplayConfig, releaseLea
       claimAbort = lifecycle
       const isStale = (): boolean =>
         lifecycle.signal.aborted || stopped || suspended || lifecycleGeneration !== generation || currentSessionId !== sessionId
+      // A stop or pagehide before this queued claim found no controller to abort, and a new
+      // recording's wait has no bound, so nothing else would end it.
+      if (isStale()) {
+        return undefined
+      }
       let candidate = recordingIdentity.candidate(sessionId)
       currentRecordingId = candidate.id
       const startNewRecording = (): void => {
@@ -342,8 +347,12 @@ function startController(resolvedConfig: ResolvedSessionReplayConfig, releaseLea
       }
       // A candidate can need one replacement, which is always a new recording.
       for (let attempt = 0; attempt < 2; attempt += 1) {
+        // Only a resumed recording can be held by another document. A new recording's ID was minted
+        // here, so a wait bound could only fail spuriously: a grant can trail the timer when the main
+        // thread is busy, and a failed claim ends recording for the rest of the session.
+        const waitMs = candidate.resumed ? RECORDING_LOCK_WAIT_MS : Number.POSITIVE_INFINITY
         // eslint-disable-next-line no-await-in-loop -- a replacement is claimed only after the first claim fails.
-        const result = await claimRecordingLock(lockCoordination.locks, candidate.id, lifecycle.signal)
+        const result = await claimRecordingLock(lockCoordination.locks, candidate.id, lifecycle.signal, waitMs)
         if (result.kind === 'aborted') {
           return undefined
         }

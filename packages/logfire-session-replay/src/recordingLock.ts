@@ -27,9 +27,9 @@ export function recordingLockManager(): LockManager | undefined {
 }
 
 /**
- * Waits up to `waitMs` for the exclusive lock of `recordingId`. `lifecycle` ends the wait when the
- * page hides, the replay stops, or a newer recording supersedes this one. A grant that arrives after
- * that is released at once.
+ * Waits up to `waitMs` for the exclusive lock of `recordingId`, or without a bound when `waitMs` is
+ * infinite. `lifecycle` ends the wait when the page hides, the replay stops, or a newer recording
+ * supersedes this one. A grant that arrives after that is released at once.
  *
  * Do not call `navigator.locks.query()` near this code: Chromium evicts a back-forward cached page
  * that holds a lock as soon as another page touches the lock, and a query counts.
@@ -57,10 +57,12 @@ export async function claimRecordingLock(
     }
     // The attempt has its own controller, so the wait bound never aborts the lifecycle.
     const attempt = new AbortController()
-    const timer = setTimeout(() => {
-      attempt.abort()
-      settle({ kind: 'timeout' })
-    }, waitMs)
+    const timer = Number.isFinite(waitMs)
+      ? setTimeout(() => {
+          attempt.abort()
+          settle({ kind: 'timeout' })
+        }, waitMs)
+      : undefined
     const onLifecycleAbort = (): void => {
       attempt.abort()
       settle({ kind: 'aborted' })

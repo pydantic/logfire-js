@@ -10,7 +10,7 @@ import { FakeLockManager } from './fakeLockManager.testing'
 import { startSessionReplay } from './index'
 import * as recorderMod from './recorder'
 import { RECORDING_OWNER_STORAGE_KEY, RECORDING_STORAGE_KEY } from './recordingIdentity'
-import { claimRecordingLock } from './recordingLock'
+import { claimRecordingLock, RECORDING_LOCK_WAIT_MS } from './recordingLock'
 import { SEQ_STORAGE_KEY } from './transport'
 import { CustomTag, EventType, IncrementalSource, MouseInteractions } from './types'
 import type { ChunkEnvelope, RrwebEvent, SessionReplayConfig } from './types'
@@ -323,6 +323,46 @@ describe('coordinated replay recording', () => {
     expect(calls.map((call) => call.url)).toEqual([`https://app.example.com/replay/${firstRecordingId}?seq=0`])
   })
 
+  it('keeps recording after a RUM session rotation when the new lock is granted after the wait bound', async () => {
+    vi.useFakeTimers()
+    let gate: Promise<void> = Promise.resolve()
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: async (name: string, options: LockOptions, callback: (lock: Lock | null) => unknown) => {
+          await gate
+          return locks.request(name, options, callback)
+        },
+      },
+    })
+    let sessionId = SESSION_ID
+    const { calls, fetchImpl } = recordingFetch()
+    const replay = start(config(fetchImpl, { getSessionId: () => sessionId }))
+    await replay.flush()
+    const firstRecordingId = replay.getRecordingId()
+    captured.emit(fullSnapshot)
+    await replay.flush()
+
+    const grant = deferred()
+    gate = grant.promise
+    sessionId = 'rotated-session'
+    captured.emit(click)
+    await vi.advanceTimersByTimeAsync(RECORDING_LOCK_WAIT_MS * 3)
+    const secondRecordingId = replay.getRecordingId()
+    expect(secondRecordingId).not.toBe('')
+    expect(secondRecordingId).not.toBe(firstRecordingId)
+
+    grant.resolve()
+    captured.emit(fullSnapshot)
+    await replay.flush()
+
+    expect(replay.getRecordingId()).toBe(secondRecordingId)
+    expect(locks.isHeld(lockName(secondRecordingId))).toBe(true)
+    expect(calls.map((call) => call.url)).toEqual([
+      `https://app.example.com/replay/${firstRecordingId}?seq=0`,
+      `https://app.example.com/replay/${secondRecordingId}?seq=0`,
+    ])
+  })
+
   it('aborts a pending lock request when replay stops, and sends nothing on a late grant', async () => {
     const gate = deferred()
     vi.stubGlobal('navigator', { locks: gatedLocks(locks, gate.promise) })
@@ -340,6 +380,19 @@ describe('coordinated replay recording', () => {
     expect(locks.requested.every((name) => !locks.isHeld(name))).toBe(true)
     const next = start(config(fetchImpl))
     await next.stop()
+  })
+
+  it('does not request the lock when replay stops before the initial claim runs', async () => {
+    const gate = deferred()
+    vi.stubGlobal('navigator', { locks: gatedLocks(locks, gate.promise) })
+    const { calls, fetchImpl } = recordingFetch()
+    const replay = start(config(fetchImpl))
+
+    await replay.stop({ discard: true })
+
+    expect(locks.requested).toEqual([])
+    expect(calls).toEqual([])
+    gate.resolve()
   })
 
   it('aborts a pending lock request at pagehide', async () => {
