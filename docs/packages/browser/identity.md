@@ -419,3 +419,38 @@ root `+layout.svelte`, and pass the same `getRouteName` to
 SvelteKit sets `route.id` to `null` when no route matches, so the recipe uses
 `/*` for not-found pages. `afterNavigate` runs after the new page renders, so spans that start during
 that render get the previous route. `$lib/logfire-route` refers to that shared module.
+
+## Request span names
+
+Fetch and XHR spans are named by the request method only, such as `GET` or
+`HTTP GET`, depending on the instrumentation version. The OpenTelemetry HTTP
+conventions forbid the URL path in the span name, because every distinct URL
+would make a new span name. The span message shows the method and the concrete
+path, such as `GET /projects/123`, and the URL stays in `url.full` or `http.url`.
+
+Set `getUrlTemplate` to add the endpoint to the name. The SDK appends the
+returned template, such as `GET /projects/{id}`, and sets it as `url.template`.
+
+```ts
+configureFrontend({
+  ...frontendOptions,
+  getUrlTemplate: (url) => {
+    if (url.origin !== window.location.origin) {
+      return undefined
+    }
+    if (/^\/api\/projects\/[^/]+\/$/u.test(url.pathname)) {
+      return '/api/projects/{id}/'
+    }
+    return undefined
+  },
+})
+```
+
+The callback has this contract:
+
+- Return a template, never the concrete path. Replace ids, slugs, names, and
+  user data with placeholders such as `{id}`.
+- Return `undefined` for a URL without a template. The span keeps the
+  method-only name.
+- The SDK calls the callback at the start of every fetch and XHR span. Keep it
+  synchronous and cheap.

@@ -76,7 +76,8 @@ import { keepFailedTraces } from './errorsProfile'
 import type { FrontendProfile } from './errorsProfile'
 import { installGlobalErrorCapture, ReportedErrors } from './globalErrors'
 import { installDocumentHideFlush } from './documentHideFlush'
-import { LogfireSpanProcessor } from './LogfireSpanProcessor'
+import type { GetUrlTemplate } from './LogfireSpanProcessor'
+import { HttpSpanNameProcessor, LogfireSpanProcessor } from './LogfireSpanProcessor'
 import {
   activateProviderGeneration,
   assertProviderLifecycleAvailable,
@@ -106,6 +107,7 @@ export type {
 } from './browserSession'
 export type { BrowserMetricsOptions, BrowserWebVitalsMetricOptions } from './browserMetrics'
 export type { FrontendProfile } from './errorsProfile'
+export type { GetUrlTemplate } from './LogfireSpanProcessor'
 export type { BrowserLongAnimationFramesOptions } from './longAnimationFrames'
 export type { BrowserSessionReplayOptions, BrowserSessionReplayStopOptions } from './sessionReplay'
 export type { BrowserWebVitalsOptions } from './webVitals'
@@ -191,6 +193,14 @@ export interface LogfireConfigOptions {
    * Defaults to false for browser since minified code produces unstable fingerprints.
    */
   errorFingerprinting?: boolean
+  /**
+   * Returns a low-cardinality template for a fetch or XHR request URL, such as `/projects/{id}`.
+   * A returned template is appended to the request span name and set as `url.template`. Without
+   * one, the span name is the method only, as the OpenTelemetry HTTP conventions require. The
+   * concrete path is always in the span message. Build the template from the origin and path
+   * only: `configureFrontend()` removes the query and fragment before the callback runs.
+   */
+  getUrlTemplate?: GetUrlTemplate
   /**
    * Controls JSON schema metadata for serialized object/array attributes.
    *
@@ -795,7 +805,9 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
   if (browserSessionManager !== undefined) {
     spanProcessors.push(new BrowserSessionSpanProcessor(browserSessionManager, browserSessionReplayState))
   }
-  spanProcessors.push(...(options.spanProcessors ?? []), spanProcessor)
+  // After the application's processors, so the URL policy has already sanitized the request URL
+  // that `getUrlTemplate` receives.
+  spanProcessors.push(...(options.spanProcessors ?? []), new HttpSpanNameProcessor(options.getUrlTemplate), spanProcessor)
 
   let tracerProvider: WebTracerProvider
   try {

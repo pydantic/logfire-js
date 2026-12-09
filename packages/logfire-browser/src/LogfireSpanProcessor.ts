@@ -4,9 +4,15 @@ import type { ExportResult } from '@opentelemetry/core'
 import { ExportResultCode, hrTimeToMicroseconds } from '@opentelemetry/core'
 import type { ReadableSpan, Span, SpanExporter, SpanProcessor } from '@opentelemetry/sdk-trace-web'
 import { SimpleSpanProcessor } from '@opentelemetry/sdk-trace-web'
-import { ATTR_URL_FULL } from '@opentelemetry/semantic-conventions'
-import { ATTR_HTTP_URL } from '@opentelemetry/semantic-conventions/incubating'
+import { ATTR_HTTP_REQUEST_METHOD, ATTR_URL_FULL } from '@opentelemetry/semantic-conventions'
+import { ATTR_HTTP_METHOD, ATTR_HTTP_URL, ATTR_URL_TEMPLATE } from '@opentelemetry/semantic-conventions/incubating'
 import { scrubSpanForExport } from 'logfire'
+
+/**
+ * Returns a low-cardinality template for a request URL, such as `/projects/{id}`, or `undefined`
+ * when the application has none for this URL.
+ */
+export type GetUrlTemplate = (url: URL, method: string) => string | undefined
 
 // not present in the semantic conventions
 const ATTR_TARGET_XPATH = 'target_xpath'
@@ -22,6 +28,7 @@ const BROWSER_URL_ATTRIBUTES = new Set([
   'logfire.page.url.full',
   'logfire.page.url.path',
   'route_handoff.to_route',
+  'url.template',
   'web_vital.inp.script.source_url',
   'web_vital.lcp.landing_route',
   'web_vital.lcp.url',
@@ -131,16 +138,72 @@ class LogfireConsoleSpanExporter implements SpanExporter {
 
 /**
  * `onStart` runs for every span, so a URL attribute that is not an absolute URL must not throw out of
- * it and break the caller's span creation. Anything unparseable just leaves the name as it was.
+ * it and break the caller's span creation. Anything unparseable leaves the span as it was.
  */
-function urlPathname(value: unknown): string | undefined {
+function parseUrl(value: unknown): URL | undefined {
   if (typeof value !== 'string') {
     return undefined
   }
   try {
-    return new URL(value).pathname
+    return new URL(value)
   } catch {
     return undefined
+  }
+}
+
+/**
+ * The OpenTelemetry HTTP span conventions forbid the URL path in the span name, because it makes one
+ * name per URL. The name gains a target only from an application-supplied template; the concrete
+ * path goes to the message, as the Python SDK does for HTTP spans.
+ *
+ * Registered apart from `LogfireSpanProcessor` because tail sampling replays that processor's
+ * `onStart` when it keeps a trace, possibly after the span ended, and an ended span ignores
+ * `setAttribute`.
+ */
+export class HttpSpanNameProcessor implements SpanProcessor {
+  private readonly getUrlTemplate: GetUrlTemplate | undefined
+
+  constructor(getUrlTemplate?: GetUrlTemplate) {
+    this.getUrlTemplate = getUrlTemplate
+  }
+
+  async forceFlush(): Promise<void> {
+    return Promise.resolve()
+  }
+
+  onEnd(_span: ReadableSpan): void {
+    // Naming happens at start only.
+  }
+
+  onStart(span: Span, _parentContext: Context): void {
+    // A span from `logfire.span()` and friends already has a message and a name of its own.
+    if ('logfire.msg_template' in span.attributes) {
+      return
+    }
+    // The fetch and XHR instrumentations emit `url.full` and `http.request.method` under the stable
+    // HTTP conventions, and `http.url` and `http.method` under the old ones.
+    const method = span.attributes[ATTR_HTTP_REQUEST_METHOD] ?? span.attributes[ATTR_HTTP_METHOD]
+    const url = parseUrl(span.attributes[ATTR_URL_FULL] ?? span.attributes[ATTR_HTTP_URL])
+    if (typeof method !== 'string' || url === undefined) {
+      return
+    }
+
+    span.setAttribute('logfire.msg', `${span.name} ${url.pathname}`)
+
+    let template: unknown
+    try {
+      template = this.getUrlTemplate?.(url, method)
+    } catch {
+      return
+    }
+    if (typeof template === 'string' && template !== '') {
+      span.setAttribute(ATTR_URL_TEMPLATE, template)
+      span.updateName(`${span.name} ${template}`)
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    return Promise.resolve()
   }
 }
 
@@ -170,14 +233,7 @@ export class LogfireSpanProcessor implements SpanProcessor {
   }
 
   onStart(span: Span, parentContext: Context): void {
-    // make the fetch spans more descriptive. The fetch and XHR instrumentations emit `url.full` since
-    // 0.221; older versions emit `http.url`.
-    const pathname = urlPathname(span.attributes[ATTR_URL_FULL] ?? span.attributes[ATTR_HTTP_URL])
-    if (pathname !== undefined) {
-      Reflect.set(span, 'name', `${span.name} ${pathname}`)
-    }
-
-    // same for the interaction spans
+    // make the interaction spans more descriptive
     if (ATTR_TARGET_XPATH in span.attributes) {
       const eventType = String(span.attributes[ATTR_EVENT_TYPE] ?? 'unknown')
       const targetXPath = String(span.attributes[ATTR_TARGET_XPATH] ?? '')

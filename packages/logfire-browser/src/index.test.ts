@@ -413,6 +413,7 @@ import {
 } from 'logfire'
 
 import { BrowserSessionSpanProcessor } from './BrowserSessionSpanProcessor'
+import { HttpSpanNameProcessor } from './LogfireSpanProcessor'
 import { BrowserUrlSpanProcessor } from './BrowserUrlSpanProcessor'
 import { clearConfiguredBrowserSessionForTests } from './browserSession'
 import { keepFailedTraces } from './errorsProfile'
@@ -1146,8 +1147,9 @@ describe('browser pending spans', () => {
 
     const spanProcessors = getLatestSpanProcessors()
     expect(spanProcessors.some((processor) => processor instanceof PendingSpanProcessor)).toBe(false)
-    expect(spanProcessors[0]).toBeInstanceOf(TailSamplingProcessor)
-    expect((spanProcessors[0] as { deferredProcessor?: unknown }).deferredProcessor).toBeUndefined()
+    expect(spanProcessors[0]).toBeInstanceOf(HttpSpanNameProcessor)
+    expect(spanProcessors[1]).toBeInstanceOf(TailSamplingProcessor)
+    expect((spanProcessors[1] as { deferredProcessor?: unknown }).deferredProcessor).toBeUndefined()
   })
 
   it('re-exports startPendingSpan from the shared API', () => {
@@ -1203,7 +1205,8 @@ describe('browser span processors', () => {
 
     const spanProcessors = getLatestSpanProcessors()
     expect(spanProcessors[0]).toBe(customProcessor)
-    expect(spanProcessors).toHaveLength(2)
+    expect(spanProcessors[1]).toBeInstanceOf(HttpSpanNameProcessor)
+    expect(spanProcessors).toHaveLength(3)
   })
 
   it('routes a cached global tracer and manual tracer through A, inactive, and B', async () => {
@@ -1375,7 +1378,8 @@ describe('browser span processors', () => {
 
     const spanProcessors = getLatestSpanProcessors()
     expect(spanProcessors[0]).toBe(customProcessor)
-    expect(spanProcessors[1]).toBeInstanceOf(TailSamplingProcessor)
+    expect(spanProcessors[1]).toBeInstanceOf(HttpSpanNameProcessor)
+    expect(spanProcessors[2]).toBeInstanceOf(TailSamplingProcessor)
   })
 
   it('does not install the browser session processor by default', () => {
@@ -1408,7 +1412,8 @@ describe('browser span processors', () => {
     const spanProcessors = getLatestSpanProcessors()
     expect(spanProcessors[0]).toBeInstanceOf(BrowserSessionSpanProcessor)
     expect(spanProcessors[1]).toBe(customProcessor)
-    expect(spanProcessors).toHaveLength(3)
+    expect(spanProcessors[2]).toBeInstanceOf(HttpSpanNameProcessor)
+    expect(spanProcessors).toHaveLength(4)
   })
 
   it('exports stable page URL attributes through public configure and tracing boundaries', async () => {
