@@ -207,6 +207,39 @@ export class HttpSpanNameProcessor implements SpanProcessor {
   }
 }
 
+/**
+ * The user interaction instrumentation records the target element's XPath. In the span name it makes
+ * one name per element, so the name stays the event type and the XPath goes to the message.
+ *
+ * Registered apart from `LogfireSpanProcessor` for the same reason as `HttpSpanNameProcessor`.
+ */
+export class InteractionSpanNameProcessor implements SpanProcessor {
+  async forceFlush(): Promise<void> {
+    return Promise.resolve()
+  }
+
+  onEnd(_span: ReadableSpan): void {
+    // Naming happens at start only.
+  }
+
+  onStart(span: Span, _parentContext: Context): void {
+    if ('logfire.msg_template' in span.attributes) {
+      return
+    }
+    const eventType = span.attributes[ATTR_EVENT_TYPE]
+    const targetXPath = span.attributes[ATTR_TARGET_XPATH]
+    if (typeof eventType !== 'string' || eventType === '' || typeof targetXPath !== 'string') {
+      return
+    }
+    span.updateName(eventType)
+    span.setAttribute('logfire.msg', targetXPath === '' ? eventType : `${eventType} ${targetXPath}`)
+  }
+
+  async shutdown(): Promise<void> {
+    return Promise.resolve()
+  }
+}
+
 export class LogfireSpanProcessor implements SpanProcessor {
   private readonly console?: SpanProcessor
   private readonly wrapped: SpanProcessor
@@ -233,12 +266,6 @@ export class LogfireSpanProcessor implements SpanProcessor {
   }
 
   onStart(span: Span, parentContext: Context): void {
-    // make the interaction spans more descriptive
-    if (ATTR_TARGET_XPATH in span.attributes) {
-      const eventType = String(span.attributes[ATTR_EVENT_TYPE] ?? 'unknown')
-      const targetXPath = String(span.attributes[ATTR_TARGET_XPATH] ?? '')
-      Reflect.set(span, 'name', `${eventType} ${targetXPath}`)
-    }
     this.console?.onStart(span, parentContext)
     this.wrapped.onStart(span, parentContext)
   }

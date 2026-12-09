@@ -77,7 +77,7 @@ import type { FrontendProfile } from './errorsProfile'
 import { installGlobalErrorCapture, ReportedErrors } from './globalErrors'
 import { installDocumentHideFlush } from './documentHideFlush'
 import type { GetUrlTemplate } from './LogfireSpanProcessor'
-import { HttpSpanNameProcessor, LogfireSpanProcessor } from './LogfireSpanProcessor'
+import { HttpSpanNameProcessor, InteractionSpanNameProcessor, LogfireSpanProcessor } from './LogfireSpanProcessor'
 import {
   activateProviderGeneration,
   assertProviderLifecycleAvailable,
@@ -807,7 +807,12 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
   }
   // After the application's processors, so the URL policy has already sanitized the request URL
   // that `getUrlTemplate` receives.
-  spanProcessors.push(...(options.spanProcessors ?? []), new HttpSpanNameProcessor(options.getUrlTemplate), spanProcessor)
+  spanProcessors.push(
+    ...(options.spanProcessors ?? []),
+    new HttpSpanNameProcessor(options.getUrlTemplate),
+    new InteractionSpanNameProcessor(),
+    spanProcessor
+  )
 
   let tracerProvider: WebTracerProvider
   try {

@@ -57,12 +57,16 @@ beforeEach(() => {
 describe('browser user interaction spans', () => {
   it('exports a click span for a listener registered right after configure', async () => {
     const button = document.createElement('button')
+    button.id = 'save'
     document.body.append(button)
 
     button.click()
     await nextTask()
 
-    expect(clickSpans()).toHaveLength(1)
+    const clicks = clickSpans()
+    expect(clicks).toHaveLength(1)
+    expect(clicks[0]?.attributes['target_xpath']).toBe('//*[@id="save"]')
+    expect(clicks[0]?.attributes['logfire.msg']).toBe('click //*[@id="save"]')
   })
 
   it('exports one click span when one click reaches several listeners', async () => {
@@ -192,5 +196,5 @@ async function nextTask(): Promise<void> {
 }
 
 function clickSpans(): ReturnType<InMemorySpanExporter['getFinishedSpans']> {
-  return exporter.getFinishedSpans().filter(({ name }) => name === 'click' || name.startsWith('click '))
+  return exporter.getFinishedSpans().filter(({ name }) => name === 'click')
 }
