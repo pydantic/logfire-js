@@ -334,6 +334,11 @@ function startController(resolvedConfig: ResolvedSessionReplayConfig, releaseLea
       claimAbort = lifecycle
       const isStale = (): boolean =>
         lifecycle.signal.aborted || stopped || suspended || lifecycleGeneration !== generation || currentSessionId !== sessionId
+      // A stop or pagehide before this queued claim found no controller to abort, and a new
+      // recording's wait has no bound, so nothing else would end it.
+      if (isStale()) {
+        return undefined
+      }
       let candidate = recordingIdentity.candidate(sessionId)
       currentRecordingId = candidate.id
       const startNewRecording = (): void => {

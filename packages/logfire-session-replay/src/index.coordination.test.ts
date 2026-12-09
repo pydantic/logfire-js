@@ -382,6 +382,19 @@ describe('coordinated replay recording', () => {
     await next.stop()
   })
 
+  it('does not request the lock when replay stops before the initial claim runs', async () => {
+    const gate = deferred()
+    vi.stubGlobal('navigator', { locks: gatedLocks(locks, gate.promise) })
+    const { calls, fetchImpl } = recordingFetch()
+    const replay = start(config(fetchImpl))
+
+    await replay.stop({ discard: true })
+
+    expect(locks.requested).toEqual([])
+    expect(calls).toEqual([])
+    gate.resolve()
+  })
+
   it('aborts a pending lock request at pagehide', async () => {
     const gate = deferred()
     vi.stubGlobal('navigator', { locks: gatedLocks(locks, gate.promise) })
