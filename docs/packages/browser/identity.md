@@ -432,7 +432,7 @@ Set `getUrlTemplate` to add the endpoint to the name. The SDK appends the
 returned template, such as `GET /projects/{id}`, and sets it as `url.template`.
 
 ```ts
-configureFrontend({
+logfire.configureFrontend({
   ...frontendOptions,
   getUrlTemplate: (url) => {
     if (url.origin !== window.location.origin) {
