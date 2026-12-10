@@ -373,6 +373,38 @@ describe('InteractionSpanNameProcessor', () => {
     expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"] → //evil.example/x')
   })
 
+  it('passes the whole destination URL to the callback, as for the page attributes', () => {
+    vi.stubGlobal('location', { href: 'https://app.example.com/documents/customer-secret?private=1#top' })
+    try {
+      const getDestinationPath = vi.fn<(url: URL) => string | undefined>((url) =>
+        url.searchParams.has('private') ? '/documents/{id}' : url.pathname
+      )
+      const processor = new InteractionSpanNameProcessor(getDestinationPath)
+      const span = makeSpan({ event_type: 'click', target_xpath: '//*[@id="open"]' }, 'click')
+
+      processor.onStart(span, ROOT_CONTEXT)
+      span.updateName('Navigation: /documents/customer-secret#top?private=1')
+
+      expect(getDestinationPath.mock.calls[0]?.[0].href).toBe('https://app.example.com/documents/customer-secret?private=1#top')
+      expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"] → /documents/{id}')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('drops an earlier destination when a later navigation has no path', () => {
+    const processor = new InteractionSpanNameProcessor((url) => (url.pathname === '/private' ? undefined : url.pathname))
+    const span = makeSpan({ event_type: 'click', target_xpath: '//*[@id="open"]' }, 'click')
+
+    processor.onStart(span, ROOT_CONTEXT)
+    span.updateName('Navigation: /projects/42')
+    expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"] → /projects/42')
+    span.updateName('Navigation: /private')
+
+    expect(span.name).toBe('click')
+    expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"]')
+  })
+
   it('leaves the destination out of the message when the callback returns no path or throws', () => {
     for (const getDestinationPath of [
       () => undefined,

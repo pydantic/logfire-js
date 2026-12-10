@@ -288,21 +288,23 @@ export class InteractionSpanNameProcessor implements SpanProcessor {
       }
       const [rawPath = ''] = name.slice(NAVIGATION_NAME_PREFIX.length).split(/[?#]/u)
       const path = this.destinationPath(rawPath)
-      if (path !== undefined && path !== '') {
-        span.setAttribute('logfire.msg', `${message} → ${path}`)
-      }
+      // A listener can navigate more than once, so a destination left out replaces an earlier one.
+      span.setAttribute('logfire.msg', path === undefined || path === '' ? message : `${message} → ${path}`)
       return span
     }
   }
 
   private destinationPath(rawPath: string): string | undefined {
     try {
-      // The instrumentation renames the span after the history change, so the current origin is the
-      // destination's origin. Setting the pathname keeps a path such as `//x` from parsing as a host.
+      // The instrumentation renames the span right after the history change, so the current location
+      // is the destination. The callback gets the whole URL, as it does for the page attributes.
       const url = new URL(getCurrentHref() ?? 'http://localhost/')
-      url.pathname = rawPath
-      url.search = ''
-      url.hash = ''
+      if (url.pathname !== rawPath) {
+        // Setting the pathname keeps a path such as `//x` from parsing as a host.
+        url.pathname = rawPath
+        url.search = ''
+        url.hash = ''
+      }
       return this.getDestinationPath(url)
     } catch {
       return undefined
