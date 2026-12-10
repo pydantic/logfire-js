@@ -319,7 +319,8 @@ export class ReplayTransport {
       return
     }
     if (options.keepalive !== true) {
-      return this.flushInternal(options)
+      await this.flushInternal(options)
+      return
     }
     // Hidden-tab work may still be queued behind a slow request. Give its
     // unsent tail a final attempt before the document freezes, without duplicating

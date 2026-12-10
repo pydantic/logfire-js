@@ -44,8 +44,8 @@ overrides:
   'wrangler>esbuild': '0.28.1'
   'miniflare>sharp': '0.35.5'
   'undici@>=7.0.0 <7.29.1': '7.29.1'
-  'vite': 'npm:@voidzero-dev/vite-plus-core@8.3.8001'
-  'vitest': '5.1.1'
+  'vite': 'npm:@voidzero-dev/vite-plus-core@8.4.2000'
+  'vitest': '5.1.2'
 
 catalog:
   '@opentelemetry/api': '>=1.9.1 <1.10.0'
@@ -82,7 +82,7 @@ catalog:
   'p-retry': ^6.2.1
   '@rrweb/record': 2.1.1
   typescript: ^7.0.2
-  vitest: 5.1.1
+  vitest: 5.1.2
   web-vitals: ^6.2.2
   zod: ^4.6.6
 
