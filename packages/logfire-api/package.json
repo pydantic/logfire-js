@@ -107,7 +107,7 @@
     "zod": "catalog:"
   },
   "optionalDependencies": {
-    "logfire-cli": "^0.1.20"
+    "logfire-cli": "^0.1.22"
   },
   "devDependencies": {
     "@opentelemetry/api": "catalog:",
