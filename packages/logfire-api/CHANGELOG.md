@@ -1,5 +1,11 @@
 # @pydantic/logfire-api
 
+## 0.28.2
+
+### Patch Changes
+
+- 08f7455: Require `logfire-cli` 0.1.22 or later, so `npx logfire init` refuses to write a project write token into a credentials file that Git already tracks.
+
 ## 0.28.1
 
 ### Patch Changes
