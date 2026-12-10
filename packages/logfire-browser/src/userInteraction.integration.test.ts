@@ -35,6 +35,14 @@ beforeAll(() => {
       },
       '@opentelemetry/instrumentation-xml-http-request': { enabled: false },
     },
+    rum: {
+      session: {
+        urlAttributes: (url) => {
+          const path = url.pathname.replace(/^\/share\/[^/]+/u, '/share/{token}')
+          return { full: `${url.origin}${path}`, path }
+        },
+      },
+    },
     spanProcessors: [new SimpleSpanProcessor(exporter)],
     traceUrl: '/client-traces',
   })
@@ -86,6 +94,22 @@ describe('browser user interaction spans', () => {
     const clicks = clickSpans()
     expect(clicks).toHaveLength(1)
     expect(clicks[0]?.attributes['logfire.msg']).toBe('click //*[@id="open"] → /projects/123')
+  })
+
+  it('applies the session URL policy to the destination path in the message', async () => {
+    const { button, removeListeners } = mountButtonWithListeners(() => {
+      history.pushState({}, '', '/share/capability-token')
+    })
+    button.id = 'share'
+
+    button.click()
+    removeListeners()
+    await nextTask()
+    history.replaceState({}, '', '/')
+
+    const clicks = clickSpans()
+    expect(clicks).toHaveLength(1)
+    expect(clicks[0]?.attributes['logfire.msg']).toBe('click //*[@id="share"] → /share/{token}')
   })
 
   it('keeps the click span name when a later listener changes the history', async () => {

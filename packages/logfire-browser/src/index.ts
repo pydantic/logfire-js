@@ -810,7 +810,9 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
   spanProcessors.push(
     ...(options.spanProcessors ?? []),
     new HttpSpanNameProcessor(options.getUrlTemplate),
-    new InteractionSpanNameProcessor(),
+    new InteractionSpanNameProcessor(
+      browserSessionManager === undefined ? undefined : (url) => browserSessionManager.getUrlAttributes(url)?.path
+    ),
     spanProcessor
   )
 

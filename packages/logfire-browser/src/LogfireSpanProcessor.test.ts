@@ -282,27 +282,78 @@ describe('InteractionSpanNameProcessor', () => {
     })
   })
 
-  it.each(['//*[@id="password"]', '//*[@id="auth-button"]', '//*[@id="session-menu"]/li[2]'])(
-    'exports the XPath %s unscrubbed in both the target_xpath attribute and the message',
-    (targetXPath) => {
-      const exporter = new InMemorySpanExporter()
-      const provider = new WebTracerProvider({
-        spanProcessors: [new InteractionSpanNameProcessor(), new LogfireSpanProcessor(new SimpleSpanProcessor(exporter), false)],
-      })
+  it.each([
+    ['//*[@id="password=customer-secret"]', 'password'],
+    ['//*[@id="auth-button"]', 'auth'],
+    ['//*[@id="session-menu"]/li[2]', 'session'],
+  ])('scrubs the XPath %s in both the target_xpath attribute and the message', (targetXPath, match) => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new WebTracerProvider({
+      spanProcessors: [new InteractionSpanNameProcessor(), new LogfireSpanProcessor(new SimpleSpanProcessor(exporter), false)],
+    })
 
-      provider
-        .getTracer('test')
-        .startSpan('click', { attributes: { event_type: 'click', target_xpath: targetXPath } })
-        .end()
+    provider
+      .getTracer('test')
+      .startSpan('click', { attributes: { event_type: 'click', target_xpath: targetXPath } })
+      .end()
 
-      const [span] = exporter.getFinishedSpans()
-      expect(span?.attributes).toEqual({
-        event_type: 'click',
-        'logfire.msg': `click ${targetXPath}`,
-        target_xpath: targetXPath,
-      })
+    const [span] = exporter.getFinishedSpans()
+    expect(span?.attributes).toEqual({
+      event_type: 'click',
+      'logfire.msg': `click [Scrubbed due to '${match}']`,
+      'logfire.scrubbed': JSON.stringify([{ matched_substring: match, path: ['attributes', 'target_xpath'] }]),
+      target_xpath: `[Scrubbed due to '${match}']`,
+    })
+  })
+
+  it('keeps the destination path when it scrubs the XPath in the message', () => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new WebTracerProvider({
+      spanProcessors: [new InteractionSpanNameProcessor(), new LogfireSpanProcessor(new SimpleSpanProcessor(exporter), false)],
+    })
+
+    const click = provider
+      .getTracer('test')
+      .startSpan('click', { attributes: { event_type: 'click', target_xpath: '//*[@id="password"]' } })
+    click.updateName('Navigation: /projects/42')
+    click.end()
+
+    const [span] = exporter.getFinishedSpans()
+    expect(span?.attributes['logfire.msg']).toBe("click [Scrubbed due to 'password'] → /projects/42")
+  })
+
+  it('builds the destination path in the message with the given callback', () => {
+    const getDestinationPath = vi.fn<(url: URL) => string | undefined>((url) => url.pathname.replace(/\/[^/]+$/u, '/{code}'))
+    const processor = new InteractionSpanNameProcessor(getDestinationPath)
+    const span = makeSpan({ event_type: 'click', target_xpath: '//*[@id="open"]' }, 'click')
+
+    processor.onStart(span, ROOT_CONTEXT)
+    span.updateName('Navigation: /auth/device/ABCD-1234#top?q=secret')
+
+    expect(getDestinationPath).toHaveBeenCalledTimes(1)
+    expect(getDestinationPath.mock.calls[0]?.[0].pathname).toBe('/auth/device/ABCD-1234')
+    expect(getDestinationPath.mock.calls[0]?.[0].search).toBe('')
+    expect(span.name).toBe('click')
+    expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"] → /auth/device/{code}')
+  })
+
+  it('leaves the destination out of the message when the callback returns no path or throws', () => {
+    for (const getDestinationPath of [
+      () => undefined,
+      () => {
+        throw new Error('boom')
+      },
+    ]) {
+      const processor = new InteractionSpanNameProcessor(getDestinationPath)
+      const span = makeSpan({ event_type: 'click', target_xpath: '//*[@id="open"]' }, 'click')
+
+      processor.onStart(span, ROOT_CONTEXT)
+      span.updateName('Navigation: /projects/123')
+
+      expect(span.name).toBe('click')
+      expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"]')
     }
-  )
+  })
 })
 
 describe('LogfireSpanProcessor', () => {

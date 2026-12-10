@@ -461,8 +461,11 @@ User interaction spans are named by the event type only, such as `click`. The
 target element's XPath would make one span name per element, so it stays in
 the `target_xpath` attribute, and the span message shows both, such as
 `click //*[@id="save"]`. To find the interactions with one element, filter on
-`target_xpath`. The XPath holds only element ids and tag positions, so default
-scrubbing does not redact it, even for an element id such as `password` or
-`auth-button`. When the listener changes the URL with the History API, the name
-stays `click`, and the message adds the destination path, such as
-`click //*[@id="open"] → /projects/123`.
+`target_xpath`. Scrubbing applies to the XPath, because an element id can hold
+application data. When it redacts `target_xpath`, the message shows the same
+redacted value, such as `click [Scrubbed due to 'password']`. When the listener
+changes the URL with the History API, the name stays `click`, and the message
+adds the destination path, such as `click //*[@id="open"] → /projects/123`.
+With `rum.session` on, that path is the `path` value from `urlAttributes`, so a
+callback that redacts page paths also redacts it. With `urlAttributes: false`,
+the message has no destination path.

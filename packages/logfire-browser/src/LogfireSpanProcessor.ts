@@ -39,19 +39,45 @@ const MAIN_THREAD_WINDOW_SCRIPT_URL_PATTERN = /^browser\.main_thread_window\.scr
 /**
  * BrowserSessionSpanProcessor sets the session keys from the SDK's own session state; their names
  * contain `session`, which the default patterns would otherwise redact on every span.
- *
- * The user interaction instrumentation builds `target_xpath` from element ids and tag positions only,
- * never from input values. `InteractionSpanNameProcessor` also puts it in the unscrubbed message, so
- * an element id such as `password` or `auth-button` must not redact the attribute that users filter on.
  */
 function isBrowserSafeAttribute(key: string): boolean {
   return (
     key === 'session.id' ||
-    key === ATTR_TARGET_XPATH ||
     key.startsWith('logfire.session_replay.') ||
     BROWSER_URL_ATTRIBUTES.has(key) ||
     MAIN_THREAD_WINDOW_SCRIPT_URL_PATTERN.test(key)
   )
+}
+
+function getCurrentHref(): string | undefined {
+  const href = (globalThis as { location?: { href?: string } }).location?.href
+  return href === '' ? undefined : href
+}
+
+/**
+ * `InteractionSpanNameProcessor` copies the XPath into the message, which the scrubber leaves alone
+ * as a core safe key. When the scrubber redacts `target_xpath`, the message gets the same redacted
+ * value, so the XPath is never exported in one place and redacted in the other.
+ */
+function scrubInteractionMessage(span: ReadableSpan, recordedXPath: unknown): void {
+  const { attributes } = span
+  const eventType = attributes[ATTR_EVENT_TYPE]
+  const scrubbedXPath = attributes[ATTR_TARGET_XPATH]
+  const message = attributes['logfire.msg']
+  if (
+    typeof recordedXPath !== 'string' ||
+    recordedXPath === '' ||
+    scrubbedXPath === recordedXPath ||
+    typeof eventType !== 'string' ||
+    typeof message !== 'string' ||
+    'logfire.msg_template' in attributes
+  ) {
+    return
+  }
+  const prefix = `${eventType} ${recordedXPath}`
+  if (message.startsWith(prefix)) {
+    attributes['logfire.msg'] = `${eventType} ${String(scrubbedXPath)}${message.slice(prefix.length)}`
+  }
 }
 
 // Application session attributes from `getSessionAttributes()`. Their values are still scrubbed,
@@ -220,6 +246,17 @@ export class HttpSpanNameProcessor implements SpanProcessor {
  * Registered apart from `LogfireSpanProcessor` for the same reason as `HttpSpanNameProcessor`.
  */
 export class InteractionSpanNameProcessor implements SpanProcessor {
+  private readonly getDestinationPath: (url: URL) => string | undefined
+
+  /**
+   * @param getDestinationPath Returns the navigation destination path for the message, or `undefined`
+   * to leave it out. The browser SDK passes the session `urlAttributes` path, so the application's URL
+   * policy also covers the message.
+   */
+  constructor(getDestinationPath: (url: URL) => string | undefined = (url) => url.pathname) {
+    this.getDestinationPath = getDestinationPath
+  }
+
   async forceFlush(): Promise<void> {
     return Promise.resolve()
   }
@@ -249,9 +286,22 @@ export class InteractionSpanNameProcessor implements SpanProcessor {
       if (!name.startsWith(NAVIGATION_NAME_PREFIX)) {
         return updateName(name)
       }
-      const [path = ''] = name.slice(NAVIGATION_NAME_PREFIX.length).split(/[?#]/u)
-      span.setAttribute('logfire.msg', `${message} → ${path}`)
+      const [rawPath = ''] = name.slice(NAVIGATION_NAME_PREFIX.length).split(/[?#]/u)
+      const path = this.destinationPath(rawPath)
+      if (path !== undefined && path !== '') {
+        span.setAttribute('logfire.msg', `${message} → ${path}`)
+      }
       return span
+    }
+  }
+
+  private destinationPath(rawPath: string): string | undefined {
+    try {
+      // The instrumentation renames the span after the history change, so the current origin is the
+      // destination's origin.
+      return this.getDestinationPath(new URL(rawPath, getCurrentHref() ?? 'http://localhost/'))
+    } catch {
+      return undefined
     }
   }
 
@@ -280,7 +330,9 @@ export class LogfireSpanProcessor implements SpanProcessor {
     // Serialization has to happen when `logfire.span` and friends create the span, because the
     // OpenTelemetry API rejects non-primitive attribute values. Scrubbing primitives here also covers
     // instrumentation spans, attributes set after creation, events, and links.
+    const recordedXPath = span.attributes[ATTR_TARGET_XPATH]
     scrubSpanForExport(span, { isSafeKey: isBrowserSafeAttribute, namespacePrefixes: BROWSER_SESSION_ATTRIBUTE_PREFIXES })
+    scrubInteractionMessage(span, recordedXPath)
     this.console?.onEnd(span)
     this.wrapped.onEnd(span)
   }

@@ -2,4 +2,7 @@
 '@pydantic/logfire-browser': patch
 ---
 
-Stop scrubbing the `target_xpath` attribute of user interaction spans. The default scrubbing patterns redacted XPaths that contain words such as `password`, `auth`, `secret`, or `session`, so a click on `//*[@id="password"]` exported `target_xpath` as `[Scrubbed due to 'password']` while the span message still showed the XPath. Filters on `target_xpath`, which 0.44.0 recommends in place of the span name, missed these elements. The XPath holds only element ids and tag positions, never input values, so it is now exported as recorded, the same as the message.
+Keep user interaction span messages under the same redaction as their attributes. Since 0.44.0 the message shows the target element's XPath and, after a History API navigation, the destination path. Neither went through the redaction that applies elsewhere:
+
+- The default scrubbing patterns redacted `target_xpath` when an element id contained words such as `password`, `auth`, or `session`, but the message still exported the raw XPath. An id built from application data, such as `password=customer-secret`, reached the message unredacted. The message now shows the same redacted value as the attribute, such as `click [Scrubbed due to 'password']`.
+- The destination path in the message, such as `click //*[@id="open"] → /projects/123`, was the raw pathname. A `rum.session.urlAttributes` callback that redacts capability paths, such as share or device links, did not apply to it. The message now uses the callback's `path` value, the same value as `logfire.page.url.path`. With `urlAttributes: false`, or when the callback returns no path, the message has no destination path.
