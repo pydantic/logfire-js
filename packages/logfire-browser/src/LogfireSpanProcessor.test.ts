@@ -210,6 +210,28 @@ describe('InteractionSpanNameProcessor', () => {
     expect(span.attributes['logfire.msg']).toBe('submit')
   })
 
+  it('keeps the event-type name when a listener navigates and puts the destination path in the message', () => {
+    const processor = new InteractionSpanNameProcessor()
+    const span = makeSpan({ event_type: 'click', target_xpath: '//*[@id="open"]' }, 'click')
+
+    processor.onStart(span, ROOT_CONTEXT)
+    span.updateName('Navigation: /projects/123#tab?q=secret')
+
+    expect(span.name).toBe('click')
+    expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"] → /projects/123')
+  })
+
+  it('passes other renames of an interaction span through', () => {
+    const processor = new InteractionSpanNameProcessor()
+    const span = makeSpan({ event_type: 'click', target_xpath: '//button[1]' }, 'click')
+
+    processor.onStart(span, ROOT_CONTEXT)
+    span.updateName('checkout click')
+
+    expect(span.name).toBe('checkout click')
+    expect(span.attributes['logfire.msg']).toBe('click //button[1]')
+  })
+
   it('leaves spans without interaction attributes alone', () => {
     const processor = new InteractionSpanNameProcessor()
     const span = makeSpan({ event_type: 'click' }, 'checkout')
@@ -247,16 +269,15 @@ describe('InteractionSpanNameProcessor', () => {
       ],
     })
 
-    provider
-      .getTracer('test')
-      .startSpan('click', { attributes: { event_type: 'click', target_xpath: '//*[@id="save"]' } })
-      .end()
+    const click = provider.getTracer('test').startSpan('click', { attributes: { event_type: 'click', target_xpath: '//*[@id="save"]' } })
+    click.updateName('Navigation: /projects/42')
+    click.end()
 
     const [span] = exporter.getFinishedSpans()
     expect(span?.name).toBe('click')
     expect(span?.attributes).toEqual({
       event_type: 'click',
-      'logfire.msg': 'click //*[@id="save"]',
+      'logfire.msg': 'click //*[@id="save"] → /projects/42',
       target_xpath: '//*[@id="save"]',
     })
   })

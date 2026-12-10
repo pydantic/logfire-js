@@ -17,6 +17,7 @@ export type GetUrlTemplate = (url: URL, method: string) => string | undefined
 // not present in the semantic conventions
 const ATTR_TARGET_XPATH = 'target_xpath'
 const ATTR_EVENT_TYPE = 'event_type'
+const NAVIGATION_NAME_PREFIX = 'Navigation: '
 
 // URL and route attributes the browser SDK sets itself. Like the core `url.full`, `http.url`, and
 // `http.route` safe keys, they are governed by the URL policy (`captureUrlQueryAndFragment`), so a
@@ -232,7 +233,21 @@ export class InteractionSpanNameProcessor implements SpanProcessor {
       return
     }
     span.updateName(eventType)
-    span.setAttribute('logfire.msg', targetXPath === '' ? eventType : `${eventType} ${targetXPath}`)
+    const message = targetXPath === '' ? eventType : `${eventType} ${targetXPath}`
+    span.setAttribute('logfire.msg', message)
+
+    // When a listener changes the history, the instrumentation renames the active span to
+    // `Navigation: <path><hash><search>`, which puts the path back in the name. The destination path
+    // goes to the message instead, without the query and fragment, as for HTTP spans.
+    const updateName = span.updateName.bind(span)
+    span.updateName = (name: string): Span => {
+      if (!name.startsWith(NAVIGATION_NAME_PREFIX)) {
+        return updateName(name)
+      }
+      const [path = ''] = name.slice(NAVIGATION_NAME_PREFIX.length).split(/[?#]/u)
+      span.setAttribute('logfire.msg', `${message} → ${path}`)
+      return span
+    }
   }
 
   async shutdown(): Promise<void> {

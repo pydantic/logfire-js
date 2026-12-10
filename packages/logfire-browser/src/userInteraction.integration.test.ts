@@ -69,6 +69,25 @@ describe('browser user interaction spans', () => {
     expect(clicks[0]?.attributes['logfire.msg']).toBe('click //*[@id="save"]')
   })
 
+  it('keeps the click span name when its listener changes the history', async () => {
+    const button = document.createElement('button')
+    button.id = 'open'
+    document.body.append(button)
+    const navigate = (): void => {
+      history.pushState({}, '', '/projects/123?q=1')
+    }
+    button.addEventListener('click', navigate)
+
+    button.click()
+    button.removeEventListener('click', navigate)
+    await nextTask()
+    history.replaceState({}, '', '/')
+
+    const clicks = clickSpans()
+    expect(clicks).toHaveLength(1)
+    expect(clicks[0]?.attributes['logfire.msg']).toBe('click //*[@id="open"] → /projects/123')
+  })
+
   it('exports one click span when one click reaches several listeners', async () => {
     const { button, removeListeners } = mountButtonWithListeners()
 
