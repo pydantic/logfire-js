@@ -49,6 +49,12 @@ export function collapseUserInteractionSpans(instrumentations: readonly Instrume
           listenerSpan.end = recordListenerEnd
           listenerEnds.set(listenerSpan, recordListenerEnd)
         }
+        // The instrumentation renames the active span when a listener changes the history. Each
+        // listener span forwards the rename to the previous one, so it reaches the recording span.
+        listenerSpan.updateName = (name) => {
+          parentSpan.updateName(name)
+          return listenerSpan
+        }
         return listenerSpan
       }
       let span: Span | undefined

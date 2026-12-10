@@ -57,12 +57,51 @@ beforeEach(() => {
 describe('browser user interaction spans', () => {
   it('exports a click span for a listener registered right after configure', async () => {
     const button = document.createElement('button')
+    button.id = 'save'
     document.body.append(button)
 
     button.click()
     await nextTask()
 
-    expect(clickSpans()).toHaveLength(1)
+    const clicks = clickSpans()
+    expect(clicks).toHaveLength(1)
+    expect(clicks[0]?.attributes['target_xpath']).toBe('//*[@id="save"]')
+    expect(clicks[0]?.attributes['logfire.msg']).toBe('click //*[@id="save"]')
+  })
+
+  it('keeps the click span name when its listener changes the history', async () => {
+    const button = document.createElement('button')
+    button.id = 'open'
+    document.body.append(button)
+    const navigate = (): void => {
+      history.pushState({}, '', '/projects/123?q=1')
+    }
+    button.addEventListener('click', navigate)
+
+    button.click()
+    button.removeEventListener('click', navigate)
+    await nextTask()
+    history.replaceState({}, '', '/')
+
+    const clicks = clickSpans()
+    expect(clicks).toHaveLength(1)
+    expect(clicks[0]?.attributes['logfire.msg']).toBe('click //*[@id="open"] → /projects/123')
+  })
+
+  it('keeps the click span name when a later listener changes the history', async () => {
+    const { button, removeListeners } = mountButtonWithListeners(() => {
+      history.pushState({}, '', '/projects/456')
+    })
+    button.id = 'later'
+
+    button.click()
+    removeListeners()
+    await nextTask()
+    history.replaceState({}, '', '/')
+
+    const clicks = clickSpans()
+    expect(clicks).toHaveLength(1)
+    expect(clicks[0]?.attributes['logfire.msg']).toBe('click //*[@id="later"] → /projects/456')
   })
 
   it('exports one click span when one click reaches several listeners', async () => {
@@ -192,5 +231,5 @@ async function nextTask(): Promise<void> {
 }
 
 function clickSpans(): ReturnType<InMemorySpanExporter['getFinishedSpans']> {
-  return exporter.getFinishedSpans().filter(({ name }) => name === 'click' || name.startsWith('click '))
+  return exporter.getFinishedSpans().filter(({ name }) => name === 'click')
 }

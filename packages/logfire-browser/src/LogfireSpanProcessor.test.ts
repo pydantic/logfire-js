@@ -6,7 +6,7 @@ import { InMemorySpanExporter, SimpleSpanProcessor, WebTracerProvider } from '@o
 import { configureLogfireApi, TailSamplingProcessor } from 'logfire'
 import { describe, expect, it, vi } from 'vite-plus/test'
 
-import { HttpSpanNameProcessor, LogfireSpanProcessor } from './LogfireSpanProcessor'
+import { HttpSpanNameProcessor, InteractionSpanNameProcessor, LogfireSpanProcessor } from './LogfireSpanProcessor'
 
 function makeWrapped(): SpanProcessor & { started: Span[] } {
   const started: Span[] = []
@@ -184,6 +184,105 @@ describe('HttpSpanNameProcessor', () => {
   })
 })
 
+describe('InteractionSpanNameProcessor', () => {
+  it('names the span by event type and puts the target XPath in the message', () => {
+    const processor = new InteractionSpanNameProcessor()
+    const span = makeSpan({ event_type: 'click', target_element: 'BUTTON', target_xpath: '//div[2]/button[1]' }, 'click')
+
+    processor.onStart(span, ROOT_CONTEXT)
+
+    expect(span.name).toBe('click')
+    expect(span.attributes).toEqual({
+      event_type: 'click',
+      'logfire.msg': 'click //div[2]/button[1]',
+      target_element: 'BUTTON',
+      target_xpath: '//div[2]/button[1]',
+    })
+  })
+
+  it('uses the event type as the message when the XPath is empty', () => {
+    const processor = new InteractionSpanNameProcessor()
+    const span = makeSpan({ event_type: 'submit', target_xpath: '' }, 'submit')
+
+    processor.onStart(span, ROOT_CONTEXT)
+
+    expect(span.name).toBe('submit')
+    expect(span.attributes['logfire.msg']).toBe('submit')
+  })
+
+  it('keeps the event-type name when a listener navigates and puts the destination path in the message', () => {
+    const processor = new InteractionSpanNameProcessor()
+    const span = makeSpan({ event_type: 'click', target_xpath: '//*[@id="open"]' }, 'click')
+
+    processor.onStart(span, ROOT_CONTEXT)
+    span.updateName('Navigation: /projects/123#tab?q=secret')
+
+    expect(span.name).toBe('click')
+    expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"] → /projects/123')
+  })
+
+  it('passes other renames of an interaction span through', () => {
+    const processor = new InteractionSpanNameProcessor()
+    const span = makeSpan({ event_type: 'click', target_xpath: '//button[1]' }, 'click')
+
+    processor.onStart(span, ROOT_CONTEXT)
+    span.updateName('checkout click')
+
+    expect(span.name).toBe('checkout click')
+    expect(span.attributes['logfire.msg']).toBe('click //button[1]')
+  })
+
+  it('leaves spans without interaction attributes alone', () => {
+    const processor = new InteractionSpanNameProcessor()
+    const span = makeSpan({ event_type: 'click' }, 'checkout')
+
+    processor.onStart(span, ROOT_CONTEXT)
+
+    expect(span.name).toBe('checkout')
+    expect(span.attributes).toEqual({ event_type: 'click' })
+  })
+
+  it('leaves Logfire spans with interaction attributes alone', () => {
+    const processor = new InteractionSpanNameProcessor()
+    const attributes = {
+      event_type: 'click',
+      'logfire.msg': 'clicked //button[1]',
+      'logfire.msg_template': 'clicked {target_xpath}',
+      target_xpath: '//button[1]',
+    }
+    const span = makeSpan({ ...attributes }, 'clicked {target_xpath}')
+
+    processor.onStart(span, ROOT_CONTEXT)
+
+    expect(span.name).toBe('clicked {target_xpath}')
+    expect(span.attributes).toEqual(attributes)
+  })
+
+  it('keeps the event-type name and message on a span that tail sampling keeps at its end', () => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new WebTracerProvider({
+      spanProcessors: [
+        new InteractionSpanNameProcessor(),
+        new TailSamplingProcessor(new LogfireSpanProcessor(new SimpleSpanProcessor(exporter), false), ({ event }) =>
+          event === 'end' ? 1 : 0
+        ),
+      ],
+    })
+
+    const click = provider.getTracer('test').startSpan('click', { attributes: { event_type: 'click', target_xpath: '//*[@id="save"]' } })
+    click.updateName('Navigation: /projects/42')
+    click.end()
+
+    const [span] = exporter.getFinishedSpans()
+    expect(span?.name).toBe('click')
+    expect(span?.attributes).toEqual({
+      event_type: 'click',
+      'logfire.msg': 'click //*[@id="save"] → /projects/42',
+      target_xpath: '//*[@id="save"]',
+    })
+  })
+})
+
 describe('LogfireSpanProcessor', () => {
   it('scrubs spans before export but keeps the SDK session and URL attributes', () => {
     const wrapped = makeWrapped()
@@ -283,13 +382,14 @@ describe('LogfireSpanProcessor', () => {
     expect(span.links[0]?.attributes).toEqual({ 'logfire.session_replay.id': "[Scrubbed due to 'session']" })
   })
 
-  it('renames interaction spans from the event type and target', () => {
+  it('leaves interaction span names to InteractionSpanNameProcessor', () => {
     const wrapped = makeWrapped()
     const processor = new LogfireSpanProcessor(wrapped, false)
-    const span = makeSpan({ event_type: 'click', target_xpath: '//button[1]' })
+    const span = makeSpan({ event_type: 'click', target_xpath: '//button[1]' }, 'click')
 
     processor.onStart(span, ROOT_CONTEXT)
 
-    expect(span.name).toBe('click //button[1]')
+    expect(span.name).toBe('click')
+    expect(span.attributes).toEqual({ event_type: 'click', target_xpath: '//button[1]' })
   })
 })
