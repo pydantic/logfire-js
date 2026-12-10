@@ -7,7 +7,8 @@ strictPeerDependencies: true
 autoInstallPeers: false
 resolvePeersFromWorkspaceRoot: false
 
-# First-party Pydantic packages. Only the 1.5.0 release is exempt from the release-age wait, so later versions still wait.
+# First-party Pydantic packages. Only the listed releases are exempt from the release-age wait, so later versions still wait.
+# logfire-cli 0.1.22 carries the fix that stops `logfire init` from writing a token into a Git-tracked credentials file.
 minimumReleaseAgeExclude:
   - '@pydantic/monty@1.5.0'
   - '@pydantic/monty-darwin-arm64@1.5.0'
@@ -15,6 +16,15 @@ minimumReleaseAgeExclude:
   - '@pydantic/monty-linux-arm64-gnu@1.5.0'
   - '@pydantic/monty-linux-x64-gnu@1.5.0'
   - '@pydantic/monty-win32-x64-msvc@1.5.0'
+  - 'logfire-cli@0.1.22'
+  - '@pydantic/logfire-cli-darwin-arm64@0.1.22'
+  - '@pydantic/logfire-cli-darwin-x64@0.1.22'
+  - '@pydantic/logfire-cli-linux-arm64@0.1.22'
+  - '@pydantic/logfire-cli-linux-arm64-musl@0.1.22'
+  - '@pydantic/logfire-cli-linux-x64@0.1.22'
+  - '@pydantic/logfire-cli-linux-x64-musl@0.1.22'
+  - '@pydantic/logfire-cli-win32-arm64@0.1.22'
+  - '@pydantic/logfire-cli-win32-x64@0.1.22'
 
 overrides:
   '@opentelemetry/core@<2.8.0': '2.8.0'
