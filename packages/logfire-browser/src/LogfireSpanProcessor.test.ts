@@ -337,6 +337,42 @@ describe('InteractionSpanNameProcessor', () => {
     expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"] → /auth/device/{code}')
   })
 
+  it('keeps the XPath in both places when the application declares target_xpath safe', () => {
+    configureLogfireApi({ scrubbing: { safeKeys: ['target_xpath'] } })
+    try {
+      const exporter = new InMemorySpanExporter()
+      const provider = new WebTracerProvider({
+        spanProcessors: [new InteractionSpanNameProcessor(), new LogfireSpanProcessor(new SimpleSpanProcessor(exporter), false)],
+      })
+
+      provider
+        .getTracer('test')
+        .startSpan('click', { attributes: { event_type: 'click', target_xpath: '//*[@id="password"]' } })
+        .end()
+
+      const [span] = exporter.getFinishedSpans()
+      expect(span?.attributes).toEqual({
+        event_type: 'click',
+        'logfire.msg': 'click //*[@id="password"]',
+        target_xpath: '//*[@id="password"]',
+      })
+    } finally {
+      configureLogfireApi({ scrubbing: {} })
+    }
+  })
+
+  it('passes a destination path that starts with two slashes as a path', () => {
+    const getDestinationPath = vi.fn<(url: URL) => string | undefined>((url) => url.pathname)
+    const processor = new InteractionSpanNameProcessor(getDestinationPath)
+    const span = makeSpan({ event_type: 'click', target_xpath: '//*[@id="open"]' }, 'click')
+
+    processor.onStart(span, ROOT_CONTEXT)
+    span.updateName('Navigation: //evil.example/x')
+
+    expect(getDestinationPath.mock.calls[0]?.[0].host).toBe('localhost')
+    expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"] → //evil.example/x')
+  })
+
   it('leaves the destination out of the message when the callback returns no path or throws', () => {
     for (const getDestinationPath of [
       () => undefined,

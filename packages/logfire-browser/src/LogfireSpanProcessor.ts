@@ -298,8 +298,12 @@ export class InteractionSpanNameProcessor implements SpanProcessor {
   private destinationPath(rawPath: string): string | undefined {
     try {
       // The instrumentation renames the span after the history change, so the current origin is the
-      // destination's origin.
-      return this.getDestinationPath(new URL(rawPath, getCurrentHref() ?? 'http://localhost/'))
+      // destination's origin. Setting the pathname keeps a path such as `//x` from parsing as a host.
+      const url = new URL(getCurrentHref() ?? 'http://localhost/')
+      url.pathname = rawPath
+      url.search = ''
+      url.hash = ''
+      return this.getDestinationPath(url)
     } catch {
       return undefined
     }

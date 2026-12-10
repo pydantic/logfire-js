@@ -463,7 +463,9 @@ the `target_xpath` attribute, and the span message shows both, such as
 `click //*[@id="save"]`. To find the interactions with one element, filter on
 `target_xpath`. Scrubbing applies to the XPath, because an element id can hold
 application data. When it redacts `target_xpath`, the message shows the same
-redacted value, such as `click [Scrubbed due to 'password']`. When the listener
+redacted value, such as `click [Scrubbed due to 'password']`. If your element
+ids never hold sensitive data, add `target_xpath` to `scrubbing.safeKeys` to
+keep the XPath in both places and filter on any element. When the listener
 changes the URL with the History API, the name stays `click`, and the message
 adds the destination path, such as `click //*[@id="open"] → /projects/123`.
 With `rum.session` on, that path is the `path` value from `urlAttributes`, so a
