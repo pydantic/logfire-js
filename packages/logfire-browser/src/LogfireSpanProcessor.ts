@@ -49,6 +49,37 @@ function isBrowserSafeAttribute(key: string): boolean {
   )
 }
 
+function getCurrentHref(): string | undefined {
+  const href = (globalThis as { location?: { href?: string } }).location?.href
+  return href === '' ? undefined : href
+}
+
+/**
+ * `InteractionSpanNameProcessor` copies the XPath into the message, which the scrubber leaves alone
+ * as a core safe key. When the scrubber redacts `target_xpath`, the message gets the same redacted
+ * value, so the XPath is never exported in one place and redacted in the other.
+ */
+function scrubInteractionMessage(span: ReadableSpan, recordedXPath: unknown): void {
+  const { attributes } = span
+  const eventType = attributes[ATTR_EVENT_TYPE]
+  const scrubbedXPath = attributes[ATTR_TARGET_XPATH]
+  const message = attributes['logfire.msg']
+  if (
+    typeof recordedXPath !== 'string' ||
+    recordedXPath === '' ||
+    scrubbedXPath === recordedXPath ||
+    typeof eventType !== 'string' ||
+    typeof message !== 'string' ||
+    'logfire.msg_template' in attributes
+  ) {
+    return
+  }
+  const prefix = `${eventType} ${recordedXPath}`
+  if (message.startsWith(prefix)) {
+    attributes['logfire.msg'] = `${eventType} ${String(scrubbedXPath)}${message.slice(prefix.length)}`
+  }
+}
+
 // Application session attributes from `getSessionAttributes()`. Their values are still scrubbed,
 // but only the application's own name is matched, not the `session` in the prefix.
 const BROWSER_SESSION_ATTRIBUTE_PREFIXES = ['logfire.session.']
@@ -215,6 +246,17 @@ export class HttpSpanNameProcessor implements SpanProcessor {
  * Registered apart from `LogfireSpanProcessor` for the same reason as `HttpSpanNameProcessor`.
  */
 export class InteractionSpanNameProcessor implements SpanProcessor {
+  private readonly getDestinationPath: (url: URL) => string | undefined
+
+  /**
+   * @param getDestinationPath Returns the navigation destination path for the message, or `undefined`
+   * to leave it out. The browser SDK passes the session `urlAttributes` path, so the application's URL
+   * policy also covers the message.
+   */
+  constructor(getDestinationPath: (url: URL) => string | undefined = (url) => url.pathname) {
+    this.getDestinationPath = getDestinationPath
+  }
+
   async forceFlush(): Promise<void> {
     return Promise.resolve()
   }
@@ -244,9 +286,28 @@ export class InteractionSpanNameProcessor implements SpanProcessor {
       if (!name.startsWith(NAVIGATION_NAME_PREFIX)) {
         return updateName(name)
       }
-      const [path = ''] = name.slice(NAVIGATION_NAME_PREFIX.length).split(/[?#]/u)
-      span.setAttribute('logfire.msg', `${message} → ${path}`)
+      const [rawPath = ''] = name.slice(NAVIGATION_NAME_PREFIX.length).split(/[?#]/u)
+      const path = this.destinationPath(rawPath)
+      // A listener can navigate more than once, so a destination left out replaces an earlier one.
+      span.setAttribute('logfire.msg', path === undefined || path === '' ? message : `${message} → ${path}`)
       return span
+    }
+  }
+
+  private destinationPath(rawPath: string): string | undefined {
+    try {
+      // The instrumentation renames the span right after the history change, so the current location
+      // is the destination. The callback gets the whole URL, as it does for the page attributes.
+      const url = new URL(getCurrentHref() ?? 'http://localhost/')
+      if (url.pathname !== rawPath) {
+        // Setting the pathname keeps a path such as `//x` from parsing as a host.
+        url.pathname = rawPath
+        url.search = ''
+        url.hash = ''
+      }
+      return this.getDestinationPath(url)
+    } catch {
+      return undefined
     }
   }
 
@@ -275,7 +336,9 @@ export class LogfireSpanProcessor implements SpanProcessor {
     // Serialization has to happen when `logfire.span` and friends create the span, because the
     // OpenTelemetry API rejects non-primitive attribute values. Scrubbing primitives here also covers
     // instrumentation spans, attributes set after creation, events, and links.
+    const recordedXPath = span.attributes[ATTR_TARGET_XPATH]
     scrubSpanForExport(span, { isSafeKey: isBrowserSafeAttribute, namespacePrefixes: BROWSER_SESSION_ATTRIBUTE_PREFIXES })
+    scrubInteractionMessage(span, recordedXPath)
     this.console?.onEnd(span)
     this.wrapped.onEnd(span)
   }
