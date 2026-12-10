@@ -281,6 +281,28 @@ describe('InteractionSpanNameProcessor', () => {
       target_xpath: '//*[@id="save"]',
     })
   })
+
+  it.each(['//*[@id="password"]', '//*[@id="auth-button"]', '//*[@id="session-menu"]/li[2]'])(
+    'exports the XPath %s unscrubbed in both the target_xpath attribute and the message',
+    (targetXPath) => {
+      const exporter = new InMemorySpanExporter()
+      const provider = new WebTracerProvider({
+        spanProcessors: [new InteractionSpanNameProcessor(), new LogfireSpanProcessor(new SimpleSpanProcessor(exporter), false)],
+      })
+
+      provider
+        .getTracer('test')
+        .startSpan('click', { attributes: { event_type: 'click', target_xpath: targetXPath } })
+        .end()
+
+      const [span] = exporter.getFinishedSpans()
+      expect(span?.attributes).toEqual({
+        event_type: 'click',
+        'logfire.msg': `click ${targetXPath}`,
+        target_xpath: targetXPath,
+      })
+    }
+  )
 })
 
 describe('LogfireSpanProcessor', () => {

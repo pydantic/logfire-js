@@ -39,10 +39,15 @@ const MAIN_THREAD_WINDOW_SCRIPT_URL_PATTERN = /^browser\.main_thread_window\.scr
 /**
  * BrowserSessionSpanProcessor sets the session keys from the SDK's own session state; their names
  * contain `session`, which the default patterns would otherwise redact on every span.
+ *
+ * The user interaction instrumentation builds `target_xpath` from element ids and tag positions only,
+ * never from input values. `InteractionSpanNameProcessor` also puts it in the unscrubbed message, so
+ * an element id such as `password` or `auth-button` must not redact the attribute that users filter on.
  */
 function isBrowserSafeAttribute(key: string): boolean {
   return (
     key === 'session.id' ||
+    key === ATTR_TARGET_XPATH ||
     key.startsWith('logfire.session_replay.') ||
     BROWSER_URL_ATTRIBUTES.has(key) ||
     MAIN_THREAD_WINDOW_SCRIPT_URL_PATTERN.test(key)
