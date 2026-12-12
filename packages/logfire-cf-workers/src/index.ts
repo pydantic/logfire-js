@@ -1,4 +1,5 @@
-import type { ReadableSpan, SpanProcessor } from '@opentelemetry/sdk-trace-base'
+import { ExportResultCode } from '@opentelemetry/core'
+import type { ReadableSpan, SpanExporter, SpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import type { TraceConfig } from '@pydantic/otel-cf-workers'
 import { instrument as baseInstrument, instrumentDO as baseInstrumentDO } from '@pydantic/otel-cf-workers'
@@ -98,10 +99,33 @@ function configureScrubbing(config: Pick<InProcessConfigOptions, 'scrubbing'>): 
   }
 }
 
+// Logfire rejects every export that carries no token, so without one and without a custom
+// endpoint there is nowhere the spans could land. Console output and additional processors still run.
+const discardingExporter: SpanExporter = {
+  export(_spans, resultCallback) {
+    resultCallback({ code: ExportResultCode.SUCCESS })
+  },
+  async shutdown(): Promise<void> {
+    return Promise.resolve()
+  },
+}
+
+let warnedMissingToken = false
+
+function exporterWithoutToken(): SpanExporter {
+  if (!warnedMissingToken) {
+    warnedMissingToken = true
+    console.warn('No LOGFIRE_TOKEN set, not sending spans to Logfire')
+  }
+  return discardingExporter
+}
+
 function getInProcessConfig(config: InProcessConfigOptions): (env: Env) => TraceConfig {
   return (env: Env): TraceConfig => {
     const token = envString(env, 'LOGFIRE_TOKEN')?.trim() ?? ''
     const envDeploymentEnvironment = envString(env, 'LOGFIRE_ENVIRONMENT')
+    const passedBaseUrl = config.baseUrl?.trim()
+    const customBaseUrl = passedBaseUrl !== undefined && passedBaseUrl !== '' ? passedBaseUrl : envString(env, 'LOGFIRE_BASE_URL')
 
     const baseUrl = resolveBaseUrl({ LOGFIRE_BASE_URL: envString(env, 'LOGFIRE_BASE_URL') }, config.baseUrl, token)
     const resolvedEnvironment = config.environment ?? envDeploymentEnvironment
@@ -115,11 +139,14 @@ function getInProcessConfig(config: InProcessConfigOptions): (env: Env) => Trace
     return {
       ...config,
       additionalSpanProcessors,
-      exporter: {
-        headers: { Authorization: token },
-        url: `${baseUrl}/v1/traces`,
-        userAgent: USER_AGENT,
-      },
+      exporter:
+        token === '' && customBaseUrl === undefined
+          ? exporterWithoutToken()
+          : {
+              headers: { Authorization: token },
+              url: `${baseUrl}/v1/traces`,
+              userAgent: USER_AGENT,
+            },
       idGenerator: new ULIDGenerator(),
       postProcessor: (spans: ReadableSpan[]) => postProcessAttributes(stampDebugIds(spans)),
       service: withInjectedRelease(config.service),

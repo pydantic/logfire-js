@@ -64,6 +64,8 @@ export default instrument(handler, {
 
 `instrument()` is an alias for `instrumentInProcess()`. It reads `LOGFIRE_TOKEN`, `LOGFIRE_ENVIRONMENT`, and `LOGFIRE_BASE_URL` from the Worker environment.
 
+Without `LOGFIRE_TOKEN`, spans are not sent to Logfire, and a warning is logged once. Console output (`console: true`) and `additionalSpanProcessors` still receive every span. To export without a token, for example to a proxy that adds authentication, set `baseUrl` or `LOGFIRE_BASE_URL`.
+
 This `instrument(handler, config)` function is the Cloudflare Worker runtime
 entrypoint. If you also want to wrap an individual business function in a
 manual span, import the core wrapper from `logfire` directly:
