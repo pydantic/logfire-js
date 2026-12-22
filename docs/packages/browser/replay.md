@@ -5,13 +5,17 @@ description: Record browser sessions, choose privacy settings, and handle replay
 
 # Session replay
 
-Session replay is available to Logfire Early Access organizations. Keep replay
-behind your own application flag and expect minor API, ingest, and UI behavior
-changes before Beta.
+Session replay is in early access. On the Growth and Enterprise plans, turn on
+**Session replays** under **Settings → Early access** in Logfire. On the Team
+plan, [contact Pydantic](https://pydantic.dev/contact). Keep replay behind your
+own application flag and expect minor API, ingest, and UI behavior changes
+before Beta.
 
-> **Early Access pricing:** Session replay is free during Early Access. Pricing
-> has not been announced and will be published before General Availability
-> (GA). Session replay will become a paid feature in a later release.
+> **Pricing:** The Team, Growth and Enterprise plans include replay units every
+> billing cycle. A replay unit is each started two-hour block of a recording, so
+> a 20-minute recording uses one unit and a three-hour recording uses two.
+> Replay units above the included amount are billed from January 1, 2027. See
+> [Pricing](https://pydantic.dev/pricing) for each plan's allowance and price.
 
 Install the optional replay package:
 
