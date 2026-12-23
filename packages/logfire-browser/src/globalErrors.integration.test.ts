@@ -1,11 +1,12 @@
 /**
  * @vitest-environment jsdom
  */
+import { JsonTraceSerializer } from '@opentelemetry/otlp-transformer'
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-web'
 import { ReplayUploadError } from '@pydantic/logfire-session-replay'
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 
-import { configure, Level, reportError } from './index'
+import { configure, error, info, Level, reportError } from './index'
 import type { LogfireConfigOptions } from './index'
 import { ACTIVE_CONFIGURATION_ERROR } from './providerLifecycle'
 
@@ -34,6 +35,38 @@ function start(options: Partial<LogfireConfigOptions> = {}): void {
   exporter = new InMemorySpanExporter()
   cleanup = configure({ spanProcessors: [new SimpleSpanProcessor(exporter)], traceUrl: '/client-traces', ...options })
 }
+
+it('exports string span names for a mixed batch of valid and non-string log messages', () => {
+  start()
+  info('valid')
+  // @ts-expect-error Plain JavaScript callers can pass an exception directly.
+  error(new Error('boom'))
+  // @ts-expect-error Plain JavaScript callers can pass structured data directly.
+  info({ a: 1 })
+
+  const spans = exporter.getFinishedSpans()
+  const body = new TextDecoder().decode(JsonTraceSerializer.serializeRequest(spans))
+  expect(JSON.parse(body)).toMatchObject({
+    resourceSpans: [{ scopeSpans: [{ spans: [{ name: 'valid' }, { name: 'Error' }, { name: 'Invalid log message' }] }] }],
+  })
+  expect(spans[1]?.events).toMatchObject([{ attributes: { 'exception.message': 'boom', 'exception.type': 'Error' }, name: 'exception' }])
+})
+
+it('scrubs error messages and caller attributes even when the caller sets logfire.span_type', () => {
+  start()
+  const failure = new Error('password=hunter')
+  failure.stack = 'Error: password=hunter\n    at handler (app.js:1:2)'
+  // @ts-expect-error Plain JavaScript callers can pass an exception directly.
+  error(failure, { api_key: 'hunter', 'logfire.span_type': 'log' })
+
+  const spans = exporter.getFinishedSpans()
+  expect(spans[0]?.attributes).toMatchObject({
+    api_key: "[Scrubbed due to 'api_key']",
+    'exception.message': "[Scrubbed due to 'password']",
+    'exception.stacktrace': "[Scrubbed due to 'password']\n    at handler (app.js:1:2)",
+  })
+  expect(new TextDecoder().decode(JsonTraceSerializer.serializeRequest(spans))).not.toContain('hunter')
+})
 
 describe('SDK-internal exception marking', () => {
   it('marks an SDK failure that reaches global capture', async () => {

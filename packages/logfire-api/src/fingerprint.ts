@@ -1,3 +1,4 @@
+import { isErrorObject } from './isErrorObject'
 import { murmurhash3x64128 } from './murmurhash'
 
 interface StackFrame {
@@ -146,7 +147,7 @@ export function canonicalizeError(error: Error, seen: WeakSet<Error> = new WeakS
 
   if (error instanceof AggregateError && Array.isArray(error.errors)) {
     const errorStrings = error.errors
-      .filter((e): e is Error => e instanceof Error)
+      .filter(isErrorObject)
       .map((e) => canonicalizeError(e, seen))
       .sort()
 
@@ -156,7 +157,7 @@ export function canonicalizeError(error: Error, seen: WeakSet<Error> = new WeakS
     }
   }
 
-  if (error.cause instanceof Error) {
+  if (isErrorObject(error.cause)) {
     lines.push('----CAUSE----')
     lines.push(canonicalizeError(error.cause, seen))
   }
