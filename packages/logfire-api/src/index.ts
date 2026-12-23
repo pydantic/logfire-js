@@ -285,26 +285,46 @@ function getBaggageSpanAttributes(existingAttributes: Record<string, unknown>): 
   return attributes
 }
 
+const INVALID_MESSAGE = 'Invalid log message'
+
+function messageTemplate(message: unknown): string {
+  return typeof message === 'string' ? message : INVALID_MESSAGE
+}
+
 function buildSerializedLogfireAttributes(
-  msgTemplate: string,
+  message: unknown,
   attributes: Record<string, unknown>,
-  { tags = [], level = Level.Info }: Pick<LogOptions, 'level' | 'tags'>
+  { tags = [], level = Level.Info }: Pick<LogOptions, 'level' | 'tags'>,
+  spanName?: string
 ): {
-  formattedMessage: string
-  newTemplate: string
+  name: string
   serializationAttributes: Record<string, unknown>
   serializedAttributes: Attributes
 } {
+  // One non-string span name makes the entire OTLP JSON request undecodable.
+  const msgTemplate = messageTemplate(message)
   const { formattedMessage, extraAttributes, newTemplate } = logfireFormatWithExtras(msgTemplate, attributes, logfireApiConfig.scrubber)
   const userAttributes = { ...attributes, ...extraAttributes }
-  const serializationAttributes = { ...getBaggageSpanAttributes(userAttributes), ...userAttributes }
+  const baseAttributes = { ...getBaggageSpanAttributes(userAttributes), ...userAttributes }
+  let serializationAttributes = baseAttributes
+  let serialized: Attributes | undefined
+  if (typeof message !== 'string' && message !== null && message !== undefined) {
+    // serializeAttributes treats this marker as proof that all values were already scrubbed.
+    const { [ATTRIBUTES_SPAN_TYPE_KEY]: _spanType, ...rawAttributes } = baseAttributes
+    const withMessage = { 'logfire.invalid_message': message, ...rawAttributes }
+    try {
+      serialized = serializeAttributes(withMessage)
+      serializationAttributes = withMessage
+    } catch {
+      // Reading an arbitrary object's properties can throw. Keep the caller's other attributes.
+    }
+  }
 
   return {
-    formattedMessage,
-    newTemplate,
+    name: typeof spanName === 'string' && spanName !== '' ? spanName : msgTemplate || INVALID_MESSAGE,
     serializationAttributes,
     serializedAttributes: {
-      ...serializeAttributes(serializationAttributes),
+      ...(serialized ?? serializeAttributes(baseAttributes)),
       [ATTRIBUTES_MESSAGE_TEMPLATE_KEY]: newTemplate,
       [ATTRIBUTES_MESSAGE_KEY]: formattedMessage,
       [ATTRIBUTES_LEVEL_KEY]: level,
@@ -314,18 +334,18 @@ function buildSerializedLogfireAttributes(
 }
 
 function buildLogfireSpanStart(
-  msgTemplate: string,
+  msgTemplate: unknown,
   attributes: Record<string, unknown>,
   { log, tags = [], level = Level.Info, _spanName }: Pick<LogOptions, '_spanName' | 'level' | 'log' | 'tags'>
 ): LogfireSpanStart {
-  const { serializedAttributes } = buildSerializedLogfireAttributes(msgTemplate, attributes, { tags, level })
+  const { name, serializedAttributes } = buildSerializedLogfireAttributes(msgTemplate, attributes, { tags, level }, _spanName)
 
   return {
     attributes: {
       ...serializedAttributes,
       [ATTRIBUTES_SPAN_TYPE_KEY]: log ? 'log' : 'span',
     },
-    name: _spanName ?? msgTemplate,
+    name,
   }
 }
 
@@ -404,7 +424,7 @@ function buildInstrumentedCallAttributes(
 }
 
 function buildInstrumentedCallSerializationAttributes(msgTemplate: string, attributes: Record<string, unknown>): Record<string, unknown> {
-  const { extraAttributes } = logfireFormatWithExtras(msgTemplate, attributes, logfireApiConfig.scrubber)
+  const { extraAttributes } = logfireFormatWithExtras(messageTemplate(msgTemplate), attributes, logfireApiConfig.scrubber)
   const userAttributes = { ...attributes, ...extraAttributes }
   return { ...getBaggageSpanAttributes(userAttributes), ...userAttributes }
 }
@@ -453,7 +473,7 @@ function recordSerializedAttributes(span: Span, attributes: Record<string, unkno
  */
 function startSpanWithSettings(
   settings: ResolvedLogfireClientSettings,
-  msgTemplate: string,
+  msgTemplate: unknown,
   attributes: Record<string, unknown> = {},
   options: SpanOptions = {}
 ): Span {
@@ -605,12 +625,17 @@ function spanWithSettings<R>(
     return withNoopSpan(callback)
   }
 
-  const { serializationAttributes, serializedAttributes } = buildSerializedLogfireAttributes(msgTemplate, attributes, { tags, level })
+  const { name, serializationAttributes, serializedAttributes } = buildSerializedLogfireAttributes(
+    msgTemplate,
+    attributes,
+    { tags, level },
+    spanName
+  )
 
   const context = parentSpan ? TheTraceAPI.setSpan(TheContextAPI.active(), parentSpan) : TheContextAPI.active()
   beginScrubbedSpan(serializedAttributes)
   return logfireApiConfig.tracer.startActiveSpan(
-    spanName ?? msgTemplate,
+    name,
     {
       attributes: serializedAttributes,
       ...(kind !== undefined ? { kind } : {}),
@@ -686,13 +711,30 @@ function spanWithSettings<R>(
   )
 }
 
+function isErrorMessage(value: unknown): value is Error {
+  try {
+    return value instanceof Error
+  } catch {
+    // A revoked proxy can throw even on instanceof.
+    return false
+  }
+}
+
 function logWithSettings(
   settings: ResolvedLogfireClientSettings,
-  message: string,
+  message: unknown,
   attributes: Record<string, unknown> = {},
   options: LogOptions = {}
 ): void {
-  startSpanWithSettings(settings, message, attributes, { ...options, log: true }).end()
+  const logOptions: LogOptions = { ...options, log: true }
+  if (typeof message !== 'string' && isErrorMessage(message)) {
+    const { level, source } = resolveLogLevel(settings, options)
+    if (!shouldFilterLevel(level, source, true)) {
+      reportErrorWithSettings(settings, 'Error', message, attributes, { ...logOptions, level })
+    }
+    return
+  }
+  startSpanWithSettings(settings, message, attributes, logOptions).end()
 }
 
 export function log(message: string, attributes: Record<string, unknown> = {}, options: LogOptions = {}): void {
@@ -1047,8 +1089,8 @@ function reportErrorWithSettings(
   settings: ResolvedLogfireClientSettings,
   message: string,
   error: unknown,
-  extraAttributes: Record<string, unknown> = {},
-  options?: ReportErrorOptions
+  extraAttributes: Record<string, unknown> | undefined,
+  options: LogOptions
 ): void {
   const normalized = normalizeReportError(error)
   const attributes: Record<string, unknown> = {
@@ -1073,9 +1115,14 @@ function reportErrorWithSettings(
     attributes[ATTRIBUTES_SDK_INTERNAL_KEY] = true
   }
 
-  const span = startSpanWithSettings(settings, message, attributes, reportErrorOptionsToLogOptions(options))
+  const span = startSpanWithSettings(settings, message, attributes, options)
 
   recordExceptionSafely(span, normalized.recordExceptionValue, error)
+  // Lower-severity logs must not trigger error capture in the browser.
+  if (options.level !== undefined && options.level < Level.Error) {
+    span.end()
+    return
+  }
   span.setStatus({ code: SpanStatusCode.ERROR, message: normalized.statusMessage })
   span.end()
 
@@ -1092,7 +1139,7 @@ export function reportError(
   extraAttributes: Record<string, unknown> = {},
   options?: ReportErrorOptions
 ): void {
-  reportErrorWithSettings(ROOT_CLIENT_SETTINGS, message, error, extraAttributes, options)
+  reportErrorWithSettings(ROOT_CLIENT_SETTINGS, message, error, extraAttributes, reportErrorOptionsToLogOptions(options))
 }
 
 export interface LogfireClient {
@@ -1138,7 +1185,7 @@ function createLogfireClient(settings: ResolvedLogfireClientSettings): LogfireCl
       logWithSettings(settings, message, attributes, { ...options, level: Level.Notice })
     },
     reportError: (message, error, extraAttributes, options) => {
-      reportErrorWithSettings(settings, message, error, extraAttributes, options)
+      reportErrorWithSettings(settings, message, error, extraAttributes, reportErrorOptionsToLogOptions(options))
     },
     span: scopedSpan,
     startPendingSpan: (message, attributes, options) => startPendingSpanWithSettings(settings, message, attributes, options),
