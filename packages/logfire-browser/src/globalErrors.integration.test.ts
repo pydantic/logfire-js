@@ -52,6 +52,22 @@ it('exports string span names for a mixed batch of valid and non-string log mess
   expect(spans[1]?.events).toMatchObject([{ attributes: { 'exception.message': 'boom', 'exception.type': 'Error' }, name: 'exception' }])
 })
 
+it('scrubs error messages and caller attributes even when the caller sets logfire.span_type', () => {
+  start()
+  const failure = new Error('password=hunter')
+  failure.stack = 'Error: password=hunter\n    at handler (app.js:1:2)'
+  // @ts-expect-error Plain JavaScript callers can pass an exception directly.
+  error(failure, { api_key: 'hunter', 'logfire.span_type': 'log' })
+
+  const spans = exporter.getFinishedSpans()
+  expect(spans[0]?.attributes).toMatchObject({
+    api_key: "[Scrubbed due to 'api_key']",
+    'exception.message': "[Scrubbed due to 'password']",
+    'exception.stacktrace': "[Scrubbed due to 'password']\n    at handler (app.js:1:2)",
+  })
+  expect(new TextDecoder().decode(JsonTraceSerializer.serializeRequest(spans))).not.toContain('hunter')
+})
+
 describe('SDK-internal exception marking', () => {
   it('marks an SDK failure that reaches global capture', async () => {
     start()

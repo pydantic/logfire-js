@@ -1,3 +1,5 @@
+import { runInNewContext } from 'node:vm'
+
 import type { Context, Span } from '@opentelemetry/api'
 import { SpanStatusCode, trace } from '@opentelemetry/api'
 import { ATTR_EXCEPTION_MESSAGE, ATTR_EXCEPTION_STACKTRACE } from '@opentelemetry/semantic-conventions'
@@ -9,6 +11,7 @@ import {
   ATTRIBUTES_MESSAGE_KEY,
   ATTRIBUTES_MESSAGE_TEMPLATE_KEY,
   ATTRIBUTES_PENDING_SPAN_REAL_PARENT_KEY,
+  ATTRIBUTES_SCRUBBED_KEY,
   ATTRIBUTES_SDK_INTERNAL_KEY,
   ATTRIBUTES_SPAN_TYPE_KEY,
   ATTRIBUTES_TAGS_KEY,
@@ -18,6 +21,7 @@ import {
 } from './constants'
 import defaultExport, {
   configureLogfireApi,
+  computeFingerprint,
   debug,
   error,
   info,
@@ -283,15 +287,93 @@ describe('invalid runtime messages', () => {
     }
   })
 
-  test('ignores a message that throws during scrubbing', () => {
+  test('still scrubs caller attributes when reading the message throws', () => {
     const message = {
       get value(): never {
         throw new Error('unreadable')
       },
     }
     // @ts-expect-error Simulate untyped input.
-    info(message, { id: 7 })
-    expect(getStartSpanAttributes()).toMatchObject({ [ATTRIBUTES_MESSAGE_KEY]: 'Invalid log message', id: 7 })
+    info(message, { id: 7, 'logfire.span_type': 'log', password: 'hunter' })
+    expect(getStartSpanAttributes()).toMatchObject({
+      [ATTRIBUTES_MESSAGE_KEY]: 'Invalid log message',
+      id: 7,
+      password: "[Scrubbed due to 'password']",
+    })
+  })
+
+  test('keeps the original exception when a property of its cause throws during scrubbing', () => {
+    const failure = new Error('boom', {
+      cause: {
+        get detail(): never {
+          throw new Error('unreadable')
+        },
+      },
+    })
+    failure.stack = 'Error: boom'
+    // @ts-expect-error Simulate untyped input.
+    error(failure, { id: 7 })
+    expect(getStartSpanAttributes()).toMatchObject({ [ATTR_EXCEPTION_MESSAGE]: 'boom', id: 7 })
+    expect(getStartSpanAttributes()).not.toHaveProperty(['exception.cause'])
+    expect(mocks.spanMock.recordException).toHaveBeenCalledExactlyOnceWith({
+      message: 'boom',
+      name: 'Error',
+      stack: 'Error: boom\nCaused by: [object Object]',
+    })
+    expect(mocks.spanMock.end).toHaveBeenCalledOnce()
+  })
+
+  test('records an error from another realm with its original type and stack', () => {
+    const failure = runInNewContext("new TypeError('bad input')") as Error
+    failure.stack = 'TypeError: bad input\n    at handler (frame.js:1:2)'
+    expect(failure).not.toBeInstanceOf(Error)
+    // @ts-expect-error Simulate untyped input.
+    error(failure)
+    expect(mocks.tracerMock.startSpan.mock.calls[0]?.[0]).toBe('Error')
+    expect(getStartSpanAttributes()).toMatchObject({ [ATTR_EXCEPTION_MESSAGE]: 'bad input', [ATTR_EXCEPTION_STACKTRACE]: failure.stack })
+    expect(mocks.spanMock.recordException).toHaveBeenCalledExactlyOnceWith(failure)
+    expect(mocks.spanMock.setStatus).toHaveBeenCalledExactlyOnceWith({ code: SpanStatusCode.ERROR, message: 'TypeError: bad input' })
+  })
+
+  test('includes a cross-realm cause in the stack and fingerprint', () => {
+    const cause = runInNewContext("new RangeError('out of range')") as Error
+    cause.stack = 'RangeError: out of range\n    at read (frame.js:1:2)'
+    const failure = new Error('load failed', { cause })
+    failure.stack = 'Error: load failed'
+    const localCause = new RangeError(cause.message)
+    localCause.stack = cause.stack
+    const localFailure = new Error(failure.message, { cause: localCause })
+    localFailure.stack = failure.stack
+
+    reportError('load', failure)
+    expect(getStartSpanAttributes()[ATTR_EXCEPTION_STACKTRACE]).toBe(`${failure.stack}\nCaused by: ${cause.stack}`)
+    expect(getStartSpanAttributes()[ATTRIBUTES_EXCEPTION_FINGERPRINT_KEY]).toBe(computeFingerprint(localFailure))
+  })
+
+  test('uses the same fallback for an empty name, message and template', () => {
+    info('')
+    expect(mocks.tracerMock.startSpan.mock.calls[0]?.[0]).toBe('Invalid log message')
+    expect(getStartSpanAttributes()).toMatchObject({
+      [ATTRIBUTES_MESSAGE_KEY]: 'Invalid log message',
+      [ATTRIBUTES_MESSAGE_TEMPLATE_KEY]: 'Invalid log message',
+    })
+  })
+
+  test('preserves the message schema and scrub notes when recording a return value', () => {
+    const wrapped = instrument(() => ({ secret: 'private' }), {
+      // @ts-expect-error Simulate untyped input.
+      message: { password: 'hunter' },
+      recordReturn: true,
+    })
+    expect(wrapped()).toEqual({ secret: 'private' })
+    const updates = Object.fromEntries(mocks.spanMock.setAttribute.mock.calls)
+    expect(JSON.parse(updates[JSON_SCHEMA_KEY] as string)).toMatchObject({
+      properties: { 'logfire.invalid_message': { type: 'object' }, return: { type: 'object' } },
+    })
+    expect(JSON.parse(updates[ATTRIBUTES_SCRUBBED_KEY] as string)).toEqual([
+      { matched_substring: 'password', path: ['logfire.invalid_message', 'password'] },
+      { matched_substring: 'secret', path: ['return', 'secret'] },
+    ])
   })
 
   test('validates names on manual and active spans without changing the callback result', () => {

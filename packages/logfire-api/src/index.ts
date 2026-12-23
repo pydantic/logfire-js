@@ -28,6 +28,7 @@ import {
 import { debugIdsAttributeForStack } from './debugIds'
 import { canonicalizeError, computeFingerprint } from './fingerprint'
 import { logfireFormatWithExtras, truncateString } from './formatter'
+import { isErrorObject } from './isErrorObject'
 import { Level } from './levels'
 import type { LogFireLevel } from './levels'
 import { configureLogfireApi, logfireApiConfig, resolveBaseUrl, resolveSendToLogfire, serializeAttributes } from './logfireApiConfig'
@@ -287,10 +288,6 @@ function getBaggageSpanAttributes(existingAttributes: Record<string, unknown>): 
 
 const INVALID_MESSAGE = 'Invalid log message'
 
-function messageTemplate(message: unknown): string {
-  return typeof message === 'string' ? message : INVALID_MESSAGE
-}
-
 function buildSerializedLogfireAttributes(
   message: unknown,
   attributes: Record<string, unknown>,
@@ -302,29 +299,31 @@ function buildSerializedLogfireAttributes(
   serializedAttributes: Attributes
 } {
   // One non-string span name makes the entire OTLP JSON request undecodable.
-  const msgTemplate = messageTemplate(message)
+  const msgTemplate = typeof message === 'string' && message !== '' ? message : INVALID_MESSAGE
   const { formattedMessage, extraAttributes, newTemplate } = logfireFormatWithExtras(msgTemplate, attributes, logfireApiConfig.scrubber)
-  const userAttributes = { ...attributes, ...extraAttributes }
+  // Only runtime exporters can trust this marker as proof that attributes were already scrubbed.
+  const { [ATTRIBUTES_SPAN_TYPE_KEY]: _spanType, ...userAttributes } = { ...attributes, ...extraAttributes }
   const baseAttributes = { ...getBaggageSpanAttributes(userAttributes), ...userAttributes }
-  let serializationAttributes = baseAttributes
-  let serialized: Attributes | undefined
-  if (typeof message !== 'string' && message !== null && message !== undefined) {
-    // serializeAttributes treats this marker as proof that all values were already scrubbed.
-    const { [ATTRIBUTES_SPAN_TYPE_KEY]: _spanType, ...rawAttributes } = baseAttributes
-    const withMessage = { 'logfire.invalid_message': message, ...rawAttributes }
-    try {
-      serialized = serializeAttributes(withMessage)
-      serializationAttributes = withMessage
-    } catch {
-      // Reading an arbitrary object's properties can throw. Keep the caller's other attributes.
+  const preserveMessage = typeof message !== 'string' && message !== null && message !== undefined
+  let serializationAttributes = preserveMessage ? { 'logfire.invalid_message': message, ...baseAttributes } : baseAttributes
+  let serialized: Attributes
+  try {
+    serialized = serializeAttributes(serializationAttributes)
+  } catch (error) {
+    // A message or exception cause can contain a throwing getter. Keep the rest of the log.
+    if (!preserveMessage && !Object.hasOwn(baseAttributes, ATTR_EXCEPTION_CAUSE)) {
+      throw error
     }
+    const { [ATTR_EXCEPTION_CAUSE]: _cause, ...remaining } = baseAttributes
+    serializationAttributes = remaining
+    serialized = serializeAttributes(remaining)
   }
 
   return {
-    name: typeof spanName === 'string' && spanName !== '' ? spanName : msgTemplate || INVALID_MESSAGE,
+    name: typeof spanName === 'string' && spanName !== '' ? spanName : msgTemplate,
     serializationAttributes,
     serializedAttributes: {
-      ...(serialized ?? serializeAttributes(baseAttributes)),
+      ...serialized,
       [ATTRIBUTES_MESSAGE_TEMPLATE_KEY]: newTemplate,
       [ATTRIBUTES_MESSAGE_KEY]: formattedMessage,
       [ATTRIBUTES_LEVEL_KEY]: level,
@@ -421,12 +420,6 @@ function buildInstrumentedCallAttributes(
     attributes[argName] = args[i]
   }
   return attributes
-}
-
-function buildInstrumentedCallSerializationAttributes(msgTemplate: string, attributes: Record<string, unknown>): Record<string, unknown> {
-  const { extraAttributes } = logfireFormatWithExtras(messageTemplate(msgTemplate), attributes, logfireApiConfig.scrubber)
-  const userAttributes = { ...attributes, ...extraAttributes }
-  return { ...getBaggageSpanAttributes(userAttributes), ...userAttributes }
 }
 
 function safeSetSpanAttribute(span: Span, key: string, value: SerializedAttributeValue): void {
@@ -590,48 +583,21 @@ function spanWithSettings<R>(
   msgTemplate: string,
   ...args: SpanArgsVariant1<R> | SpanArgsVariant2<R>
 ): R {
-  let attributes: Record<string, unknown>
-  let level: LogFireLevel
-  let levelSource: LevelSource
-  let tags: string[]
-  let callback!: SpanCallback<R>
-  let kind: SpanKind | undefined
-  let parentSpan: Span | undefined
-  let spanName: string | undefined
-  if (args.length === 1) {
-    const options = args[0]
-    const resolvedLevel = resolveLogLevel(settings, options)
-    attributes = args[0].attributes ?? {}
-    level = resolvedLevel.level
-    levelSource = resolvedLevel.source
-    tags = mergeTags(settings.tags, options.tags)
-    callback = options.callback
-    kind = options.kind
-    parentSpan = options.parentSpan
-    spanName = options._spanName
-  } else {
-    const options = resolveLogOptions(settings, args[1])
-    attributes = args[0]
-    level = options.level
-    levelSource = options.levelSource
-    tags = options.tags
-    kind = options.kind
-    parentSpan = options.parentSpan
-    spanName = options._spanName
-    callback = args[2]
-  }
-
-  if (shouldFilterLevel(level, levelSource, false)) {
+  const [attributes, options = {}, callback] = args.length === 1 ? ([args[0].attributes ?? {}, args[0], args[0].callback] as const) : args
+  const { level, source } = resolveLogLevel(settings, options)
+  if (shouldFilterLevel(level, source, false)) {
     return withNoopSpan(callback)
   }
+  const tags = mergeTags(settings.tags, options.tags)
+  const start = buildSerializedLogfireAttributes(msgTemplate, attributes, { tags, level }, options._spanName)
+  return runActiveSpan(start, options, (span) => callback(span))
+}
 
-  const { name, serializationAttributes, serializedAttributes } = buildSerializedLogfireAttributes(
-    msgTemplate,
-    attributes,
-    { tags, level },
-    spanName
-  )
-
+function runActiveSpan<R>(
+  { name, serializationAttributes, serializedAttributes }: ReturnType<typeof buildSerializedLogfireAttributes>,
+  { kind, parentSpan }: Pick<SpanOptions, 'kind' | 'parentSpan'>,
+  callback: (span: Span, serializationAttributes: Record<string, unknown>) => R
+): R {
   const context = parentSpan ? TheTraceAPI.setSpan(TheContextAPI.active(), parentSpan) : TheContextAPI.active()
   beginScrubbedSpan(serializedAttributes)
   return logfireApiConfig.tracer.startActiveSpan(
@@ -645,7 +611,7 @@ function spanWithSettings<R>(
       recordScrubbedAttributes(span, serializedAttributes)
       let result: R
       try {
-        result = callback(span)
+        result = callback(span, serializationAttributes)
       } catch (thrown) {
         recordSpanException(span, thrown, serializationAttributes)
         span.end()
@@ -711,15 +677,6 @@ function spanWithSettings<R>(
   )
 }
 
-function isErrorMessage(value: unknown): value is Error {
-  try {
-    return value instanceof Error
-  } catch {
-    // A revoked proxy can throw even on instanceof.
-    return false
-  }
-}
-
 function logWithSettings(
   settings: ResolvedLogfireClientSettings,
   message: unknown,
@@ -727,7 +684,7 @@ function logWithSettings(
   options: LogOptions = {}
 ): void {
   const logOptions: LogOptions = { ...options, log: true }
-  if (typeof message !== 'string' && isErrorMessage(message)) {
+  if (typeof message !== 'string' && isErrorObject(message)) {
     const { level, source } = resolveLogLevel(settings, options)
     if (!shouldFilterLevel(level, source, true)) {
       reportErrorWithSettings(settings, 'Error', message, attributes, { ...logOptions, level })
@@ -776,47 +733,28 @@ function instrumentWithSettings<F extends InstrumentableFunction>(
 ): F {
   const wrapped = function (this: ThisParameterType<F>, ...args: Parameters<F>): ReturnType<F> {
     const message = options.message ?? `Calling ${getFunctionName(fn)}`
-    const resolvedLevel = resolveLogLevel(settings, options)
-    if (shouldFilterLevel(resolvedLevel.level, resolvedLevel.source, false)) {
+    const { level, source } = resolveLogLevel(settings, options)
+    if (shouldFilterLevel(level, source, false)) {
       return fn.apply(this, args) as ReturnType<F>
     }
     const attributes = buildInstrumentedCallAttributes(fn, args, options)
-    const spanSerializationAttributes =
-      options.recordReturn === true ? buildInstrumentedCallSerializationAttributes(message, attributes) : undefined
-    const spanOptions: SpanArgsVariant2<ReturnType<F>>[0] = {
-      attributes,
-      callback: (activeSpan) => {
-        const result = fn.apply(this, args) as ReturnType<F>
-        if (options.recordReturn !== true) {
-          return result
-        }
-        const thenMethod = getThenMethod(result)
-        if (thenMethod !== undefined) {
-          return thenMethod.call(result, (value: Awaited<ReturnType<F>>) => {
-            recordReturnAttributes(activeSpan, spanSerializationAttributes ?? {}, value)
-            return value
-          }) as ReturnType<F>
-        }
-        recordReturnAttributes(activeSpan, spanSerializationAttributes ?? {}, result)
+    const tags = mergeTags(settings.tags, options.tags)
+    const start = buildSerializedLogfireAttributes(message, attributes, { tags, level }, options.spanName)
+    return runActiveSpan(start, options, (activeSpan, serializationAttributes) => {
+      const result = fn.apply(this, args) as ReturnType<F>
+      if (options.recordReturn !== true) {
         return result
-      },
-    }
-    if (options.kind !== undefined) {
-      spanOptions.kind = options.kind
-    }
-    if (options.level !== undefined) {
-      spanOptions.level = options.level
-    }
-    if (options.parentSpan !== undefined) {
-      spanOptions.parentSpan = options.parentSpan
-    }
-    if (options.spanName !== undefined) {
-      spanOptions._spanName = options.spanName
-    }
-    if (options.tags !== undefined) {
-      spanOptions.tags = options.tags
-    }
-    return spanWithSettings(settings, message, spanOptions)
+      }
+      const thenMethod = getThenMethod(result)
+      if (thenMethod !== undefined) {
+        return thenMethod.call(result, (value: Awaited<ReturnType<F>>) => {
+          recordReturnAttributes(activeSpan, serializationAttributes, value)
+          return value
+        }) as ReturnType<F>
+      }
+      recordReturnAttributes(activeSpan, serializationAttributes, result)
+      return result
+    })
   }
 
   return wrapped as F
@@ -827,7 +765,7 @@ export function instrument<F extends InstrumentableFunction>(fn: F, options: Ins
 }
 
 function recordSpanException(span: Span, thrown: unknown, spanSerializationAttributes: Record<string, unknown> = {}): void {
-  const isError = thrown instanceof Error
+  const isError = isErrorObject(thrown)
   const errorMessage = isError ? getSafeErrorMessage(thrown) : stringifyThrownValue(thrown)
   const errorName = isError ? getSafeErrorName(thrown) : 'Error'
   let recordExceptionValue: Error | Exception | string = isError ? thrown : errorMessage
@@ -854,7 +792,7 @@ function recordSpanException(span: Span, thrown: unknown, spanSerializationAttri
 
   let stack: string | undefined
   if (typeof recordExceptionValue !== 'string') {
-    stack = recordExceptionValue instanceof Error ? getSafeErrorStack(recordExceptionValue) : recordExceptionValue.stack
+    stack = isErrorObject(recordExceptionValue) ? getSafeErrorStack(recordExceptionValue) : recordExceptionValue.stack
   }
   const debugIds = stack === undefined ? undefined : debugIdsAttributeForStack(stack)
   if (debugIds !== undefined) {
@@ -919,7 +857,7 @@ function recordExceptionSafely(span: Span, value: Exception, error: unknown): vo
   try {
     span.recordException(value)
   } catch {
-    if (error instanceof Error) {
+    if (isErrorObject(error)) {
       const code = getErrorCode(error)
       const stack = getSafeErrorStack(error)
       span.recordException({
@@ -969,7 +907,7 @@ function formatErrorStackWithCauses(error: Error, seen: WeakSet<Error> = new Wea
     return stack
   }
 
-  const cause = error.cause instanceof Error ? formatErrorStackWithCauses(error.cause, seen) : stringifyThrownValue(error.cause)
+  const cause = isErrorObject(error.cause) ? formatErrorStackWithCauses(error.cause, seen) : stringifyThrownValue(error.cause)
   return `${stack}\nCaused by: ${cause}`
 }
 
@@ -1003,7 +941,7 @@ function normalizeErrorCause(error: Error): unknown {
 }
 
 function normalizeExceptionCause(cause: unknown, seen: WeakSet<Error> = new WeakSet<Error>()): unknown {
-  if (!(cause instanceof Error)) {
+  if (!isErrorObject(cause)) {
     return { value: cause }
   }
 
@@ -1040,7 +978,7 @@ function normalizeExceptionCause(cause: unknown, seen: WeakSet<Error> = new Weak
 }
 
 function normalizeReportError(error: unknown): NormalizedReportError {
-  if (error instanceof Error) {
+  if (isErrorObject(error)) {
     try {
       const errorMessage = getSafeErrorMessage(error)
       const cause = error.cause

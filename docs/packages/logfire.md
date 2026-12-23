@@ -19,9 +19,9 @@ Pass a string template as the first argument, for example `logfire.info('Loaded 
 Use `logfire.reportError('Load failed', error)` for a caught exception.
 
 If JavaScript passes an `Error` as the message, Logfire uses the name `Error` and records the exception separately.
-For other non-string messages, Logfire uses `Invalid log message` and stores the original value in
-`logfire.invalid_message` when possible. This attribute follows the configured scrubbing rules.
-Logfire omits it for `null` and `undefined`.
+For empty strings and other non-string messages, Logfire uses `Invalid log message` as the name and template.
+When possible, it stores the original non-string value in `logfire.invalid_message` under the configured
+scrubbing rules. Logfire omits this attribute for `null` and `undefined`.
 
 ## Scoped Clients
 
