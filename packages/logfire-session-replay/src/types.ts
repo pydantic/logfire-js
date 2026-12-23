@@ -104,8 +104,7 @@ export interface ChunkEnvelope {
 }
 
 /**
- * Early Access session replay recorder configuration. Keep browser replay
- * rollout behind an application flag.
+ * Session replay recorder configuration (Beta).
  */
 export interface SessionReplayConfig {
   /**

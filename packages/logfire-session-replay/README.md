@@ -2,15 +2,9 @@
 
 Browser session replay recorder for Logfire.
 
-This package supports Logfire session replay, which is in early access. Keep
-browser replay rollout behind your own application flag and expect minor API,
-ingest, and UI behavior changes before Beta.
-
-> **Pricing:** The Team, Growth and Enterprise plans include replay units every
-> billing cycle. A replay unit is each started two-hour block of a recording, so
-> a 20-minute recording uses one unit and a three-hour recording uses two.
-> Replay units above the included amount are billed from January 1, 2027. See
-> [Pricing](https://pydantic.dev/pricing) for each plan's allowance and price.
+Session replay is in beta and available on every Logfire plan. Its API and
+behavior can change between releases. See [Pricing](https://pydantic.dev/pricing)
+for the replay units that each plan includes.
 
 This package records rrweb events, batches them into Logfire replay chunks, and
 uploads gzip-compressed JSON envelopes to a replay upload endpoint. It is

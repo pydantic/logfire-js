@@ -257,8 +257,8 @@ export interface LogfireConfigOptions {
    */
   resourceTiming?: BrowserResourceTimingOptions
   /**
-   * Early Access browser session replay options. Replay is disabled unless this
-   * is configured. Keep browser replay rollout behind an application flag.
+   * Browser session replay options (Beta). Replay is disabled unless this is
+   * configured.
    */
   sessionReplay?: false | BrowserSessionReplayOptions
   /**

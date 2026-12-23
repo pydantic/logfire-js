@@ -926,17 +926,9 @@ span shapes.
 
 ## Session replay
 
-Session replay is in early access. On the Growth and Enterprise plans, turn on
-**Session replays** under **Settings → Early access** in Logfire. On the Team
-plan, [contact Pydantic](https://pydantic.dev/contact). Keep replay behind your
-own application flag and expect minor API, ingest, and UI behavior changes
-before Beta.
-
-> **Pricing:** The Team, Growth and Enterprise plans include replay units every
-> billing cycle. A replay unit is each started two-hour block of a recording, so
-> a 20-minute recording uses one unit and a three-hour recording uses two.
-> Replay units above the included amount are billed from January 1, 2027. See
-> [Pricing](https://pydantic.dev/pricing) for each plan's allowance and price.
+Session replay is in beta and available on every Logfire plan. Its API and
+behavior can change between releases. See [Pricing](https://pydantic.dev/pricing)
+for the replay units that each plan includes.
 
 Install the optional replay package when you want rrweb session recording:
 
