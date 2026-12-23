@@ -17,7 +17,7 @@ Add these options to your application's existing `configureFrontend()` call.
 Use `profile: 'errors'` when the application needs errors and the replays around
 them, not performance data.
 
-Replay requires Early Access and the optional replay package. Review its
+Replay requires the optional replay package. Review its
 [privacy controls](replay.md#privacy-controls) before enabling it.
 
 ```bash

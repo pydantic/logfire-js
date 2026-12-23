@@ -2,13 +2,9 @@
 
 Browser session replay recorder for Logfire.
 
-This package supports Logfire Early Access session replay. Keep browser replay
-rollout behind your own application flag and expect minor API, ingest, and UI
-behavior changes before Beta.
-
-> **Early Access pricing:** Session replay is free during Early Access. Pricing
-> has not been announced and will be published before General Availability
-> (GA). Session replay will become a paid feature in a later release.
+Session replay is in beta and available on every Logfire plan. Its API and
+behavior can change between releases. See [Pricing](https://pydantic.dev/pricing)
+for the replay units that each plan includes.
 
 This package records rrweb events, batches them into Logfire replay chunks, and
 uploads gzip-compressed JSON envelopes to a replay upload endpoint. It is

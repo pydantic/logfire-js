@@ -81,8 +81,7 @@ export interface BrowserSessionReplayModule {
 }
 
 /**
- * Early Access browser session replay options. Keep browser replay rollout
- * behind an application flag.
+ * Browser session replay options (Beta).
  */
 export interface BrowserSessionReplayOptions {
   /**

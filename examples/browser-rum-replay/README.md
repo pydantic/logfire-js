@@ -10,10 +10,7 @@ This example is an end-to-end browser telemetry workbench. It sends:
 - rrweb session replay chunks through a local backend proxy
 - replay custom events for console, fetch/XHR, navigation, and errors
 
-Session replay is experimental while Logfire Platform replay ingest and playback
-are still behind a feature flag. Use this example against a Platform build where
-the replay feature is enabled, and keep production rollout behind your own
-application flag.
+Session replay is in beta and available on every Logfire plan.
 
 ## Run It
 

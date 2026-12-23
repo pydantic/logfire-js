@@ -926,13 +926,9 @@ span shapes.
 
 ## Session replay
 
-Session replay is available to Logfire Early Access organizations. Keep replay
-behind your own application flag and expect minor API, ingest, and UI behavior
-changes before Beta.
-
-> **Early Access pricing:** Session replay is free during Early Access. Pricing
-> has not been announced and will be published before General Availability
-> (GA). Session replay will become a paid feature in a later release.
+Session replay is in beta and available on every Logfire plan. Its API and
+behavior can change between releases. See [Pricing](https://pydantic.dev/pricing)
+for the replay units that each plan includes.
 
 Install the optional replay package when you want rrweb session recording:
 
