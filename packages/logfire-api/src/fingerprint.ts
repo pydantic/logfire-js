@@ -95,7 +95,9 @@ function isV8Header(line: string, error: Error | undefined): boolean {
  * portable across different environments.
  */
 function extractModuleName(filePath: string): string {
+  // Windows paths use backslashes, which the prefix rules below would never match.
   return filePath
+    .replaceAll('\\', '/')
     .replace(/^file:\/\//u, '')
     .replace(/^.*?\/node_modules\//u, '')
     .replace(/^.*?\/(src\/)/u, '$1')
