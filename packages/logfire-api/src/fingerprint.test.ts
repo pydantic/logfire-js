@@ -247,6 +247,25 @@ describe('computeFingerprint', () => {
     expect(fp1).toBe(fp2)
   })
 
+  test('Windows file paths are normalized for portability', () => {
+    const error1 = new Error('test')
+    const error2 = new Error('test')
+
+    error1.stack = `Error: test
+    at testFunction (C:\\deploy\\v1\\src\\utils\\helper.ts:10:5)
+    at render (C:\\deploy\\v1\\node_modules\\react-dom\\index.js:3:1)`
+
+    error2.stack = `Error: test
+    at testFunction (D:\\apps\\v2\\src\\utils\\helper.ts:10:5)
+    at render (D:\\apps\\v2\\node_modules\\react-dom\\index.js:3:1)`
+
+    expect(canonicalizeError(error1)).toBe(`Error
+----
+src/utils/helper:testFunction
+react-dom/index:render`)
+    expect(computeFingerprint(error1)).toBe(computeFingerprint(error2))
+  })
+
   test('handles anonymous stack frames without function names', () => {
     const error1 = new Error('test')
     const error2 = new Error('test')
