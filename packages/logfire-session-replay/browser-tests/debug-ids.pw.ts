@@ -60,3 +60,41 @@ test('an uncaught error exports the debug IDs of the injected bundles in its sta
   mkdirSync(resolve(capturedExportPath, '..'), { recursive: true })
   writeFileSync(capturedExportPath, `${JSON.stringify(payload, null, 2)}\n`)
 })
+
+test('global capture exports DOMException names and stacks for errors and rejections', async ({ page, request }) => {
+  expect((await request.post(`${fixtureOrigin}/receipts/reset`)).ok()).toBe(true)
+  await page.goto(`${fixtureOrigin}/`)
+  await expect(page.locator('#status')).toHaveText('ready')
+  const expected = await page.evaluate(async () => {
+    const failures = ['InvalidStateError', 'NotFoundError', 'NotAllowedError'].map((name) => new DOMException('operation failed', name))
+    const frame = document.createElement('iframe')
+    document.body.append(frame)
+    const otherWindow = frame.contentWindow as Window & typeof globalThis
+    failures.push(new otherWindow.DOMException('frame operation failed', 'InvalidStateError'))
+    for (const error of failures) {
+      error.stack = `${error.name}: operation failed\n    at open (app.js:4:2)`
+      if (error.name === 'NotFoundError') {
+        window.dispatchEvent(new PromiseRejectionEvent('unhandledrejection', { promise: Promise.resolve(), reason: error }))
+      } else {
+        window.dispatchEvent(new ErrorEvent('error', { error }))
+      }
+    }
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0)
+    })
+    return failures.map(({ name, message, stack }) => ({ name, message, stack }))
+  })
+  await page.locator('#finish').click()
+  await expect(page.locator('#status')).toHaveText('complete')
+
+  const { receipts } = (await (await request.get(`${fixtureOrigin}/receipts`)).json()) as { receipts: { body: string }[] }
+  const spans = receipts.flatMap(({ body }) => spansOf(JSON.parse(Buffer.from(body, 'base64').toString('utf8')) as OtlpExport))
+  const exceptions = spans.flatMap(({ events }) => events?.filter(({ name }) => name === 'exception') ?? [])
+  expect(
+    exceptions.map(({ attributes }) => ({
+      name: stringAttribute(attributes, 'exception.type'),
+      message: stringAttribute(attributes, 'exception.message'),
+      stack: stringAttribute(attributes, 'exception.stacktrace'),
+    }))
+  ).toEqual(expected)
+})

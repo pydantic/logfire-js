@@ -853,20 +853,43 @@ function getSafeErrorStack(error: Error): string | undefined {
   }
 }
 
-function recordExceptionSafely(span: Span, value: Exception, error: unknown): void {
+function isDomException(error: unknown): error is DOMException {
+  if (typeof DOMException === 'undefined' || typeof error !== 'object' || error === null) {
+    return false
+  }
   try {
-    span.recordException(value)
-  } catch {
-    if (isErrorObject(error)) {
-      const code = getErrorCode(error)
-      const stack = getSafeErrorStack(error)
-      span.recordException({
-        ...(code !== undefined ? { code } : {}),
-        message: getSafeErrorMessage(error),
-        name: getSafeErrorName(error),
-        ...(stack !== undefined ? { stack } : {}),
-      })
+    if (error instanceof DOMException) {
+      return true
     }
+    // An iframe has its own constructors. The native getter checks the DOMException
+    // brand without trusting an application's numeric code or Symbol.toStringTag.
+    return !(error instanceof Error) && typeof Reflect.get(DOMException.prototype, 'code', error) === 'number'
+  } catch {
+    return false
+  }
+}
+
+function recordExceptionSafely(span: Span, value: Exception, error: unknown): void {
+  // OpenTelemetry prefers a truthy code over the name. Omit the legacy DOM code
+  // even when a throwing getter forced normalization to fall back to the original error.
+  const domException = typeof value !== 'string' && isDomException(error)
+  if (!domException) {
+    try {
+      span.recordException(value)
+      return
+    } catch {
+      // Retry with safe getters when OpenTelemetry cannot read the original error.
+    }
+  }
+  if (isErrorObject(error)) {
+    const code = domException ? undefined : getErrorCode(error)
+    const stack = domException && value !== error ? value.stack : getSafeErrorStack(error)
+    span.recordException({
+      ...(code !== undefined ? { code } : {}),
+      message: getSafeErrorMessage(error),
+      name: getSafeErrorName(error),
+      ...(stack !== undefined ? { stack } : {}),
+    })
   }
 }
 
