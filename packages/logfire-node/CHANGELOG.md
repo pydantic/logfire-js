@@ -1,5 +1,12 @@
 # logfire
 
+## 0.27.6
+
+### Patch Changes
+
+- Updated dependencies [3aa147b]
+  - logfire@0.28.5
+
 ## 0.27.5
 
 ### Patch Changes

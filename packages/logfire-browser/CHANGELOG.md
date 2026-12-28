@@ -1,5 +1,14 @@
 # @pydantic/logfire-browser
 
+## 0.44.4
+
+### Patch Changes
+
+- 3aa147b: Avoid unnecessary trace retries when exporter cleanup fails, when live exports need a recovery slot, or when concurrent recovery encounters a header error. An upload can still be delivered twice if its acknowledgment is lost.
+- 3aa147b: Keep application listeners and click tracing working when the browser prevents changes to the History API. Click messages can omit the navigation destination in these browsers. If the browser locks event listener methods, skip tracing that would prevent listeners from being removed. Registering the same callback for capture and bubble now keeps each registration independent.
+- Updated dependencies [3aa147b]
+  - logfire@0.28.5
+
 ## 0.44.3
 
 ### Patch Changes

@@ -1,5 +1,11 @@
 # @pydantic/logfire-api
 
+## 0.28.5
+
+### Patch Changes
+
+- 3aa147b: Report DOM exceptions by name in exception events. For example, a missing node now appears as `NotFoundError` instead of `8`.
+
 ## 0.28.4
 
 ### Patch Changes
