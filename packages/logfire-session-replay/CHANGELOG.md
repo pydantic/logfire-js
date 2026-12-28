@@ -1,5 +1,11 @@
 # @pydantic/logfire-session-replay
 
+## 0.14.2
+
+### Patch Changes
+
+- 3ffa731: Resolve relative fetch and XMLHttpRequest URLs against the document base so replay path redaction works on pages with a `<base>` element.
+
 ## 0.14.1
 
 ### Patch Changes
