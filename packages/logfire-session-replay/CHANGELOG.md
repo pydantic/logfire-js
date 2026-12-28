@@ -1,5 +1,13 @@
 # @pydantic/logfire-session-replay
 
+## 0.14.3
+
+### Patch Changes
+
+- 5eb5edf: Remove URL credentials, queries, and fragments from frontend error messages, nested causes, span status messages, and HTTP status text by default. Protect relative script URLs and inline script data in browser and replay stack traces.
+  
+  Replay now clears `srcdoc` and `ping` attributes and masks `content` attributes when text masking is enabled.
+
 ## 0.14.2
 
 ### Patch Changes

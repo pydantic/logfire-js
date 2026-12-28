@@ -1,5 +1,14 @@
 # @pydantic/logfire-browser
 
+## 0.44.5
+
+### Patch Changes
+
+- 5eb5edf: Remove URL credentials, queries, and fragments from frontend error messages, nested causes, span status messages, and HTTP status text by default. Protect relative script URLs and inline script data in browser and replay stack traces.
+  
+  Replay now clears `srcdoc` and `ping` attributes and masks `content` attributes when text masking is enabled.
+- 5eb5edf: Replace `web_vital.inp.script.invoker` with `web_vital.inp.script.invoker_type` to avoid recording raw URLs and element IDs. Update queries that use the old field to group by invoker type instead. The normalized script URL remains available in `web_vital.inp.script.source_url`.
+
 ## 0.44.4
 
 ### Patch Changes
