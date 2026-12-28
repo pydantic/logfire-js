@@ -6,7 +6,7 @@ import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-tr
 import { ReplayUploadError } from '@pydantic/logfire-session-replay'
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 
-import { configure, error, info, Level, reportError } from './index'
+import { configure, configureFrontend, error, info, Level, reportError } from './index'
 import type { LogfireConfigOptions } from './index'
 import { ACTIVE_CONFIGURATION_ERROR } from './providerLifecycle'
 
@@ -29,6 +29,7 @@ let cleanup: (() => Promise<void>) | undefined
 afterEach(async () => {
   await cleanup?.()
   cleanup = undefined
+  vi.unstubAllGlobals()
 })
 
 function start(options: Partial<LogfireConfigOptions> = {}): void {
@@ -117,6 +118,92 @@ describe('SDK-internal exception marking', () => {
 })
 
 describe('browser global error capture', () => {
+  it.each([false, true])('applies the URL capture setting to failed fetch status text (capture %s)', async (capture) => {
+    const path = 'https://cdn.example.test/module.js'
+    const url = `${path}?code=canary#canary`
+    const failure = new TypeError(`Failed GET ${url}`)
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(failure))
+    exporter = new InMemorySpanExporter()
+    cleanup = configureFrontend({
+      autoInstrumentations: { '@opentelemetry/instrumentation-document-load': { enabled: false } },
+      baseUrl: 'https://example.test',
+      captureUrlQueryAndFragment: capture,
+      rum: { webVitals: false },
+      spanProcessors: [new SimpleSpanProcessor(exporter)],
+      token: 'frontend-token',
+    })
+
+    await expect(fetch(url)).rejects.toBe(failure)
+    const expected = capture ? url : path
+    await vi.waitFor(() => {
+      const http = exporter.getFinishedSpans().find((span) => span.attributes['component'] === 'fetch')
+      expect(http?.attributes['http.url']).toBe(expected)
+      expect(http?.attributes['http.status_text']).toBe(`Failed GET ${expected}`)
+    })
+  })
+
+  it('removes URL details from every exported copy of a rejection and its nested causes', async () => {
+    exporter = new InMemorySpanExporter()
+    cleanup = configureFrontend({
+      autoInstrumentations: false,
+      baseUrl: 'https://example.test',
+      rum: { webVitals: false },
+      spanProcessors: [new SimpleSpanProcessor(exporter)],
+      token: 'frontend-token',
+    })
+    const url = 'https://user:canary@cdn.example.test/app.js?code=canary#canary'
+    const cause = new Error(`load ${url}`, { cause: { url } })
+    cause.stack = `Error: load ${url}\n    at fn (${url}:1:2)`
+    const failure = new Error(`Failed to import ${url}`, { cause })
+    failure.stack = `Error: ${failure.message}\n    at fn (${url}:3:4)`
+
+    dispatchRejection(failure)
+    await nextTask()
+
+    const spans = exporter.getFinishedSpans()
+    const clean = 'https://cdn.example.test/app.js'
+    expect(spans[0]?.attributes['exception.message']).toBe(`Failed to import ${clean}`)
+    expect(spans[0]?.status.message).toBe(`Error: Failed to import ${clean}`)
+    expect(spans[0]?.events[0]?.attributes?.['exception.message']).toBe(`Failed to import ${clean}`)
+    expect(JSON.parse(String(spans[0]?.attributes['exception.cause']))).toEqual({
+      message: `load ${clean}`,
+      stacktrace: `Error: load ${clean}\n    at fn (${clean}:1:2)`,
+      type: 'Error',
+      cause: { value: { url: clean } },
+    })
+    expect(new TextDecoder().decode(JsonTraceSerializer.serializeRequest(spans))).not.toContain('canary')
+  })
+
+  it('omits sensitive cause keys from the cause, schema and scrubbing notes without overwriting siblings', () => {
+    exporter = new InMemorySpanExporter()
+    cleanup = configureFrontend({
+      autoInstrumentations: false,
+      baseUrl: 'https://example.test',
+      rum: { webVitals: false },
+      spanProcessors: [new SimpleSpanProcessor(exporter)],
+      token: 'frontend-token',
+    })
+    const clean = 'https://cdn.example.test/app.js'
+    const cause = {
+      [clean]: 'original',
+      [`${clean}?code=canary`]: 'another response',
+      [`${clean}#canary`]: 'password=hidden',
+      'https://user:canary@cdn.example.test/app.js': 'third response',
+    }
+    reportError('Load failed', new Error('failed', { cause }))
+
+    const spans = exporter.getFinishedSpans()
+    const attributes = spans[0]?.attributes
+    expect(JSON.parse(String(attributes?.['exception.cause']))).toEqual({ value: { [clean]: 'original' } })
+    expect(JSON.parse(String(attributes?.['logfire.scrubbed']))).toEqual([
+      { matched_substring: 'password', path: ['exception.cause', 'value', clean] },
+    ])
+    expect(JSON.parse(String(attributes?.['logfire.json_schema']))).toMatchObject({
+      properties: { 'exception.cause': { properties: { value: { properties: { [clean]: { type: 'string' } } } } } },
+    })
+    expect(new TextDecoder().decode(JsonTraceSerializer.serializeRequest(spans))).not.toContain('canary')
+  })
+
   it('reports an uncaught error after the event dispatch completes', async () => {
     start()
     const error = new Error('boom')

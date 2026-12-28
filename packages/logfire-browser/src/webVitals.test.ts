@@ -1207,12 +1207,30 @@ describe('browser Web Vitals reporting', () => {
     expect(mocks.spans[0]?.attributes).toMatchObject({
       'web_vital.inp.script.duration': 87,
       'web_vital.inp.script.function_name': 'f'.repeat(200),
-      'web_vital.inp.script.invoker': 'HTMLButtonElement.onclick',
+      'web_vital.inp.script.invoker_type': 'event-listener',
       'web_vital.inp.script.source_url': 'https://cdn.example.com/app.js',
     })
     expect(Object.keys(mocks.spans[1]?.attributes ?? {}).some((key) => key.startsWith('web_vital.inp.script.'))).toBe(false)
     expect(metricRecorder.record).toHaveBeenNthCalledWith(1, attributedMetric)
     expect(metricRecorder.record).toHaveBeenNthCalledWith(2, unattributedMetric)
+  })
+
+  it.each([
+    ['classic-script', 'https://cdn.example.com/app.js?token=secret#handler', 'classic-script'],
+    ['module-script', 'https://cdn.example.com/module.js?token=secret#handler', 'module-script'],
+    ['event-listener', 'BUTTON#client-123.onclick', 'event-listener'],
+    ['event-listener', 'IMG[src="https://example.com/image?token=secret#part"].onload', 'event-listener'],
+    ['unknown', 'https://example.com/?token=secret', undefined],
+    [undefined, 'https://example.com/?token=secret', undefined],
+  ])('exports only the validated INP invoker type for %s (%s)', async (invokerType, invoker, expected) => {
+    await startWebVitals()
+
+    report('INP', createMetric('INP', { longestScript: { entry: { duration: 87, invoker, invokerType } } }))
+
+    const attributes = mocks.spans[0]?.attributes
+    expect(attributes?.['web_vital.inp.script.duration']).toBe(87)
+    expect(attributes?.['web_vital.inp.script.invoker_type']).toBe(expected)
+    expect(attributes).not.toHaveProperty(['web_vital.inp.script.invoker'])
   })
 
   it('skips undefined attribution values', async () => {

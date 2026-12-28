@@ -281,10 +281,14 @@ not retry them.
 
 ## Privacy
 
+Replay clears `srcdoc` and `ping` in snapshots and later DOM updates, even
+when text masking and URL redaction are off. Embedded HTML can contain a
+second copy of private text, and playback does not need link tracking URLs.
+
 The recorder masks all rendered text and input values by default
 (`maskAllText: true`, `maskAllInputs: true`). `maskAllInputs` also masks
 hidden input values. `maskAllText` also masks the text-bearing attributes
-`title`, `alt`, `aria-label`, `aria-description`, `aria-placeholder`,
+`title`, `alt`, `content`, `aria-label`, `aria-description`, `aria-placeholder`,
 `aria-roledescription`, `aria-valuetext`, `label`, `placeholder`, the value of
 `button`, `submit`, and `reset` inputs, and `data-*` attributes. So that styled
 states and themes replay correctly, `data-*` values that are empty, `true`, or

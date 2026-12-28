@@ -29,6 +29,10 @@ describe('redactUrl', () => {
     expect(redactUrl('https://[invalid]?token=secret#details', [/.+/u], baseUrl)).toBe('https://[invalid]')
   })
 
+  it('drops malformed authorities that could contain credentials', () => {
+    expect(redactUrl('https://alice:demo@[invalid]/x?code=private', [/.+/u], baseUrl)).toBe('[REDACTED]')
+  })
+
   it('keeps only the scheme of opaque and blob URLs', () => {
     expect(redactUrl('mailto:jane@example.test?subject=hi', [/.+/u], baseUrl)).toBe('mailto:')
     expect(redactUrl('tel:+15550100', [/.+/u], baseUrl)).toBe('tel:')
@@ -119,6 +123,39 @@ describe('sameDocumentFragment', () => {
 })
 
 describe('redactUrlsInText', () => {
+  it('protects inline script payloads and relative frame URLs while respecting capture settings', () => {
+    const stack = '    at data:text/javascript,throw Error("value"):1:2\nfn@/app.js?code=private#part:3:4'
+    expect(redactUrlsInText(stack, [/.+/u], baseUrl, { stackTrace: true })).toBe('    at data::1:2\nfn@https://app.example.test/app.js:3:4')
+    expect(redactUrlsInText(stack, [], baseUrl, { stackTrace: true })).toBe(stack)
+  })
+
+  it('redacts absolute URLs after a path prefix even when only the absolute URL matches', () => {
+    const stack = 'Error: /proxy/https://user:pass@cdn.test/app.js\n    at run (proxy/https://user:pass@cdn.test/app.js?code=private:2:3)'
+    expect(redactUrlsInText(stack, [/^https:/u], baseUrl, { stackTrace: true })).toBe(
+      'Error: /proxy/https://cdn.test/app.js\n    at run (proxy/https://cdn.test/app.js:2:3)'
+    )
+  })
+
+  it('drops credentials when a scheme-like host splits the URL inside its authority', () => {
+    const url = 'https://alice:demo@https://api.test/x?code=private#part'
+    const clean = '[REDACTED]https://api.test/x'
+    expect(redactUrlsInText(`Failed ${url}`, [/.+/u], baseUrl)).toBe(`Failed ${clean}`)
+    expect(redactUrlsInText(`    at run (${url}:2:3)`, [/.+/u], baseUrl, { stackTrace: true })).toBe(`    at run (${clean}:2:3)`)
+    expect(redactUrlsInText(url, [], baseUrl)).toBe(url)
+  })
+
+  it('applies a matching gateway policy to the embedded URL in messages and stack frames', () => {
+    const gateway = 'https://gateway.example/proxy/'
+    const url = `${gateway}https://user:pass@api.partner.test/v1?code=private#part`
+    const clean = `${gateway}https://api.partner.test/v1`
+    const gatewayOnly = [/^https:\/\/gateway\.example\//u]
+
+    expect(redactUrlsInText(`Failed ${url}`, gatewayOnly, baseUrl)).toBe(`Failed ${clean}`)
+    expect(redactUrlsInText(`    at run (${url}:2:3)`, gatewayOnly, baseUrl, { stackTrace: true })).toBe(`    at run (${clean}:2:3)`)
+    expect(redactUrlsInText(url, [/^https:\/\/gateway\.example\/proxy\/https:/u], baseUrl)).toBe(clean)
+    expect(redactUrlsInText(url, [/^https:\/\/other\.example\//u], baseUrl)).toBe(url)
+  })
+
   it('redacts matching URLs inside stack frames and keeps line and column numbers', () => {
     const stack = [
       'Error: boom',

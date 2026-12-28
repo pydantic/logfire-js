@@ -46,9 +46,11 @@ interaction, and start-time fields as `web_vital.navigation_*`. Attribution fiel
 `web_vital.lcp.target`, `web_vital.inp.target`, and
 `web_vital.cls.largest_shift_target`.
 When INP attribution identifies a culprit Long Animation Frame script, the INP
-span also includes its normalized source URL, bounded function name, invoker,
-and duration as `web_vital.inp.script.*` attributes. These diagnostic fields
-remain span-only and are not added to Web Vitals metrics.
+span also includes its normalized source URL, bounded function name, invoker
+type, and duration as `web_vital.inp.script.*` attributes. Use
+`web_vital.inp.script.invoker_type` to group scripts by how they ran, such as
+`event-listener` or `module-script`. Logfire omits the raw invoker because it
+can contain URLs or element IDs. These fields appear only on spans.
 
 `rum.webVitals` implies default `rum.session` behavior so Web Vital spans get
 session and URL attributes. To sanitize URLs while reporting Web Vitals, pass
@@ -112,6 +114,11 @@ default. It receives the DOM node, and a return value of `undefined` falls back
 to the `web-vitals` selector, so `generateTarget: () => undefined` reports CSS
 selectors for every element. The SDK adds no `target_selector` attribute to a
 target that your function returns.
+
+If IDs or class names contain user data, return a safe value for every node,
+such as `generateTarget: (node) => node?.nodeName ?? 'unknown'`. This setting
+applies only to Web Vitals. To avoid XPath collection on interaction spans,
+disable `@opentelemetry/instrumentation-user-interaction` in `autoInstrumentations`.
 
 ### Stable selectors
 

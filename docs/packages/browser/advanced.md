@@ -60,7 +60,17 @@ tuning, while the frontend application owns transport and service identity.
 `configureFrontend()` removes query strings, fragments, and URL credentials from
 standard page/request URL attributes (`http.url`, `url.full`, `http.target`, and
 `http.referrer`) before downstream span processors export them. It also removes
-`url.query` and `url.fragment`, including on resource timing events. Set
+`url.query` and `url.fragment`, including on resource timing events.
+The same policy applies to HTTP(S) URLs in exception messages, stack traces,
+nested error causes, span status messages, and HTTP status text. It also
+removes inline `data:` payloads and query strings and fragments from paths
+such as `/app.js?version=1` in these fields. If redaction changes a property
+name in a nested error cause, Logfire omits that entry and its schema property
+so that distinct URLs cannot overwrite each other. A truncated or invalid JSON
+`exception.cause` is replaced with `[REDACTED]`.
+
+This policy preserves URL paths. Keep personal data and tokens out of paths
+and arbitrary log messages. Set
 `captureUrlQueryAndFragment: true` only when full URL capture is intended; URLs
 can contain authentication tokens. RUM page URL attributes and replay URLs have
 separate capture options. The lower-level `configure()` keeps its existing URL

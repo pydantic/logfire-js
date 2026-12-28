@@ -133,7 +133,15 @@ assert(!serializedEvents.includes('hidden-event-secret'), 'hidden input value ch
 const urlSecrets = ['src_secret', 'srcset_secret', 'style_secret', 'mutation_style_secret', 'mutation_src_secret']
 const maskedImageSource =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mO4cuUGAAUAAoG6haGKAAAAAElFTkSuQmCC'
-const textAttributeSecrets = ['alt-secret', 'title-secret', 'aria-secret', 'data-secret', 'title-mutation-secret']
+const textAttributeSecrets = [
+  'metadata-secret',
+  'metadata-mutation-secret',
+  'alt-secret',
+  'title-secret',
+  'aria-secret',
+  'data-secret',
+  'title-mutation-secret',
+]
 const attributeMutations = snapshot.events
   .filter((event) => event?.type === 3 && event?.data?.source === 0)
   .flatMap((event) => event.data.attributes ?? [])
@@ -156,6 +164,11 @@ assert(inputValues.length > 0, 'missing rrweb input event')
 assert(!inputValues.includes('input-event-secret'), 'input value was not masked')
 
 if (scenario === 'default') {
+  assertEqual('embedded HTML', findElementById(fullSnapshot.data?.node, 'private-frame')?.attributes?.srcdoc, '')
+  assertEqual('ping URL', findElementById(fullSnapshot.data?.node, 'private-link')?.attributes?.ping, '')
+  for (const marker of ['frame-secret', 'frame-mutation-secret', 'ping-secret', 'ping-mutation-secret']) {
+    assert(!serializedEvents.includes(marker), `${marker} was recorded`)
+  }
   assertEqual('masked data attribute', privateInputNode.attributes?.['data-query-bearing'], '*'.repeat('?attribute_secret=visible'.length))
   assertEqual('image src', imageNode.attributes?.src, maskedImageSource)
   assertEqual('image srcset', imageNode.attributes?.srcset, '')

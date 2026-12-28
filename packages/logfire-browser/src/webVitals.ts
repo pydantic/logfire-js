@@ -261,7 +261,7 @@ function createMetricAttributes(metric: MetricWithAttribution): Attributes {
       if (script !== undefined) {
         setPrimitiveAttribute(attributes, 'web_vital.inp.script.source_url', script.sourceUrl)
         setPrimitiveAttribute(attributes, 'web_vital.inp.script.function_name', script.functionName)
-        setPrimitiveAttribute(attributes, 'web_vital.inp.script.invoker', script.invoker)
+        setPrimitiveAttribute(attributes, 'web_vital.inp.script.invoker_type', script.invokerType)
         setPrimitiveAttribute(attributes, 'web_vital.inp.script.duration', script.duration)
       }
       break

@@ -42,7 +42,17 @@ capture.
 `configureFrontend()` removes query strings, fragments, and URL credentials from
 standard page/request URL attributes (`http.url`, `url.full`, `http.target`, and
 `http.referrer`) before downstream span processors export them. It also removes
-`url.query` and `url.fragment`, including on resource timing events. Set
+`url.query` and `url.fragment`, including on resource timing events.
+The same policy applies to HTTP(S) URLs in exception messages, stack traces,
+nested error causes, span status messages, and HTTP status text. It also
+removes inline `data:` payloads and query strings and fragments from paths
+such as `/app.js?version=1` in these fields. If redaction changes a property
+name in a nested error cause, Logfire omits that entry and its schema property
+so that distinct URLs cannot overwrite each other. A truncated or invalid JSON
+`exception.cause` is replaced with `[REDACTED]`.
+
+This policy preserves URL paths. Keep personal data and tokens out of paths
+and arbitrary log messages. Set
 `captureUrlQueryAndFragment: true` only when full URL capture is intended; URLs
 can contain authentication tokens. RUM page URL attributes and replay URLs have
 separate capture options. The lower-level `configure()` keeps its existing URL
@@ -556,9 +566,11 @@ interaction, and start-time fields as `web_vital.navigation_*`. Attribution fiel
 `web_vital.lcp.target`, `web_vital.inp.target`, and
 `web_vital.cls.largest_shift_target`.
 When INP attribution identifies a culprit Long Animation Frame script, the INP
-span also includes its normalized source URL, bounded function name, invoker,
-and duration as `web_vital.inp.script.*` attributes. These diagnostic fields
-remain span-only and are not added to Web Vitals metrics.
+span also includes its normalized source URL, bounded function name, invoker
+type, and duration as `web_vital.inp.script.*` attributes. Use
+`web_vital.inp.script.invoker_type` to group scripts by how they ran, such as
+`event-listener` or `module-script`. Logfire omits the raw invoker because it
+can contain URLs or element IDs. These fields appear only on spans.
 
 `rum.webVitals` implies default `rum.session` behavior so Web Vital spans get
 session and URL attributes. If you need to sanitize URLs, pass session options
@@ -621,6 +633,11 @@ default. It receives the DOM node, and a return value of `undefined` falls back
 to the `web-vitals` selector, so `generateTarget: () => undefined` reports CSS
 selectors for every element. The SDK adds no `target_selector` attribute to a
 target that your function returns.
+
+If IDs or class names contain user data, return a safe value for every node,
+such as `generateTarget: (node) => node?.nodeName ?? 'unknown'`. This setting
+applies only to Web Vitals. To avoid XPath collection on interaction spans,
+disable `@opentelemetry/instrumentation-user-interaction` in `autoInstrumentations`.
 
 ### Stable selectors
 
