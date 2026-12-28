@@ -27,7 +27,6 @@ export function resolveTracePersistence(
 
 interface ActiveExport {
   done: Promise<void>
-  saved?: { storage: TraceExportStorage; key: string }
 }
 
 type ExporterFactory = (headers: () => Promise<Record<string, string>>, url: string) => SpanExporter
@@ -107,20 +106,17 @@ export class RecoveringSpanExporter implements SpanExporter {
       if (!this.live.delete(entry)) {
         return
       }
-      if (result.code === ExportResultCode.SUCCESS && entry.saved !== undefined) {
-        entry.saved.storage.remove(entry.saved.key)
-      }
       done()
       callback(result)
     }
     // Live exports take priority, including when concurrencyLimit is one.
-    const preempted = accepted && this.pendingExports > this.limit ? [...this.recovering.entries()] : []
+    const slotsNeeded = this.pendingExports - this.limit
+    const preempted = accepted && slotsNeeded > 0 ? [...this.recovering.entries()].slice(0, slotsNeeded) : []
     for (const [, controller] of preempted) {
       controller.abort()
     }
     this.exportLive(
       spans,
-      entry,
       accepted,
       options?.persist !== false,
       preempted.map(async ([promise]) => promise),
@@ -156,7 +152,6 @@ export class RecoveringSpanExporter implements SpanExporter {
 
   private async exportLive(
     spans: ReadableSpan[],
-    entry: ActiveExport,
     accepted: boolean,
     persist: boolean,
     preempted: Promise<void>[],
@@ -172,14 +167,12 @@ export class RecoveringSpanExporter implements SpanExporter {
       return
     }
     const { headers, storage } = await this.headers()
+    let savedKey: string | undefined
     if (persist && storage !== undefined) {
       try {
         const bytes = JsonTraceSerializer.serializeRequest(spans)
         if (bytes !== undefined) {
-          const key = storage.save(new TextDecoder().decode(bytes))
-          if (key !== undefined) {
-            entry.saved = { storage, key }
-          }
+          savedKey = storage.save(new TextDecoder().decode(bytes))
         }
       } catch {
         // The normal exporter remains responsible for reporting serialization failures.
@@ -191,12 +184,17 @@ export class RecoveringSpanExporter implements SpanExporter {
     }
     const exporter = this.createExporter(async () => Promise.resolve(headers), this.url)
     exporter.export(spans, (result) => {
+      // Only a successful export acknowledges the upload. Cleanup can fail independently.
+      if (result.code === ExportResultCode.SUCCESS && savedKey !== undefined) {
+        storage?.remove(savedKey)
+      }
       exporter.shutdown().then(
         () => {
           settle(result)
         },
         (error: unknown) => {
-          settle({ code: ExportResultCode.FAILED, error: error instanceof Error ? error : new Error(String(error)) })
+          diag.warn('logfire-browser: trace exporter cleanup failed', error)
+          settle(result)
         }
       )
     })
@@ -304,7 +302,13 @@ export class RecoveringSpanExporter implements SpanExporter {
         if (this.closed) {
           return
         }
-        await Promise.all(records.map(async (record) => this.recoverOne(record, storage)))
+        // A rejected header lookup must not release the lock while sibling uploads are in flight.
+        const results = await Promise.allSettled(records.map(async (record) => this.recoverOne(record, storage)))
+        for (const result of results) {
+          if (result.status === 'rejected') {
+            diag.warn('logfire-browser: trace recovery failed; retaining request', result.reason)
+          }
+        }
       })
     } catch (error) {
       if (!wait.signal.aborted) {
