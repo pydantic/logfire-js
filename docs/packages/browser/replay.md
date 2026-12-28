@@ -106,9 +106,11 @@ application-side care.
 
 Paths can also carry private values, such as reset tokens or email addresses.
 Use `transformUrl` to rewrite each page, navigation, network, and DOM attribute
-URL after the built-in redaction. The rewritten URLs are also the ones replay
-search shows. URLs inside error messages, stacks, and console arguments keep
-the built-in redaction only.
+URL after the built-in redaction. By default, replay resolves relative fetch
+and XMLHttpRequest URLs against the document base URL (including any
+`<base href>`) before calling `transformUrl`. Replay search shows the rewritten
+URLs. URLs inside error messages, stacks, and console arguments keep the
+built-in redaction only.
 
 ```ts
 const cleanup = logfire.configureFrontend({
