@@ -28,7 +28,7 @@ import {
 import { debugIdsAttributeForStack } from './debugIds'
 import { canonicalizeError, computeFingerprint } from './fingerprint'
 import { logfireFormatWithExtras, truncateString } from './formatter'
-import { isErrorObject } from './isErrorObject'
+import { isDomException, isErrorObject } from './isErrorObject'
 import { Level } from './levels'
 import type { LogFireLevel } from './levels'
 import { configureLogfireApi, logfireApiConfig, resolveBaseUrl, resolveSendToLogfire, serializeAttributes } from './logfireApiConfig'
@@ -850,22 +850,6 @@ function getSafeErrorStack(error: Error): string | undefined {
     return typeof error.stack === 'string' ? error.stack : undefined
   } catch {
     return undefined
-  }
-}
-
-function isDomException(error: unknown): error is DOMException {
-  if (typeof DOMException === 'undefined' || typeof error !== 'object' || error === null) {
-    return false
-  }
-  try {
-    if (error instanceof DOMException) {
-      return true
-    }
-    // An iframe has its own constructors. The native getter checks the DOMException
-    // brand without trusting an application's numeric code or Symbol.toStringTag.
-    return !(error instanceof Error) && typeof Reflect.get(DOMException.prototype, 'code', error) === 'number'
-  } catch {
-    return false
   }
 }
 
