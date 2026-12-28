@@ -355,6 +355,40 @@ describe('captureNetwork', () => {
     Object.defineProperty(window, 'XMLHttpRequest', { value: OriginalXhr, writable: true, configurable: true })
   })
 
+  it('resolves relative fetch and XHR URLs against the document base before transforming paths', async () => {
+    const base = document.createElement('base')
+    base.href = 'https://api.example.com/users/'
+    const originalFetch = window.fetch
+    window.fetch = async () => new Response()
+    const OriginalXhr = window.XMLHttpRequest
+    installFakeXhr()
+    const emit = vi.fn()
+    const stop = captureNetwork(emit, {
+      ignoreUrlPatterns: [],
+      redactUrlPatterns: [/.+/u],
+      now: () => 0,
+      transformUrl: (url) => url.replace(/\/users\/[^/]+/u, '/users/:id'),
+    })
+    try {
+      document.head.append(base)
+      await window.fetch('123/orders?token=xyz#details')
+      const xhr = new window.XMLHttpRequest() as unknown as FakeXhr
+      xhr.open('GET', '456/profile?token=xyz#details')
+      xhr.send()
+      xhr.complete(200)
+
+      expect(emit.mock.calls.map((call) => (call[1] as NetworkPayload).url)).toEqual([
+        'https://api.example.com/users/:id/orders',
+        'https://api.example.com/users/:id/profile',
+      ])
+    } finally {
+      stop()
+      base.remove()
+      window.fetch = originalFetch
+      window.XMLHttpRequest = OriginalXhr
+    }
+  })
+
   it('normalizes stateful redact URL patterns for repeated fetch decisions', async () => {
     Object.defineProperty(window, 'fetch', {
       value: async () => new Response('', { status: 200 }),

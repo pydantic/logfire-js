@@ -152,7 +152,7 @@ function captureFetch(emit: Emit, options: NetworkCaptureOptions): Stop {
       if (shouldIgnoreUrl(rawUrl, options.ignoreUrlPatterns)) {
         return callOriginal.call(this, input, init)
       }
-      const url = redactUrl(rawUrl, options.redactUrlPatterns, window.location.href, options.transformUrl)
+      const url = redactUrl(rawUrl, options.redactUrlPatterns, document.baseURI, options.transformUrl)
       const reqBytes = sizeOfBody(init?.body)
 
       try {
@@ -224,7 +224,7 @@ function captureXhr(emit: Emit, options: NetworkCaptureOptions): Stop {
             }
             states.set(this, {
               method: method.toUpperCase(),
-              url: redactUrl(rawUrl, options.redactUrlPatterns, window.location.href, options.transformUrl),
+              url: redactUrl(rawUrl, options.redactUrlPatterns, document.baseURI, options.transformUrl),
               startedAt: 0,
               reqBytes: 0,
               failed: false,
