@@ -84,7 +84,9 @@ function stripQueryAndFragment(url: string, baseUrl: string): string {
   } catch {
     const [withoutQuery = url] = url.split('?')
     const [withoutHash = withoutQuery] = withoutQuery.split('#')
-    return withoutHash
+    // Splitting nested URLs can leave an incomplete authority. Without a parsed host
+    // we cannot distinguish userinfo from path text.
+    return withoutHash.includes('@') ? '[REDACTED]' : withoutHash
   }
 }
 

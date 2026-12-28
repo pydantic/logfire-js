@@ -29,6 +29,10 @@ describe('redactUrl', () => {
     expect(redactUrl('https://[invalid]?token=secret#details', [/.+/u], baseUrl)).toBe('https://[invalid]')
   })
 
+  it('drops malformed authorities that could contain credentials', () => {
+    expect(redactUrl('https://alice:demo@[invalid]/x?code=private', [/.+/u], baseUrl)).toBe('[REDACTED]')
+  })
+
   it('keeps only the scheme of opaque and blob URLs', () => {
     expect(redactUrl('mailto:jane@example.test?subject=hi', [/.+/u], baseUrl)).toBe('mailto:')
     expect(redactUrl('tel:+15550100', [/.+/u], baseUrl)).toBe('tel:')
@@ -130,6 +134,14 @@ describe('redactUrlsInText', () => {
     expect(redactUrlsInText(stack, [/^https:/u], baseUrl, { stackTrace: true })).toBe(
       'Error: /proxy/https://cdn.test/app.js\n    at run (proxy/https://cdn.test/app.js:2:3)'
     )
+  })
+
+  it('drops credentials when a scheme-like host splits the URL inside its authority', () => {
+    const url = 'https://alice:demo@https://api.test/x?code=private#part'
+    const clean = '[REDACTED]https://api.test/x'
+    expect(redactUrlsInText(`Failed ${url}`, [/.+/u], baseUrl)).toBe(`Failed ${clean}`)
+    expect(redactUrlsInText(`    at run (${url}:2:3)`, [/.+/u], baseUrl, { stackTrace: true })).toBe(`    at run (${clean}:2:3)`)
+    expect(redactUrlsInText(url, [], baseUrl)).toBe(url)
   })
 
   it('applies a matching gateway policy to the embedded URL in messages and stack frames', () => {
