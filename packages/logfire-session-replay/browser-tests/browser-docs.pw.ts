@@ -113,10 +113,13 @@ test('the default setup still traces clicks when the page locks History', async 
       seen.push(event.currentTarget === document ? 'document' : button.id)
     }
     document.addEventListener('click', listener, true)
+    button.addEventListener('click', listener, true)
     button.addEventListener('click', listener)
     button.click()
+    document.removeEventListener('click', listener)
     document.removeEventListener('click', listener, true)
     button.removeEventListener('click', listener)
+    button.removeEventListener('click', listener, { capture: true })
     button.id = 'after-removal'
     button.click()
     history.pushState({}, '', '/next')
@@ -125,7 +128,7 @@ test('the default setup still traces clicks when the page locks History', async 
     })
     return seen
   })
-  expect(calls).toEqual(['document', 'action'])
+  expect(calls).toEqual(['document', 'action', 'action'])
   await page.locator('#finish').click()
   await expect(page.locator('#status')).toHaveText('complete')
   expect(errors).toEqual([])

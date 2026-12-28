@@ -77,6 +77,38 @@ describe('browser user interaction spans', () => {
     expect(clicks[0]?.attributes['logfire.msg']).toBe('click //*[@id="save"]')
   })
 
+  it('keeps capture and bubble registrations independent for the same callback', async () => {
+    const button = document.createElement('button')
+    document.body.append(button)
+    const listener = vi.fn<() => void>()
+    button.addEventListener('click', listener, { capture: true, once: true })
+    button.addEventListener('click', listener)
+    button.addEventListener('click', listener, { capture: false })
+    button.click()
+    expect(listener).toHaveBeenCalledTimes(2)
+    await nextTask()
+    expect(clickSpans()).toHaveLength(1)
+
+    button.click()
+    expect(listener).toHaveBeenCalledTimes(3)
+    button.removeEventListener('click', listener, true)
+    button.removeEventListener('click', listener)
+    button.click()
+    expect(listener).toHaveBeenCalledTimes(3)
+    await nextTask()
+  })
+
+  it('can still remove a capture listener after a removal with the wrong phase', () => {
+    const target = new EventTarget()
+    const listener = { handleEvent: vi.fn<() => void>() }
+    target.addEventListener('change', listener, true)
+    target.removeEventListener('change', listener, { capture: false })
+    target.dispatchEvent(new Event('change'))
+    target.removeEventListener('change', listener, { capture: true })
+    target.dispatchEvent(new Event('change'))
+    expect(listener.handleEvent).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps the click span name when its listener changes the history', async () => {
     const button = document.createElement('button')
     button.id = 'open'
