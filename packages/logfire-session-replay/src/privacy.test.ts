@@ -132,6 +132,18 @@ describe('redactUrlsInText', () => {
     )
   })
 
+  it('applies a matching gateway policy to the embedded URL in messages and stack frames', () => {
+    const gateway = 'https://gateway.example/proxy/'
+    const url = `${gateway}https://user:pass@api.partner.test/v1?code=private#part`
+    const clean = `${gateway}https://api.partner.test/v1`
+    const gatewayOnly = [/^https:\/\/gateway\.example\//u]
+
+    expect(redactUrlsInText(`Failed ${url}`, gatewayOnly, baseUrl)).toBe(`Failed ${clean}`)
+    expect(redactUrlsInText(`    at run (${url}:2:3)`, gatewayOnly, baseUrl, { stackTrace: true })).toBe(`    at run (${clean}:2:3)`)
+    expect(redactUrlsInText(url, [/^https:\/\/gateway\.example\/proxy\/https:/u], baseUrl)).toBe(clean)
+    expect(redactUrlsInText(url, [/^https:\/\/other\.example\//u], baseUrl)).toBe(url)
+  })
+
   it('redacts matching URLs inside stack frames and keeps line and column numbers', () => {
     const stack = [
       'Error: boom',

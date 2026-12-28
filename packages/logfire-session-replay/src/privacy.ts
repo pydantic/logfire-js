@@ -88,17 +88,6 @@ function stripQueryAndFragment(url: string, baseUrl: string): string {
   }
 }
 
-// Text such as `?next=https://...` holds a URL inside another URL's match.
-const EMBEDDED_URL_BOUNDARY_PATTERN = /(?=https?:\/\/)/iu
-
-// Each embedded URL is tested on its own, so a pattern anchored to the start of a private URL still
-// matches it. Removing the outer query and fragment also removes the embedded URL they carry.
-function redactTextUrl(url: string, patterns: readonly RegExp[], baseUrl: string): string {
-  const matches =
-    matchesUrlPatterns(url, patterns) || url.split(EMBEDDED_URL_BOUNDARY_PATTERN).some((embedded) => matchesUrlPatterns(embedded, patterns))
-  return matches ? stripQueryAndFragment(url, baseUrl) : url
-}
-
 /** Redact each recognized URL inside free text, such as a stack trace, that matches `patterns`. */
 export function redactUrlsInText(
   text: string,
@@ -111,7 +100,12 @@ export function redactUrlsInText(
   if (patterns.length === 0) {
     return text
   }
-  return replaceUrlsInText(text, (url) => redactTextUrl(url, patterns, baseUrl), stackTrace)
+  return replaceUrlsInText(
+    text,
+    (url) => stripQueryAndFragment(url, baseUrl),
+    stackTrace,
+    (url) => matchesUrlPatterns(url, patterns)
+  )
 }
 
 /** Apply `redact` to each image candidate URL in a `srcset` value, keeping the descriptors. */
