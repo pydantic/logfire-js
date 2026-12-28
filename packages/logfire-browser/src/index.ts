@@ -89,7 +89,7 @@ import {
   settleProviderCleanup,
 } from './providerLifecycle'
 import { assertBrowserReplayUrl, createTelemetryUrlPatterns, isBrowserReplayUrlValid } from './telemetryUrls'
-import { collapseUserInteractionSpans } from './userInteraction'
+import { collapseUserInteractionSpans, createUserInteractionInstrumentation, USER_INTERACTION_INSTRUMENTATION } from './userInteraction'
 import { startBrowserFrustration } from './browserFrustration'
 import { resolveBrowserFrustrationOptions } from './interactionFrustration'
 export type { BrowserFrustrationOptions } from './interactionFrustration'
@@ -653,7 +653,14 @@ function startBrowserInstrumentations(options: {
   if (autoInstrumentationsConfig !== undefined) {
     let instrumentations: Instrumentation[] = []
     try {
-      instrumentations = getWebAutoInstrumentations(autoInstrumentationsConfig)
+      instrumentations = getWebAutoInstrumentations({
+        ...autoInstrumentationsConfig,
+        [USER_INTERACTION_INSTRUMENTATION]: { enabled: false },
+      })
+      const interaction = createUserInteractionInstrumentation(autoInstrumentationsConfig[USER_INTERACTION_INSTRUMENTATION])
+      if (interaction !== undefined) {
+        instrumentations.push(interaction)
+      }
       collapseUserInteractionSpans(instrumentations)
       unregisterAutoInstrumentations = registerInstrumentations({
         instrumentations,

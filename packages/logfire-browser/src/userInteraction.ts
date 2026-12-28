@@ -3,14 +3,51 @@ import type { Span } from '@opentelemetry/api'
 import { diag, trace } from '@opentelemetry/api'
 
 import type { Instrumentation } from '@opentelemetry/instrumentation'
+import { UserInteractionInstrumentation } from '@opentelemetry/instrumentation-user-interaction'
+import type { UserInteractionInstrumentationConfig } from '@opentelemetry/instrumentation-user-interaction'
 
-const USER_INTERACTION_INSTRUMENTATION = '@opentelemetry/instrumentation-user-interaction'
+export const USER_INTERACTION_INSTRUMENTATION = '@opentelemetry/instrumentation-user-interaction'
 
 type CreateSpan = (element: unknown, eventName: string, parentSpan?: Span) => Span | undefined
 
 interface UserInteractionInternals {
   _createSpan?: CreateSpan
   _isEnabled?: boolean
+  _patchHistoryApi?: () => void
+}
+
+export function createUserInteractionInstrumentation(config?: UserInteractionInstrumentationConfig): Instrumentation | undefined {
+  if (config?.enabled === false) {
+    return undefined
+  }
+  // OpenTelemetry wraps add before remove. If only add succeeds, the application
+  // cannot detach its listeners because the browser registered different callbacks.
+  if (!isZoneAvailable() && typeof EventTarget !== 'undefined') {
+    for (const method of ['addEventListener', 'removeEventListener']) {
+      if (Object.getOwnPropertyDescriptor(EventTarget.prototype, method)?.configurable === false) {
+        diag.warn(`logfire-browser: cannot wrap ${method}; skipping interaction tracing`)
+        return undefined
+      }
+    }
+  }
+
+  // With enabled: true the base constructor patches EventTarget before the listener maps
+  // exist. Defer enable() to registerInstrumentations so a failed patch cannot strand
+  // every listener on a partially constructed instance.
+  const instrumentation = new UserInteractionInstrumentation({ ...config, enabled: false })
+  const internals = instrumentation as unknown as UserInteractionInternals
+  const patchHistory = internals._patchHistoryApi
+  if (typeof patchHistory === 'function') {
+    internals._patchHistoryApi = () => {
+      try {
+        patchHistory.call(instrumentation)
+      } catch (error) {
+        // History only adds the navigation destination to an interaction.
+        diag.warn('logfire-browser: could not instrument the History API', error)
+      }
+    }
+  }
+  return instrumentation
 }
 
 /**
