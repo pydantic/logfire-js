@@ -89,8 +89,12 @@ Video and audio sources, `<object>`, and `<embed>` are not covered, so their
 URLs are recorded and load in playback; use `blockSelector` for them. Set `maskAllImages: false` to record image URLs while text stays
 masked.
 
+Replay clears `srcdoc` and `ping` in snapshots and later DOM updates, even
+when text masking and URL redaction are off. Embedded HTML can contain a
+second copy of private text, and playback does not need link tracking URLs.
+
 Input masking also covers hidden inputs. Text masking also covers the
-text-bearing attributes `title`, `alt`, `aria-label`, `placeholder`, and
+text-bearing attributes `title`, `alt`, `content`, `aria-label`, `placeholder`, and
 similar, button labels set through `value`, and `data-*` attributes. UI state
 and theme attributes such as `data-state`, `data-orientation`, and `data-theme`,
 and `data-*` values that are empty, `true`, or `false`, are kept so that open

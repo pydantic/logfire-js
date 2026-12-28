@@ -710,6 +710,25 @@ describe('startRecording', () => {
     expect(emitted).toEqual([event])
   })
 
+  it('clears embedded HTML and ping URLs and masks metadata in snapshots and mutations', () => {
+    const emitted: RrwebEvent[] = []
+    startRecordingForTest({ emit: (event) => emitted.push(event), maskAllText: true, redactUrlPatterns: [/.+/u] })
+    const attributes = { srcdoc: '<p>private</p>', ping: '/one?code=private /two#private', content: 'private' }
+    const clean = { srcdoc: '', ping: '', content: '*******' }
+    const snapshot = { type: EventType.FullSnapshot, data: { node: { attributes } }, timestamp: 5 }
+    const mutation = {
+      type: EventType.IncrementalSnapshot,
+      data: { source: IncrementalSource.Mutation, attributes: [{ id: 1, attributes }] },
+      timestamp: 6,
+    }
+    emitFromRrweb(snapshot)
+    emitFromRrweb(mutation)
+    expect(emitted).toEqual([
+      { ...snapshot, data: { node: { attributes: clean } } },
+      { ...mutation, data: { ...mutation.data, attributes: [{ id: 1, attributes: clean }] } },
+    ])
+  })
+
   it('sanitizes matching URL attributes in rrweb metadata and DOM snapshots without mutating input', () => {
     const emitted: RrwebEvent[] = []
     startRecordingForTest({ emit: (event) => emitted.push(event), redactUrlPatterns: [/.+/u] })

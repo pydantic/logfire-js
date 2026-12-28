@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta id="private-meta" name="app-user" content="metadata-secret" />
     <title>Logfire privacy defaults acceptance</title>
     <style>
       /* The fixture image does not decode, and a broken image with alt text ignores its size attributes. */
@@ -37,6 +38,8 @@
   </head>
   <body>
     <main>
+      <iframe hidden id="private-frame" srcdoc="<p>frame-secret</p>"></iframe>
+      <a hidden id="private-link" ping="/track?code=ping-secret"></a>
       <h1 id="initial-text">initial-visible-secret</h1>
       <p id="mutated-text">before mutation</p>
       <input id="private-input" value="input-value-secret" data-query-bearing="?attribute_secret=visible" />

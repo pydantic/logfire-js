@@ -119,6 +119,19 @@ describe('sameDocumentFragment', () => {
 })
 
 describe('redactUrlsInText', () => {
+  it('protects inline script payloads and relative frame URLs while respecting capture settings', () => {
+    const stack = '    at data:text/javascript,throw Error("value"):1:2\nfn@/app.js?code=private#part:3:4'
+    expect(redactUrlsInText(stack, [/.+/u], baseUrl, { stackTrace: true })).toBe('    at data::1:2\nfn@https://app.example.test/app.js:3:4')
+    expect(redactUrlsInText(stack, [], baseUrl, { stackTrace: true })).toBe(stack)
+  })
+
+  it('redacts absolute URLs after a path prefix even when only the absolute URL matches', () => {
+    const stack = 'Error: /proxy/https://user:pass@cdn.test/app.js\n    at run (proxy/https://user:pass@cdn.test/app.js?code=private:2:3)'
+    expect(redactUrlsInText(stack, [/^https:/u], baseUrl, { stackTrace: true })).toBe(
+      'Error: /proxy/https://cdn.test/app.js\n    at run (proxy/https://cdn.test/app.js:2:3)'
+    )
+  })
+
   it('redacts matching URLs inside stack frames and keeps line and column numbers', () => {
     const stack = [
       'Error: boom',

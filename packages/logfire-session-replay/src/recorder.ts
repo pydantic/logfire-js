@@ -30,6 +30,7 @@ const TEXT_ATTRIBUTE_NAMES = new Set([
   'aria-placeholder',
   'aria-roledescription',
   'aria-valuetext',
+  'content',
   'label',
   'placeholder',
   'title',
@@ -536,6 +537,10 @@ function sanitizeAttribute(name: string, value: unknown, options: SanitizeOption
   }
   if (typeof value !== 'string') {
     return value
+  }
+  // Nested HTML bypasses rrweb's text and input masks. Ping endpoints have no playback role.
+  if (name === 'srcdoc' || name === 'ping') {
+    return ''
   }
   if (ELEMENT_REFERENCE_ATTRIBUTE_NAMES.has(name)) {
     const reference = keptElementReference(value, options)

@@ -342,7 +342,7 @@ export interface FrontendConfigOptions extends Omit<
   /** Additional trace exporter options. The frontend application owns the transport. */
   traceExporterConfig?: Omit<TraceExporterConfig, 'url' | 'headers'>
   /**
-   * Include query strings and fragments in standard URL attributes emitted by instrumentations.
+   * Include query strings and fragments in standard URL attributes, errors, and status messages.
    * Defaults to false. Enabling this can capture sensitive tokens in page and request URLs.
    * RUM page attributes and replay URLs have their own capture options.
    */

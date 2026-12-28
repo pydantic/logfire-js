@@ -103,6 +103,9 @@ async function run(): Promise<void> {
     throw new Error('missing attribute targets')
   }
   hiddenInput.value = 'hidden-event-secret'
+  document.getElementById('private-meta')?.setAttribute('content', 'metadata-mutation-secret')
+  document.getElementById('private-frame')?.setAttribute('srcdoc', '<p>frame-mutation-secret</p>')
+  document.getElementById('private-link')?.setAttribute('ping', '/track?code=ping-mutation-secret')
   image.setAttribute('title', 'title-mutation-secret')
   image.style.backgroundImage = "url('/api/image?mutation_style_secret=visible')"
   image.setAttribute('src', '/api/image?mutation_src_secret=visible')
