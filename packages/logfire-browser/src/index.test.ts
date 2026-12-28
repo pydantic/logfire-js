@@ -310,6 +310,17 @@ vi.mock('@opentelemetry/instrumentation', () => ({
   },
 }))
 
+vi.mock('@opentelemetry/instrumentation-user-interaction', () => ({
+  UserInteractionInstrumentation: class {
+    constructor(config: unknown) {
+      mocks.autoInstrumentations.push(this)
+      this.config = config
+    }
+    config: unknown
+    disable = vi.fn<() => void>()
+  },
+}))
+
 vi.mock('@opentelemetry/auto-instrumentations-web', () => ({
   getWebAutoInstrumentations: (config: unknown) => mocks.getWebAutoInstrumentations(config),
 }))
@@ -1587,6 +1598,8 @@ describe('browser span processors', () => {
     expect(mocks.autoInstrumentationConfigs).toHaveLength(1)
     const autoConfig = mocks.autoInstrumentationConfigs[0] as Record<string, { enabled?: boolean; ignoreUrls?: (string | RegExp)[] }>
     expect(autoConfig['@opentelemetry/instrumentation-fetch']?.enabled).toBe(true)
+    expect(autoConfig['@opentelemetry/instrumentation-user-interaction']).toEqual({ enabled: false })
+    expect(mocks.autoInstrumentations[1]).toMatchObject({ config: { enabled: false } })
     expect(
       autoConfig['@opentelemetry/instrumentation-fetch']?.ignoreUrls?.some(
         (url) => url instanceof RegExp && url.test('http://localhost:8989/client-traces')
@@ -1842,6 +1855,15 @@ describe('browser span processors', () => {
     expect(diagError.mock.calls).toEqual([['logfire-browser: failed to start browser auto-instrumentations', registrationError]])
     await expect(cleanup()).resolves.toBeUndefined()
     cleanup = undefined
+  })
+
+  it('does not register the separate click instrumentation when disabled', () => {
+    cleanup = configure({
+      autoInstrumentations: { '@opentelemetry/instrumentation-user-interaction': { enabled: false } },
+      traceUrl: '/client-traces',
+    })
+    expect(mocks.autoInstrumentations).toHaveLength(1)
+    expect(mocks.autoInstrumentations[0]).toMatchObject({ name: 'auto-instrumentation' })
   })
 
   it('does not load first-class browser auto-instrumentations when disabled', () => {

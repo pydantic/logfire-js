@@ -92,3 +92,72 @@ function spansFrom(receipts: Receipt[]): Span[] {
       return (payload.resourceSpans ?? []).flatMap(({ scopeSpans }) => (scopeSpans ?? []).flatMap(({ spans }) => spans ?? []))
     })
 }
+
+test('the default setup still traces clicks when the page locks History', async ({ page, request }) => {
+  expect((await request.post(`${origin}/receipts/reset`)).ok()).toBe(true)
+  await page.addInitScript(() => {
+    Object.defineProperty(history, 'pushState', { configurable: false, value: history.pushState.bind(history), writable: true })
+  })
+  const errors: string[] = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  await page.goto(`${origin}/docs/start.html`)
+  expect(errors).toEqual([])
+  await expect(page.locator('#status')).toHaveText('ready')
+
+  const calls = await page.evaluate(async () => {
+    const button = document.createElement('button')
+    button.id = 'action'
+    document.body.append(button)
+    const seen: string[] = []
+    const listener = (event: Event) => {
+      seen.push(event.currentTarget === document ? 'document' : button.id)
+    }
+    document.addEventListener('click', listener, true)
+    button.addEventListener('click', listener, true)
+    button.addEventListener('click', listener)
+    button.click()
+    document.removeEventListener('click', listener)
+    document.removeEventListener('click', listener, true)
+    button.removeEventListener('click', listener)
+    button.removeEventListener('click', listener, { capture: true })
+    button.id = 'after-removal'
+    button.click()
+    history.pushState({}, '', '/next')
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0)
+    })
+    return seen
+  })
+  expect(calls).toEqual(['document', 'action', 'action'])
+  await page.locator('#finish').click()
+  await expect(page.locator('#status')).toHaveText('complete')
+  expect(errors).toEqual([])
+  const { receipts } = (await (await request.get(`${origin}/receipts`)).json()) as { receipts: Receipt[] }
+  const clicks = spansFrom(receipts).filter(({ name }) => name === 'click')
+  expect(
+    clicks.filter(({ attributes }) =>
+      (attributes ?? []).some(({ key, value }) => key === 'target_xpath' && value.stringValue === '//*[@id="action"]')
+    )
+  ).toHaveLength(1)
+})
+
+test('listeners remain removable when the browser locks removeEventListener', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(EventTarget.prototype, 'removeEventListener', { configurable: false })
+  })
+  await page.goto(`${origin}/docs/start.html`)
+  await expect(page.locator('#status')).toHaveText('ready')
+
+  const calls = await page.evaluate(() => {
+    let count = 0
+    const listener = () => {
+      count++
+    }
+    document.addEventListener('change', listener)
+    document.dispatchEvent(new Event('change'))
+    document.removeEventListener('change', listener)
+    document.dispatchEvent(new Event('change'))
+    return count
+  })
+  expect(calls).toBe(1)
+})

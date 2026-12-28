@@ -28,7 +28,7 @@ import {
 import { debugIdsAttributeForStack } from './debugIds'
 import { canonicalizeError, computeFingerprint } from './fingerprint'
 import { logfireFormatWithExtras, truncateString } from './formatter'
-import { isErrorObject } from './isErrorObject'
+import { isDomException, isErrorObject } from './isErrorObject'
 import { Level } from './levels'
 import type { LogFireLevel } from './levels'
 import { configureLogfireApi, logfireApiConfig, resolveBaseUrl, resolveSendToLogfire, serializeAttributes } from './logfireApiConfig'
@@ -854,19 +854,26 @@ function getSafeErrorStack(error: Error): string | undefined {
 }
 
 function recordExceptionSafely(span: Span, value: Exception, error: unknown): void {
-  try {
-    span.recordException(value)
-  } catch {
-    if (isErrorObject(error)) {
-      const code = getErrorCode(error)
-      const stack = getSafeErrorStack(error)
-      span.recordException({
-        ...(code !== undefined ? { code } : {}),
-        message: getSafeErrorMessage(error),
-        name: getSafeErrorName(error),
-        ...(stack !== undefined ? { stack } : {}),
-      })
+  // OpenTelemetry prefers a truthy code over the name. Omit the legacy DOM code
+  // even when a throwing getter forced normalization to fall back to the original error.
+  const domException = typeof value !== 'string' && isDomException(error)
+  if (!domException) {
+    try {
+      span.recordException(value)
+      return
+    } catch {
+      // Retry with safe getters when OpenTelemetry cannot read the original error.
     }
+  }
+  if (isErrorObject(error)) {
+    const code = domException ? undefined : getErrorCode(error)
+    const stack = domException && value !== error ? value.stack : getSafeErrorStack(error)
+    span.recordException({
+      ...(code !== undefined ? { code } : {}),
+      message: getSafeErrorMessage(error),
+      name: getSafeErrorName(error),
+      ...(stack !== undefined ? { stack } : {}),
+    })
   }
 }
 

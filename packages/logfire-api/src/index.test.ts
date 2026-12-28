@@ -1309,6 +1309,72 @@ describe('reportError', () => {
     expect(spanMock.end).toHaveBeenCalledOnce()
   })
 
+  test.each([
+    ['InvalidStateError', 11],
+    ['NotFoundError', 8],
+    ['NotAllowedError', 0],
+  ] as const)('reports %s by name without changing the DOMException', (name, code) => {
+    const error = new DOMException('operation failed', name)
+    const stack = `${name}: operation failed\n    at handler (app.ts:8:1)`
+    error.stack = stack
+    Object.freeze(error)
+
+    reportError('Caught error', error)
+
+    expect(spanMock.recordException.mock.calls).toEqual([[{ name, message: 'operation failed', stack }]])
+    expect(error.code).toBe(code)
+    expect(getStartSpanAttributes()[ATTR_EXCEPTION_STACKTRACE]).toBe(stack)
+  })
+
+  test.each(['message', 'cause'])('keeps the DOMException name when the %s getter throws', (key) => {
+    const error = new DOMException('operation failed', 'NotFoundError')
+    const stack = 'NotFoundError: operation failed\n    at handler (app.ts:8:1)'
+    error.stack = stack
+    Object.defineProperty(error, key, {
+      get() {
+        throw new Error('inaccessible')
+      },
+    })
+
+    reportError('Caught error', error)
+
+    expect(spanMock.recordException).toHaveBeenCalledExactlyOnceWith({
+      name: 'NotFoundError',
+      message: key === 'message' ? 'Unknown error' : 'operation failed',
+      stack,
+    })
+    expect(spanMock.end).toHaveBeenCalledOnce()
+  })
+
+  test('keeps ordinary numeric error codes for OpenTelemetry', () => {
+    const error = Object.assign(new Error('operation failed'), { code: 11 })
+    reportError('Caught error', error)
+    expect(spanMock.recordException.mock.calls[0]?.[0]).toBe(error)
+  })
+
+  test('keeps the DOMException name and cause stack when a span callback throws', () => {
+    const cause = new Error('not ready')
+    cause.stack = 'Error: not ready'
+    const error = Object.assign(new DOMException('operation failed', 'InvalidStateError'), { cause })
+    error.stack = 'InvalidStateError: operation failed'
+    expect(() =>
+      span('work', {
+        callback: () => {
+          throw error
+        },
+      })
+    ).toThrow(error)
+    expect(spanMock.recordException.mock.calls).toEqual([
+      [
+        {
+          name: error.name,
+          message: error.message,
+          stack: `${error.stack}\nCaused by: ${cause.stack}`,
+        },
+      ],
+    ])
+  })
+
   test('preserves legacy attributes argument and error behavior', () => {
     const error = new Error('legacy')
 

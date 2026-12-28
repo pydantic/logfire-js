@@ -31,6 +31,11 @@ listeners. Every listener runs in that span's context. Spans and requests starte
 by a listener are its children. The span ends when the last listener returns or
 throws, so tail sampling sees every listener's work.
 
+If a browser prevents the SDK from wrapping History methods, listeners and
+click tracing still work. Click messages can omit the navigation destination.
+Without Zone.js, the SDK skips interaction tracing if the browser locks either
+event listener method so applications can still remove their listeners.
+
 A user interaction instrumentation passed through `instrumentations` keeps the
 upstream behavior of one span for each listener.
 
