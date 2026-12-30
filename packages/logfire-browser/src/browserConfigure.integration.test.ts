@@ -211,7 +211,11 @@ describe('public browser configure startup ordering', () => {
     }
   })
 
-  it.each(['handled', 'uncaught'] as const)('promotes an error-buffered replay once for a %s error', async (kind) => {
+  it.each([
+    { kind: 'handled', scrub: true },
+    { kind: 'uncaught', scrub: true },
+    { kind: 'handled', scrub: false },
+  ])('promotes an error-buffered replay once for a $kind error (scrubbing $scrub)', async ({ kind, scrub }) => {
     const replayFetch = vi.fn<typeof fetch>(async () => Promise.resolve(new Response(null, { status: 202 })))
     let replayRuntime: ReturnType<typeof startSessionReplay> | undefined
     const replayModule = {
@@ -221,6 +225,7 @@ describe('public browser configure startup ordering', () => {
       },
     }
     const cleanup = configure({
+      scrubbing: scrub ? { extraPatterns: ['orderRef'] } : false,
       sessionReplay: {
         captureConsole: false,
         captureNavigation: false,
@@ -240,7 +245,8 @@ describe('public browser configure startup ordering', () => {
     try {
       await waitUntil(() => replayRuntime !== undefined)
       expect(replayRuntime?.mode).toBe('buffer')
-      const error = new Error(kind)
+      const error = new Error(`${kind} ${scrub ? 'orderRef' : 'password'}=fixtureId`)
+      error.stack = `Error: ${error.message}\n    at load (/app.js?code=fixtureCode:1:2)`
       if (kind === 'handled') {
         reportError('Handled error', error)
       } else {
@@ -258,7 +264,11 @@ describe('public browser configure startup ordering', () => {
     // Shutdown uploads the promoted buffer.
     const events = replayFetch.mock.calls.flatMap(([, init]) => decodeReplayEvents(init?.body))
     const errorEvents = events.filter((event) => event.type === 5 && event.data?.tag === CustomTag.Error)
-    expect(errorEvents.map((event) => event.data?.payload?.message)).toEqual([kind])
+    expect(errorEvents.map((event) => event.data?.payload?.message)).toEqual([
+      scrub ? "[Scrubbed due to 'orderRef']" : 'handled password=fixtureId',
+    ])
+    expect(JSON.stringify(events).includes('fixtureId')).toBe(!scrub)
+    expect(JSON.stringify(events)).not.toContain('fixtureCode')
   })
 
   it('promotes an error-buffered replay for an error reported before replay started', async () => {

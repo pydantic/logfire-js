@@ -3,10 +3,10 @@
  */
 import { setTimeout as delay } from 'node:timers/promises'
 import { gunzipSync, strFromU8 } from 'fflate'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 
 import { startSessionReplay } from './index'
-import { EventType, IncrementalSource } from './types'
+import { CustomTag, EventType, IncrementalSource } from './types'
 import type { ChunkEnvelope, SessionReplayConfig } from './types'
 
 afterEach(() => {
@@ -78,4 +78,89 @@ it('keeps form values when input masking is disabled', async () => {
   )
   expect(body).toContain('"value":"visible"')
   expect(body).toContain('"value":"updated"')
+})
+
+it('scrubs automatic errors, rejections and opt-in console arguments before upload', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  try {
+    const { body, events } = await recordUpload(
+      () => {
+        const error = new Error('password=fixtureA')
+        error.stack = 'Error: password=fixtureA\n    at run (/auth.js?q="fixtureB":2:3)'
+        window.dispatchEvent(new ErrorEvent('error', { error, message: error.message, filename: '/app.js?q=fixtureC' }))
+        window.dispatchEvent(Object.assign(new Event('unhandledrejection'), { reason: { password: 'fixtureD' } }))
+        window.dispatchEvent(Object.assign(new Event('unhandledrejection'), { reason: 'api_key=fixtureE' }))
+        window.dispatchEvent(
+          Object.assign(new Event('unhandledrejection'), {
+            reason: { message: 'password=fixtureI', stack: 'Error: cookie=fixtureJ', extra: 'fixtureK' },
+          })
+        )
+        console.warn('cookie=fixtureF', { password: 'fixtureG' }, 'GET checkout?code=<fixtureH>', 'ok')
+      },
+      { captureConsole: true }
+    )
+    expect(body).not.toContain('fixture')
+    expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual([
+      {
+        tag: CustomTag.Error,
+        payload: {
+          message: "[Scrubbed due to 'password']",
+          stack: "[Scrubbed due to 'password']\n    at run (http://localhost:3000/auth.js:2:3)",
+          source: 'http://localhost:3000/app.js',
+        },
+      },
+      { tag: CustomTag.Error, payload: { message: '[object Object]' } },
+      { tag: CustomTag.Error, payload: { message: "[Scrubbed due to 'api_key']" } },
+      {
+        tag: CustomTag.Error,
+        payload: { message: "[Scrubbed due to 'password']", stack: "[Scrubbed due to 'cookie']" },
+      },
+      {
+        tag: CustomTag.Console,
+        payload: {
+          level: 'warn',
+          args: [
+            "[Scrubbed due to 'cookie']",
+            JSON.stringify({ password: "[Scrubbed due to 'password']" }),
+            'GET http://localhost:3000/checkout',
+            'ok',
+          ],
+        },
+      },
+    ])
+  } finally {
+    warn.mockRestore()
+  }
+})
+
+it('scrubs reported errors even with URL redaction disabled', async () => {
+  const { events, body } = await recordUpload(
+    (replay) => {
+      replay.captureError('password=fixtureValue')
+      replay.captureError('GET /items?page=2')
+    },
+    { redactUrlPatterns: [] }
+  )
+  expect(body).not.toContain('fixtureValue')
+  expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual([
+    { tag: CustomTag.Error, payload: { message: "[Scrubbed due to 'password']" } },
+    { tag: CustomTag.Error, payload: { message: 'GET /items?page=2' } },
+  ])
+})
+
+it('withholds text when the configured scrubber throws', async () => {
+  const { events, body } = await recordUpload(
+    (replay) => {
+      replay.captureError('fixtureValue')
+    },
+    {
+      scrubber: {
+        scrubValue() {
+          throw new Error('unavailable')
+        },
+      },
+    }
+  )
+  expect(body).not.toContain('fixtureValue')
+  expect(events.map((event) => event.data)).toContainEqual({ tag: CustomTag.Error, payload: { message: '[Scrubbed]' } })
 })

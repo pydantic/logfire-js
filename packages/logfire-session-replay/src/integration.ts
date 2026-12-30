@@ -11,6 +11,7 @@ export type SessionReplayIntegrationOptions = Omit<
   | 'now'
   | 'random'
   | 'replayUrl'
+  | 'scrubber'
   | 'sessionIdleTimeoutMs'
   | 'token'
 >

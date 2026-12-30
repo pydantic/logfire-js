@@ -71,6 +71,11 @@ limited to 1,024 and 8,192 characters. Network and navigation capture remain
 enabled. These replay-package defaults are inherited when browser options are
 omitted.
 
+Replay applies the browser SDK's `scrubbing` settings to error messages, stack
+messages, and console arguments after URL redaction. Stack frames retain file
+paths and locations. Setting `scrubbing: false` disables sensitive-data
+scrubbing for both spans and replay. URL redaction is independent.
+
 `maskAllInputs` masks radio, checkbox, hidden input, and option values even when
 text masking is off. Radio buttons and checkboxes keep their checked state.
 
@@ -116,8 +121,7 @@ Use `transformUrl` to rewrite each page, navigation, network, and DOM attribute
 URL after the built-in redaction. By default, replay resolves relative fetch
 and XMLHttpRequest URLs against the document base URL (including any
 `<base href>`) before calling `transformUrl`. Replay search shows the rewritten
-URLs. URLs inside error messages, stacks, and console arguments keep the
-built-in redaction only.
+URLs. `transformUrl` does not run on URLs inside error messages, stacks, or console arguments.
 
 ```ts
 const cleanup = logfire.configureFrontend({

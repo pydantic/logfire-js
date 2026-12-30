@@ -919,6 +919,7 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
     tracerProvider,
   })
 
+  const replayScrubber = logfireApiConfig.scrubber
   let readySessionReplay: BrowserSessionReplayControl | undefined
   // Errors reported while replay loads, forwarded once it starts so that a startup error still
   // promotes an error-sampled replay. Undefined before replay starts loading, once it has settled,
@@ -948,6 +949,7 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
     pendingReplayErrors = []
     sessionReplayStartupPromise = startBrowserSessionReplay(sessionReplayOptions, browserSessionManager, browserSessionReplayState, {
       capturesGlobalErrors,
+      scrubber: replayScrubber,
       // A stop() while the package loads, such as withdrawn consent, must not attach the recorder.
       isStopped: () => replayStopped,
       metricUrl: browserMetricsOptions?.metricUrl,

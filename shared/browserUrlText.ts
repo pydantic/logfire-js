@@ -1,7 +1,8 @@
-// Queries can contain apostrophes and parentheses. Data URLs can contain spaces and quotes,
-// so discard the rest of that line when redacting their payload. Match relative paths in
-// one pass so a custom pattern can match the entire URL before we split its path.
-const TEXT_URL_PATTERN = /\bdata:[^\s,:]*,.*|(?:https?:\/\/|(^|[\s("'@])(?:[\w.-]*\/|[\w.-]+\.[\w-]+(?=[?#])))[^\s"<>`]*/giu
+// Once a query or fragment starts, quotes, backticks and angle brackets can be part of
+// the value. Include quoted parameter values with spaces and the rest of the URL token.
+// Data URLs can contain spaces too, so discard the rest of that line.
+const TEXT_URL_PATTERN =
+  /\bdata:[^\s,:]*,.*|(?:https?:\/\/|(^|[[\s("'@=:<`,])(?:[\w.-]*\/|[\w.-]+(?=[?#]\S)|(?=\?[\w.-]+=|#\/)))[^\s"<>`?#]*(?:[?#](?:="[^"]*"|=<[^<>]*>|=`[^`]*`|\S)*)?/giu
 const EMBEDDED_URL_BOUNDARY = /(?=https?:\/\/)/iu
 const LOCATION_SUFFIX_PATTERN = /:\d+:\d+\)?$/u
 // Firefox and Safari put @ immediately before the frame URL. V8 starts the line with at.

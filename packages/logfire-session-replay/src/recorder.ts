@@ -1,5 +1,6 @@
 import { record } from '@rrweb/record'
 
+import { LogfireAttributeScrubber } from '../../logfire-api/src/AttributeScrubber'
 import { findCssReplacements, maskCssDeclarationValue, maskCssImageUrls, mayHoldCssImageUrl } from './cssImageUrls'
 import type { CssReplacement } from './cssImageUrls'
 import {
@@ -16,7 +17,7 @@ import {
 import type { UrlTransform } from './privacy'
 import { markSdkInternalError } from './sdkInternalError'
 import { CustomTag, EventType, IncrementalSource } from './types'
-import type { RrwebEvent } from './types'
+import type { RrwebEvent, SessionReplayConfig } from './types'
 
 // rrweb stores an iframe `src` as `rr_src` when it does not record the frame's document.
 const URL_ATTRIBUTE_NAMES = new Set(['action', 'background', 'cite', 'data', 'formaction', 'href', 'poster', 'rr_src', 'src', 'xlink:href'])
@@ -142,12 +143,14 @@ export interface RecorderOptions {
   maskTextSelector?: string
   blockSelector?: string
   checkoutEveryNms?: number
+  scrubber?: SessionReplayConfig['scrubber']
   redactUrlPatterns: RegExp[]
   transformUrl?: UrlTransform | undefined
   onError?: ((error: unknown) => void) | undefined
 }
 
 interface SanitizeOptions {
+  scrubber: NonNullable<SessionReplayConfig['scrubber']>
   maskInputs: boolean
   maskTextAttributes: boolean
   maskImages: boolean
@@ -187,6 +190,7 @@ export function startRecording(options: RecorderOptions): RecorderHandle {
     options.beforeUserActivity?.()
   }
   const sanitizeOptions: SanitizeOptions = {
+    scrubber: options.scrubber ?? new LogfireAttributeScrubber(),
     maskInputs: options.maskAllInputs,
     maskTextAttributes: options.maskAllText,
     maskImages: options.maskAllImages ?? false,
@@ -384,7 +388,7 @@ function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): Rrw
 
   const data = event.data as Record<string, unknown>
   if (event.type === EventType.Custom) {
-    return sanitizeCustomEvent(event, data, options.patterns)
+    return sanitizeCustomEvent(event, data, options)
   }
   if (event.type === EventType.Meta) {
     if (typeof data['href'] !== 'string') {
@@ -420,31 +424,40 @@ function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): Rrw
 // Network and navigation payloads are redacted where they are captured. Error and console payloads
 // carry URLs inside free text (messages, stacks, arguments), so they are redacted here, where every
 // custom event passes.
-function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unknown>, patterns: RegExp[]): RrwebEvent {
+function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unknown>, { patterns, scrubber }: SanitizeOptions): RrwebEvent {
   const payload = data['payload']
   if (typeof payload !== 'object' || payload === null) {
     return event
   }
   const fields = payload as Record<string, unknown>
   const baseUrl = window.location.href
+  const clean = (key: string, text: string): string => {
+    const redacted = redactUrlsInText(text, patterns, baseUrl, { stackTrace: key === 'exception.stacktrace' })
+    try {
+      // The span scrubber recognizes stack frames by attribute key. Never send its match notes.
+      const [attributes] = scrubber.scrubValue([], { [key]: redacted })
+      const value = attributes[key]
+      return typeof value === 'string' ? value : '[Scrubbed]'
+    } catch {
+      return '[Scrubbed]'
+    }
+  }
   let sanitized: Record<string, unknown>
   if (data['tag'] === CustomTag.Error) {
     sanitized = { ...fields }
     if (typeof fields['message'] === 'string') {
-      sanitized['message'] = boundText(fields['message'], MAX_ERROR_MESSAGE_LENGTH, (text) => redactUrlsInText(text, patterns, baseUrl))
+      sanitized['message'] = boundText(fields['message'], MAX_ERROR_MESSAGE_LENGTH, (text) => clean('exception.message', text))
     }
     if (typeof fields['source'] === 'string') {
       sanitized['source'] = redactUrl(fields['source'], patterns, baseUrl)
     }
     if (typeof fields['stack'] === 'string') {
-      sanitized['stack'] = boundText(fields['stack'], MAX_ERROR_STACK_LENGTH, (text) =>
-        redactUrlsInText(text, patterns, baseUrl, { stackTrace: true })
-      )
+      sanitized['stack'] = boundText(fields['stack'], MAX_ERROR_STACK_LENGTH, (text) => clean('exception.stacktrace', text))
     }
   } else if (data['tag'] === CustomTag.Console && Array.isArray(fields['args'])) {
     sanitized = {
       ...fields,
-      args: fields['args'].map((arg: unknown) => (typeof arg === 'string' ? redactUrlsInText(arg, patterns, baseUrl) : arg)),
+      args: fields['args'].map((arg: unknown) => (typeof arg === 'string' ? clean('console.args', arg) : arg)),
     }
   } else {
     return event

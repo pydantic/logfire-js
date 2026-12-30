@@ -192,10 +192,11 @@ if (scenario === 'default') {
   for (const secret of [...urlSecrets, ...textAttributeSecrets]) {
     assert(serializedEvents.includes(secret), `${secret} opt-in marker missing`)
   }
-  assertEqual(
-    'console opt-in marker count',
-    consoleEvents.filter((event) => JSON.stringify(event.data.payload).includes('privacy-console-secret')).length,
-    1
+  assert(!serializedEvents.includes('privacy-console-secret'), 'console argument was not scrubbed')
+  assertDeepEqual(
+    'opt-in console arguments',
+    consoleEvents.map((event) => event.data.payload.args),
+    [["[Scrubbed due to 'secret']", JSON.stringify({ scenario })]]
   )
   assertDeepEqual('raw initial rendered text', initialText, ['initial-visible-secret'])
   assert(mutationText.includes('mutated-visible-secret'), 'mutated rendered text opt-in marker missing')

@@ -1,6 +1,7 @@
 import { diag } from '@opentelemetry/api'
 import { ATTRIBUTES_SDK_INTERNAL_KEY, markSdkInternalError, warning } from 'logfire'
 
+import type { BaseScrubber } from 'logfire'
 import type { BrowserSessionManager, BrowserUser } from './browserSession'
 import type { BrowserMetricsOptions } from './browserMetrics'
 import { assertBrowserReplayUrl, createTelemetryUrlPatterns } from './telemetryUrls'
@@ -70,6 +71,7 @@ export interface BrowserSessionReplayPackageConfig {
   captureNavigation?: boolean
   captureGlobalErrors?: boolean
   ignoreUrlPatterns?: RegExp[]
+  scrubber?: Pick<BaseScrubber, 'scrubValue'>
   redactUrlPatterns?: RegExp[]
   transformUrl?: (url: string) => string
   onError?: (error: unknown) => void
@@ -211,6 +213,7 @@ export class BrowserSessionReplayState {
 }
 
 interface BrowserSessionReplayTelemetryOptions {
+  scrubber?: BaseScrubber
   /** The browser SDK captures global errors and forwards them through `captureError()`. */
   capturesGlobalErrors?: boolean
   /** Whether replay was stopped while the package loaded, in which case it must not start. */
@@ -280,6 +283,9 @@ function createReplayConfig(
     replayUrl: options.replayUrl,
   }
 
+  if (telemetryOptions.scrubber !== undefined) {
+    config.scrubber = telemetryOptions.scrubber
+  }
   if (options.headers !== undefined) {
     config.headers = options.headers
   }

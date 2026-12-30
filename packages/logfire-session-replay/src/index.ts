@@ -740,6 +740,7 @@ function createActiveRuntime(options: {
       blockSelector: config.blockSelector,
       // A periodic replacement anchor must not reset a longer minimum-duration gate.
       checkoutEveryNms: mode === 'buffer' ? 120_000 : Math.max(300_000, config.minSessionDurationMs),
+      scrubber: config.scrubber,
       redactUrlPatterns: config.redactUrlPatterns,
       transformUrl: config.transformUrl,
       onError: (error) => {
@@ -937,6 +938,7 @@ function resolveConfig(config: SessionReplayConfig): ResolvedSessionReplayConfig
     captureNavigation: config.captureNavigation ?? DEFAULTS.captureNavigation,
     captureGlobalErrors: config.captureGlobalErrors ?? DEFAULTS.captureGlobalErrors,
     ignoreUrlPatterns: config.ignoreUrlPatterns ?? [],
+    scrubber: config.scrubber,
     redactUrlPatterns: config.redactUrlPatterns ?? [...DEFAULTS.redactUrlPatterns],
     transformUrl: reportUrlTransformErrors(config.transformUrl, config.onError),
     onError: config.onError,

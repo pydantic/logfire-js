@@ -123,6 +123,19 @@ describe('sameDocumentFragment', () => {
 })
 
 describe('redactUrlsInText', () => {
+  it.each([
+    ['target=/orders?q="one"&other=two', 'target=https://app.example.test/orders'],
+    ['GET checkout?code=<one>&other=two', 'GET https://app.example.test/current/checkout'],
+    ['GET checkout?code="one two"&next=three failed', 'GET https://app.example.test/current/checkout failed'],
+    ['GET ?code=one', 'GET https://app.example.test/current/page'],
+    ['GET ../orders?q=`one`#two', 'GET https://app.example.test/orders'],
+    ['GET https://example.test/x?q=a"b&next=c failed', 'GET https://example.test/x failed'],
+  ])('removes split queries and relative references from %s', (text, expected) => {
+    expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe(expected)
+    expect(redactUrlsInText(text, [/^https:\/\/other/u], baseUrl)).toBe(text)
+    expect(redactUrlsInText(text, [], baseUrl)).toBe(text)
+  })
+
   it('protects inline script payloads and relative frame URLs while respecting capture settings', () => {
     const stack = '    at data:text/javascript,throw Error("value"):1:2\nfn@/app.js?code=private#part:3:4'
     expect(redactUrlsInText(stack, [/.+/u], baseUrl, { stackTrace: true })).toBe('    at data::1:2\nfn@https://app.example.test/app.js:3:4')

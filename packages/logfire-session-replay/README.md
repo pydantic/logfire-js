@@ -323,6 +323,13 @@ only `transformUrl` is set, and not with `redactUrlPatterns: []` alone. Replay e
 URLs. Error messages and stacks in replay error events are limited to 1,024 and
 8,192 characters.
 
+After URL redaction, replay scrubs error messages, stack messages, and console
+arguments with Logfire's default sensitive-data patterns. Stack frames keep
+file paths and locations. The browser integration uses the browser SDK's
+configured scrubber, including `scrubbing: false`. Standalone callers can
+supply a Logfire attribute scrubber through `scrubber`. URL redaction and
+input masking work independently of scrubbing.
+
 `maskAllImages` defaults to the value of `maskAllText`, so images are masked by
 default. Before upload, the recorder replaces the image sources of `img`
 (`src`), `input type="image"` (`src`), SVG `<image>` and `<feImage>` (`href` and
@@ -374,8 +381,8 @@ Not covered: `<video>`, `<audio>`, and `<source>` `src`, `<object>`, and
 Paths can also carry private values, such as reset tokens or email addresses.
 Use `transformUrl` to rewrite them. It runs after `redactUrlPatterns` on page
 metadata, navigation and network URLs, and DOM URL attributes, so it also
-applies to `meta.urls`. URLs inside error messages, stacks, and console
-arguments keep the built-in redaction only. When `transformUrl` throws, the
+applies to `meta.urls`. `transformUrl` does not run on URLs inside error messages, stacks, or console
+arguments. When `transformUrl` throws, the
 URL keeps the built-in redaction and `onError` receives the error.
 
 ```ts
@@ -392,7 +399,7 @@ arguments. An explicit `redactUrlPatterns: []` restores raw captured page,
 network, and navigation URLs. `captureNetwork` and `captureNavigation` can
 disable those capture classes completely.
 
-Attribute masking applies only with `maskAllText: true`; a selective
+Text attribute masking applies only with `maskAllText: true`; a selective
 `maskTextSelector` masks text nodes only. Masking does not scrub other DOM
 attributes, stylesheet content, or arbitrary custom-event payloads. Avoid
 placing secrets there, block affected subtrees, and sanitize custom events
