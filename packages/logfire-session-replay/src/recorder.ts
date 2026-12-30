@@ -102,8 +102,9 @@ const MAX_ERROR_STACK_LENGTH = 8192
 // One inaccessible node can make rrweb throw on every mutation, so each distinct message is reported
 // once, and a page that keeps producing new messages stops being reported after this many.
 const MAX_REPORTED_RECORDER_ERRORS = 10
-// rrweb's `maskAllInputs` map, plus hidden inputs, whose values often carry tokens and ids.
+// Include hidden inputs and choice controls omitted from rrweb's default map.
 const MASK_ALL_INPUT_OPTIONS = {
+  checkbox: true,
   color: true,
   date: true,
   'datetime-local': true,
@@ -112,6 +113,7 @@ const MASK_ALL_INPUT_OPTIONS = {
   month: true,
   number: true,
   password: true,
+  radio: true,
   range: true,
   search: true,
   select: true,
@@ -146,6 +148,7 @@ export interface RecorderOptions {
 }
 
 interface SanitizeOptions {
+  maskInputs: boolean
   maskTextAttributes: boolean
   maskImages: boolean
   patterns: RegExp[]
@@ -184,6 +187,7 @@ export function startRecording(options: RecorderOptions): RecorderHandle {
     options.beforeUserActivity?.()
   }
   const sanitizeOptions: SanitizeOptions = {
+    maskInputs: options.maskAllInputs,
     maskTextAttributes: options.maskAllText,
     maskImages: options.maskAllImages ?? false,
     patterns: options.redactUrlPatterns,
@@ -391,6 +395,12 @@ function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): Rrw
     return href === data['href'] ? event : { ...event, data: { ...data, href } }
   }
 
+  // rrweb sends raw values for choice controls, including the radio it unchecks.
+  if (event.type === EventType.IncrementalSnapshot && options.maskInputs && data['source'] === IncrementalSource.Input) {
+    const text = maskText(data['text'])
+    return text === data['text'] ? event : { ...event, data: { ...data, text } }
+  }
+
   if (event.type === EventType.IncrementalSnapshot && options.maskImages && STYLESHEET_SOURCES.has(data['source'])) {
     const sanitizedData = sanitizeStylesheetData(data)
     return sanitizedData === data ? event : { ...event, data: sanitizedData }
@@ -473,7 +483,7 @@ function sanitizeSnapshotValue(value: unknown, options: SanitizeOptions): unknow
   for (const [key, item] of Object.entries(node)) {
     let next: unknown
     if (key === 'attributes' && !Array.isArray(item)) {
-      next = sanitizeAttributes(item, options, options.maskImages ? describeElement(node, item, options) : undefined)
+      next = sanitizeAttributes(item, options, node)
     } else if (options.maskImages && key === 'textContent' && node['type'] === SERIALIZED_TEXT_NODE_TYPE) {
       next = maskStyleText(item, node['id'], options)
     } else if (options.maskImages && key === 'texts' && Array.isArray(item)) {
@@ -489,13 +499,14 @@ function sanitizeSnapshotValue(value: unknown, options: SanitizeOptions): unknow
   return changed ? sanitized : value
 }
 
-function sanitizeAttributes(value: unknown, options: SanitizeOptions, element: ElementContext | undefined): unknown {
+function sanitizeAttributes(value: unknown, options: SanitizeOptions, node: Record<string, unknown>): unknown {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return value
   }
 
   const attributes = value as Record<string, unknown>
-  const masksValue =
+  const element = options.maskImages ? describeElement(node, attributes, options) : undefined
+  const masksLabel =
     options.maskTextAttributes && typeof attributes['type'] === 'string' && TEXT_VALUE_INPUT_TYPES.has(attributes['type'].toLowerCase())
   let changed = false
   let maskedImage = false
@@ -506,8 +517,12 @@ function sanitizeAttributes(value: unknown, options: SanitizeOptions, element: E
     if (element !== undefined && typeof attributeValue === 'string' && attributeValue.length > 0 && loadsImage(element, lowerName)) {
       next = IMAGE_ONLY_ATTRIBUTE_NAMES.has(lowerName) ? '' : MASKED_IMAGE_SOURCE
       maskedImage = true
-    } else if (masksValue && lowerName === 'value') {
-      next = maskText(attributeValue)
+    } else if (lowerName === 'value' && (options.maskInputs || masksLabel)) {
+      // Mutations can omit the type. If the mirror lost the node, assume it was a control.
+      const { tagName } = element ?? describeElement(node, attributes, options)
+      if (masksLabel || tagName === '' || tagName === 'input' || tagName === 'option' || tagName === 'textarea' || tagName === 'select') {
+        next = maskText(attributeValue)
+      }
     } else {
       next = sanitizeAttribute(lowerName, attributeValue, options)
     }
@@ -591,7 +606,7 @@ function isBlockedElement(element: Element, blockSelector: string | undefined): 
   )
 }
 
-function describeElement(node: Record<string, unknown>, attributes: unknown, options: SanitizeOptions): ElementContext | undefined {
+function describeElement(node: Record<string, unknown>, attributes: unknown, options: SanitizeOptions): ElementContext {
   const id = node['id']
   const findNode = (): Element | undefined => {
     const live = typeof id === 'number' ? options.findNode(id) : undefined

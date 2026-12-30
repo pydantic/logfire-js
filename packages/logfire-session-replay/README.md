@@ -287,7 +287,8 @@ second copy of private text, and playback does not need link tracking URLs.
 
 The recorder masks all rendered text and input values by default
 (`maskAllText: true`, `maskAllInputs: true`). `maskAllInputs` also masks
-hidden input values. `maskAllText` also masks the text-bearing attributes
+hidden, radio, checkbox, and option values in snapshots and updates. Checkbox and radio
+checked states remain visible. `maskAllText` also masks the text-bearing attributes
 `title`, `alt`, `content`, `aria-label`, `aria-description`, `aria-placeholder`,
 `aria-roledescription`, `aria-valuetext`, `label`, `placeholder`, the value of
 `button`, `submit`, and `reset` inputs, and `data-*` attributes. So that styled

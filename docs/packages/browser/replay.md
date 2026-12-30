@@ -71,6 +71,9 @@ limited to 1,024 and 8,192 characters. Network and navigation capture remain
 enabled. These replay-package defaults are inherited when browser options are
 omitted.
 
+`maskAllInputs` masks radio, checkbox, hidden input, and option values even when
+text masking is off. Radio buttons and checkboxes keep their checked state.
+
 Images follow text masking: with the default `maskAllText: true`, replay also
 masks images (`maskAllImages` defaults to the value of `maskAllText`). Before
 upload, it replaces the sources of `img` elements, `input type="image"`, SVG

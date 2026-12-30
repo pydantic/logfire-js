@@ -607,6 +607,7 @@ describe('startRecording', () => {
     expect(options.slimDOMOptions).toBe('all')
     expect('maskAllInputs' in options).toBe(false)
     expect(options.maskInputOptions).toEqual({
+      checkbox: true,
       color: true,
       date: true,
       'datetime-local': true,
@@ -615,6 +616,7 @@ describe('startRecording', () => {
       month: true,
       number: true,
       password: true,
+      radio: true,
       range: true,
       search: true,
       select: true,
@@ -1076,7 +1078,7 @@ describe('startRecording', () => {
 
   it('keeps text-bearing attributes when text masking is off', () => {
     const emitted: RrwebEvent[] = []
-    startRecordingForTest({ emit: (event) => emitted.push(event), maskAllText: false })
+    startRecordingForTest({ emit: (event) => emitted.push(event), maskAllText: false, maskAllInputs: false })
     const fullSnapshot = {
       type: EventType.FullSnapshot,
       data: { node: { attributes: { title: 'Jane Doe', 'data-user-email': 'jane@example.test', type: 'submit', value: 'Pay' } } },
