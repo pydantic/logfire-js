@@ -23,6 +23,8 @@ export interface CodeModeLimits {
   /**
    * Bytes of JSON arguments and results of all nested calls in one snippet together (default 100,000,000, or
    * `toolInputBytes` plus `toolOutputBytes` when that is more). The host holds results until the code awaits them.
+   * Small objects and lists can need far more memory than their JSON, so the arguments of calls that run together, and
+   * the results that arrive together, may also need at most about 1 GB of memory, or 10 times this limit or 30 times `toolOutputBytes` when that is more.
    */
   toolBytes?: number
   /** Bytes of sandbox heap (default 256 MiB). */

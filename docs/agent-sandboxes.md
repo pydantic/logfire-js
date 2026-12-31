@@ -190,8 +190,11 @@ sandbox code makes:
   filtering bypassed.
 - `limits`: a wall-clock `timeout` per snippet that includes time spent waiting on tools (in milliseconds, default 30,000), and caps
   on nested calls, concurrent calls, and the sizes of code, results and tool input and output, for each call and
-  for all calls of a snippet together (`toolBytes`, default 100 MB). Two limits are fixed: values
-  can be nested 200 levels deep, and 100 sleeps can wait at the same time.
+  for all calls of a snippet together (`toolBytes`, default 100 MB). Three limits are fixed: values
+  can be nested 200 levels deep, 100 sleeps can wait at the same time, and the arguments of calls that run together, or
+  the results that arrive together, can need about 1 GB of your server's memory (or 10 times `toolBytes` or 30 times `toolOutputBytes`, when that is
+  more). This applies to each `run_code` call by itself. Small objects and lists can need more than 100 times the size of their JSON. Code that waits for a few calls
+  at a time stays below this limit.
 - `osPolicy`: Monty's clock, time zone, sleep and randomness settings. By default, as in pydantic-ai, code has no
   clock or randomness (`datetime.now()` and `random` raise an error), and sleeps wait on your server within the
   snippet's `timeout`. Set `datetime` and `randomStart` to `'system'` to give code the sandbox's clock and random

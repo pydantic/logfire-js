@@ -1,7 +1,7 @@
 import { configureLogfireApi } from 'logfire'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
-import { boundedJson, cutMiddle, fromSandbox, ValueTooLargeError } from './values'
+import { boundedJson, cutMiddle, fromSandbox, recordFrom, ValueTooLargeError } from './values'
 
 /** A tuple key whose leaves count how often they are turned into text. */
 function nestedKey(rounds: number): { key: unknown; reads: () => number } {
@@ -70,6 +70,32 @@ describe('fromSandbox', () => {
     expect(fromSandbox(nested(200), 10_000)).toEqual(nested(200))
     expect(() => fromSandbox(nested(201), 10_000)).toThrow('nested more than 200 levels deep')
     expect(() => fromSandbox(new Map([[nested(300), 1]]), 10_000)).toThrow('nested more than 200 levels deep')
+  })
+})
+
+describe('recordFrom', () => {
+  test('gives the same record as Object.fromEntries', () => {
+    const entries: [string, unknown][] = [
+      ['b', 1],
+      ['10', 2],
+      ['2', 3],
+      ['a', 4],
+      ['10', 5],
+      ['01', 6],
+      ['4294967295', 7],
+      ['4294967296', 8],
+      ['b', 9],
+    ]
+    const record = recordFrom(entries)
+    expect(JSON.stringify(record)).toBe(JSON.stringify(Object.fromEntries(entries)))
+    record['a'] = 5
+    expect(record['a']).toBe(5)
+  })
+
+  test('keeps a `__proto__` key as data', () => {
+    const record = recordFrom([['__proto__', { x: 1 }]])
+    expect(Object.keys(record)).toEqual(['__proto__'])
+    expect(Object.getPrototypeOf(record)).toBe(Object.prototype)
   })
 })
 
