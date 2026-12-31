@@ -1,5 +1,6 @@
 import type { Attributes, Context } from '@opentelemetry/api'
 import type { ReadableSpan, Span, SpanProcessor } from '@opentelemetry/sdk-trace-web'
+import { LogfireAttributeScrubber } from 'logfire'
 
 import { replaceUrlsInText } from '../../../shared/browserUrlText'
 
@@ -27,6 +28,9 @@ function sanitizeUrl(value: string): string {
 }
 
 const URL_ATTRIBUTE_KEYS = new Set(['http.url', 'url.full', 'http.target', 'http.referrer'])
+const REDACTED = '[REDACTED]'
+const MARKER_PREFIX = '[Scrubbed due to '
+const ATTR_SCRUBBED = 'logfire.scrubbed'
 const ATTR_EXCEPTION_STACKTRACE = 'exception.stacktrace'
 const URL_TEXT_ATTRIBUTES = new Set(['exception.message', 'http.status_text', ATTR_EXCEPTION_STACKTRACE])
 
@@ -36,18 +40,16 @@ function isUrlAttribute(key: string): boolean {
   return URL_ATTRIBUTE_KEYS.has(key) || key.endsWith('.url')
 }
 
+function sanitizeTextUrl(url: string): string {
+  // Relative frame paths must still match the path in the source map.
+  if (!url.startsWith('//') && !/^[a-z][\w+.-]*:/iu.test(url)) {
+    return url.split(/[?#]/u, 1)[0] ?? ''
+  }
+  return sanitizeUrl(url)
+}
+
 function sanitizeText(text: string, stackTrace = false): string {
-  return replaceUrlsInText(
-    text,
-    (url) => {
-      // Relative frame paths must still match the path in the source map.
-      if (!url.startsWith('//') && !/^[a-z][\w+.-]*:/iu.test(url)) {
-        return url.split(/[?#]/u, 1)[0] ?? ''
-      }
-      return sanitizeUrl(url)
-    },
-    stackTrace
-  )
+  return replaceUrlsInText(text, sanitizeTextUrl, stackTrace)
 }
 
 // Cause keys can also appear in schema properties and scrubbing paths. Drop entries whose
@@ -71,26 +73,188 @@ function containsExceptionJson(key: string, value: string): boolean {
   if (key === 'exception.cause') {
     return true
   }
-  return (key === 'logfire.json_schema' || key === 'logfire.scrubbed') && value.includes('exception.cause')
+  return (key === 'logfire.json_schema' || key === ATTR_SCRUBBED) && value.includes('exception.cause')
+}
+
+interface Rewrite {
+  original: string
+  sanitized: string
+}
+
+// A word in a removed query, or one split by an encoded space, can be the only sign that the rest of
+// a value is sensitive. The originals are kept here, off the span, so that custom processors only see
+// sanitized URLs while the export pass can still scrub the text as it was recorded.
+const rewrites = new WeakMap<object, Map<string, Rewrite>>()
+const STATUS_MESSAGE_KEY = 'message'
+
+function rewrite(target: object, key: string, original: string, sanitize: (value: string) => string): string {
+  const known = rewrites.get(target)
+  if (known?.get(key)?.sanitized === original) {
+    return original
+  }
+  const sanitized = sanitize(original)
+  if (sanitized !== original) {
+    rewrites.set(target, (known ?? new Map<string, Rewrite>()).set(key, { original, sanitized }))
+  }
+  return sanitized
+}
+
+function sanitizeTextAttribute(key: string, value: string): string {
+  return containsExceptionJson(key, value) ? sanitizeExceptionJson(value) : sanitizeText(value, key === ATTR_EXCEPTION_STACKTRACE)
+}
+
+function sanitizeUrlAttribute(value: string): string {
+  // The logfire API scrubs attributes before a span starts, and parsing its marker would encode it.
+  return value.startsWith(MARKER_PREFIX) ? sanitizeTextUrl(sanitizeText(value)) : sanitizeUrl(value)
 }
 
 function sanitizeAttributes(attributes: Attributes): void {
   for (const key of Object.keys(attributes)) {
     const value = attributes[key]
     if (isUrlAttribute(key)) {
-      if (typeof value === 'string') {
-        attributes[key] = sanitizeUrl(value)
-      } else {
+      if (typeof value !== 'string') {
         Reflect.deleteProperty(attributes, key)
+      } else if (URL_ATTRIBUTE_KEYS.has(key)) {
+        // The URL policy alone governs the standard keys, so a query never redacts their path.
+        attributes[key] = sanitizeUrlAttribute(value)
+      } else {
+        attributes[key] = rewrite(attributes, key, value, sanitizeUrlAttribute)
       }
-    } else if (typeof value === 'string' && URL_TEXT_ATTRIBUTES.has(key)) {
-      attributes[key] = sanitizeText(value, key === ATTR_EXCEPTION_STACKTRACE)
-    } else if (typeof value === 'string' && containsExceptionJson(key, value)) {
-      attributes[key] = sanitizeExceptionJson(value)
+    } else if (typeof value === 'string' && (URL_TEXT_ATTRIBUTES.has(key) || containsExceptionJson(key, value))) {
+      attributes[key] = rewrite(attributes, key, value, (text) => sanitizeTextAttribute(key, text))
     }
   }
   Reflect.deleteProperty(attributes, 'url.query')
   Reflect.deleteProperty(attributes, 'url.fragment')
+}
+
+interface RestoredValue extends Rewrite {
+  key: string
+  target: Record<string, unknown>
+}
+
+function restoreOriginals(target: object | undefined): RestoredValue[] {
+  const known = target === undefined ? undefined : rewrites.get(target)
+  if (known === undefined) {
+    return []
+  }
+  // The batch queue can hold the span for a while, and the originals can contain credentials.
+  rewrites.delete(target as object)
+  const record = target as Record<string, unknown>
+  const restored: RestoredValue[] = []
+  for (const [key, { original, sanitized }] of known) {
+    // A custom processor may have replaced the value since, and its replacement wins.
+    if (record[key] === sanitized) {
+      record[key] = original
+      restored.push({ key, original, sanitized, target: record })
+    }
+  }
+  return restored
+}
+
+function isDefaultMatch(text: string): boolean {
+  // The trailing space keeps the scrubber from exempting a value that is only the matched word.
+  const [, notes] = new LogfireAttributeScrubber().scrubValue([], `${text} `)
+  return notes[0]?.matched_substring === text
+}
+
+// Applications can set the notes attribute themselves, so its shape is not guaranteed.
+function parseNotes(value: unknown): ({ matched_substring?: unknown } | null)[] {
+  try {
+    const notes: unknown = JSON.parse(String(value))
+    return Array.isArray(notes) ? (notes as ({ matched_substring?: unknown } | null)[]) : []
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Scrubbing markers and notes quote the matched text. The default patterns match only field names,
+ * but a custom pattern can match a value, which must not come back from a URL part that was removed.
+ */
+function maskRemovedMatches(span: ReadableSpan, restored: readonly RestoredValue[]): void {
+  const { attributes } = span
+  const notes = parseNotes(attributes[ATTR_SCRUBBED])
+  const removed = new Set(
+    notes
+      .map((note) => note?.matched_substring)
+      .filter(
+        (match): match is string =>
+          typeof match === 'string' &&
+          restored.some(({ original, sanitized }) => original.includes(match) && !sanitized.includes(match)) &&
+          !isDefaultMatch(match)
+      )
+  )
+  if (removed.size === 0) {
+    return
+  }
+  for (const note of notes) {
+    if (note !== null && removed.has(note.matched_substring as string)) {
+      note.matched_substring = REDACTED
+    }
+  }
+  attributes[ATTR_SCRUBBED] = JSON.stringify(notes)
+  // The logfire API may have scrubbed other copies of the text when it created the span.
+  for (const target of new Set<Record<string, unknown>>([attributes, ...restored.map((value) => value.target)])) {
+    for (const [key, value] of Object.entries(target)) {
+      if (typeof value === 'string' && value.includes(MARKER_PREFIX)) {
+        target[key] = [...removed].reduce(
+          (text, match) =>
+            text
+              .replaceAll(`${MARKER_PREFIX}'${match}'`, `${MARKER_PREFIX}'${REDACTED}'`)
+              // Nested causes hold the marker inside a JSON string.
+              .replaceAll(`${MARKER_PREFIX}'${JSON.stringify(match).slice(1, -1)}'`, `${MARKER_PREFIX}'${REDACTED}'`),
+          value
+        )
+      }
+    }
+  }
+}
+
+// A scrubbing callback receives the original value and can return anything built from it.
+function sanitizeScrubbedValue(key: string, value: unknown): unknown {
+  if (typeof value === 'string') {
+    const text = sanitizeTextAttribute(key, value)
+    return isUrlAttribute(key) ? sanitizeTextUrl(text) : text
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeScrubbedValue(key, item))
+  }
+  return typeof value === 'object' && value !== null ? REDACTED : value
+}
+
+function reapplyUrlPolicy({ key, original, sanitized, target }: RestoredValue): void {
+  const value = target[key]
+  if (value === original) {
+    target[key] = sanitized
+  } else if (isUrlAttribute(key) && typeof value !== 'string') {
+    Reflect.deleteProperty(target, key)
+  } else {
+    target[key] = sanitizeScrubbedValue(key, value)
+  }
+}
+
+/**
+ * Run the export scrubbing on the values as they were before `BrowserUrlSpanProcessor` changed them,
+ * then apply the URL policy again to whatever the scrubbing kept.
+ */
+export function scrubOriginalValues(span: ReadableSpan, scrub: () => void): void {
+  const restored = [span.attributes, span.status, ...[...span.events, ...span.links].map(({ attributes }) => attributes)].flatMap(
+    restoreOriginals
+  )
+  try {
+    scrub()
+  } finally {
+    if (restored.length > 0) {
+      maskRemovedMatches(span, restored)
+      restored.forEach(reapplyUrlPolicy)
+      // A note's path repeats the property names of a nested cause, which can be URLs.
+      const notes = span.attributes[ATTR_SCRUBBED]
+      if (typeof notes === 'string') {
+        span.attributes[ATTR_SCRUBBED] = containsExceptionJson(ATTR_SCRUBBED, notes) ? sanitizeExceptionJson(notes) : notes
+      }
+    }
+  }
 }
 
 /** Remove URL credentials, queries, and fragments, including those in stack traces, before downstream processors export them. */
@@ -103,7 +267,7 @@ export class BrowserUrlSpanProcessor implements SpanProcessor {
     // Instrumentations can add request URLs and resource timing events after onStart.
     sanitizeAttributes(span.attributes)
     if ('status' in span && typeof span.status.message === 'string') {
-      span.status.message = sanitizeText(span.status.message)
+      span.status.message = rewrite(span.status, STATUS_MESSAGE_KEY, span.status.message, sanitizeText)
     }
     for (const event of span.events) {
       if (event.attributes !== undefined) {

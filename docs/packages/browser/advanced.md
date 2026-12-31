@@ -69,6 +69,17 @@ name in a nested error cause, Logfire omits that entry and its schema property
 so that distinct URLs cannot overwrite each other. A truncated or invalid JSON
 `exception.cause` is replaced with `[REDACTED]`.
 
+[Scrubbing](../../scrubbing.md) checks these values as they were recorded, before
+URL parts are removed. A sensitive word that appears only in a query therefore
+still redacts the rest of the message. The same applies to application
+attributes whose names end in `.url`: a sensitive query redacts the whole value.
+`http.url`, `url.full`, and `http.target` keep their origin and path.
+
+A scrubbing callback receives the recorded value, including URL credentials and
+queries. Logfire removes those URL parts from the callback's result, but does not
+detect a query value that the callback copies out on its own. If a custom span
+processor edits one of these values, scrubbing checks the edited text instead.
+
 This policy preserves URL paths. Keep personal data and tokens out of paths
 and arbitrary log messages. Set
 `captureUrlQueryAndFragment: true` only when full URL capture is intended; URLs
