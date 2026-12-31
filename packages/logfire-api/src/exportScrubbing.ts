@@ -4,7 +4,7 @@ import type { ReadableSpan } from '@opentelemetry/sdk-trace-base'
 import { ATTR_EXCEPTION_MESSAGE, ATTR_EXCEPTION_STACKTRACE } from '@opentelemetry/semantic-conventions'
 
 import type { JsonPath, ScrubbedNote } from './AttributeScrubber'
-import { hasDatabaseSystem, isDatabaseTextKey, usesKeyValueStore } from './AttributeScrubber'
+import { hasDatabaseSystem, isDatabaseTextKey, nestedName, usesKeyValueStore } from './AttributeScrubber'
 import { ATTRIBUTES_SCRUBBED_KEY } from './constants'
 import { MAX_EXCEPTION_TEXT_LENGTH, scrubExceptionText } from './exceptionText'
 import { logfireApiConfig } from './logfireApiConfig'
@@ -350,14 +350,16 @@ function scrubAttributes(
       continue
     }
     const prefix = options.namespacePrefixes?.find((candidate) => key.length > candidate.length && key.startsWith(candidate))
-    const [scrubPath, scrubKey] = prefix === undefined ? [path, key] : [[...path, prefix.slice(0, -1)], key.slice(prefix.length)]
+    const [scrubPath, scrubKey] =
+      prefix === undefined ? [path, key] : [[...path, prefix.slice(0, -1)], nestedName(logfireApiConfig.scrubber, key.slice(prefix.length))]
     const scrub = (input: unknown): unknown => {
       const scrubbed = scrubOrFail(
         scrubPath,
         isCommand ? { 'db.system': 'redis', [key]: input } : Object.fromEntries([[scrubKey, input]]),
         notes
       ) as Record<string, unknown> | string
-      return typeof scrubbed === 'string' ? scrubbed : scrubbed[scrubKey]
+      // The scrubber can replace the name too, but an attribute keeps the name that instrumentation gave it.
+      return typeof scrubbed === 'string' ? scrubbed : Object.values(scrubbed).at(-1)
     }
     const next =
       typeof value === 'string' && EXCEPTION_TEXT_KEYS.has(key)
