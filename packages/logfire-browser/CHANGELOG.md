@@ -1,5 +1,60 @@
 # @pydantic/logfire-browser
 
+## 0.45.0
+
+### Minor Changes
+
+- f6bf0dd: Apply the browser URL settings to every place that repeats a page or request URL:
+  
+  - `rum.session.urlAttributes` also applies to `http.url` and `url.full` on click and document-load spans, and to the `script.source_url` attributes when the script is inline. With `urlAttributes: false`, or when the callback returns no `full` value, these attributes are left out.
+  - An application span that is active during a route change keeps its name. It is no longer renamed to `Navigation: <url>`. The message of the click span still shows the destination.
+  - The message of a fetch, XHR, or click span follows a URL or XPath that a hook rewrites after the span started.
+  - On a `data:` or `blob:` page, `logfire.page.url.full` contains only the scheme, and `logfire.page.url.path` is not set.
+  - `session.id` and `logfire.session_replay.*` are exempt from scrubbing only with the value that the SDK set. A value that the application sets under these keys is scrubbed; add the key to `scrubbing.safeKeys` to keep it.
+  - Web Vital metric attributes leave out `http.referrer`, `http.target`, `url.query`, `url.fragment`, `url.original`, and every key that ends in `.url`.
+  - Web Vital targets: a component name is scrubbed before it is cut to 100 characters. A component name, id, or class list of more than 1,000 characters is not used. Page markup named like a DOM property no longer changes the selector.
+- f6bf0dd: Keep the data of one browser configuration apart from the next one on the same page:
+  
+  - `cleanup()` stops recording before it returns. Until now, replay, interactions, and manual spans were recorded until the last uploads finished.
+  - A configuration with another URL, Logfire token, `rum.session.storageKey`, or `tracePersistence.key` starts a new browser session. It does not report the document load, Web Vitals, or long frames from before the switch. A change of only the metrics URL or headers leaves the earlier measurements out of the Web Vitals metrics.
+  - `configureFrontend()` copies the token, so a later change to the options object does not affect queued data. Header callbacks run once for each batch, and a retry sends the same headers. A callback that failed runs again for the retry. To change the account behind a callback, await `cleanup()` before the change and call `configure()` after it: `forceFlush()` alone leaves metric totals and buffered traces for the next account. `configure()` also calls `traceExporterHeaders` and `metricExporterHeaders` once.
+  - Relative trace and metric URLs are resolved when `configure()` runs, so a later route change does not move them.
+  - `cleanup()` restores the shared options that the configuration set, such as `scrubbing`, `minLevel`, `baggage`, and `errorFingerprinting`. Pass them to each `configure()` call.
+  - A page that closes while `cleanup()` waits for the last replay upload still sends its spans.
+  - `forceFlush()` includes a click span whose event is still being dispatched.
+  - `sessionReplay.stop()` ends the recording at once, also after a `flush()` that is still uploading, and `start()` inside a session callback starts one recording.
+  - `sessionReplay.stop({ discard: true })` before replay has loaded leaves a mark for earlier pages of the tab that recorded a replay. With a replay package that reads the mark, a page restored from the back/forward cache does not resume its recording.
+  - With no active configuration, a retained tracer keeps the active span of the application's own provider as the parent.
+
+### Patch Changes
+
+- f6bf0dd: Bound the work that browser instrumentation does, and keep its errors out of the application:
+  
+  - A span that a `rum.session` callback starts does not run the callbacks again. It belongs to the same session and has no values from them.
+  - The synchronous part of a trace or metric header callback runs without tracing, so a token request there is not exported as a span.
+  - Global error capture reports a burst of up to 100 errors and then one each second until the errors slow down. An error that a report throws goes to the OpenTelemetry diagnostic logger.
+  - A span that cannot be serialized fails only its own batch in a document-hide flush or `forceFlush()`, and the promise settles at once.
+  - A relative `sessionReplay.replayUrl` is accepted on `srcdoc`, `blob:`, and `about:` pages.
+  - Relative telemetry URLs work on pages with a very long URL.
+  - Page markup named like a document property no longer changes how the SDK reads the document.
+  - The `errors` profile reads the HTTP status code from client spans only. A log with an `http.status_code` attribute of 500 does not keep its trace.
+- f6bf0dd: Apply the URL policy of `configureFrontend()` to more copies of a URL. Query strings, fragments, and credentials are also removed from:
+  
+  - a message whose template has a field with such a URL, such as `opened {url.full}`. The message then shows its template, and the attribute has the sanitized URL. Messages with a URL that has nothing to remove do not change.
+  - `url.full`, `http.target`, `http.referrer`, and names that end in `.url`, such as `http.url`, inside a recorded object, where `url.query` and `url.fragment` are left out. Incomplete JSON text that contains one of these keys is redacted as a whole.
+  - the messages and stack traces of failed report evaluators
+  
+  With `captureUrlQueryAndFragment: true`, all of them are kept. Browser console output no longer includes the trace state.
+- f6bf0dd: Send evals spans to Logfire when the application registered its own global OpenTelemetry tracer provider before it configured the browser SDK. The spans go to the same place as other Logfire spans and no longer to the application's provider. If evaluators read `spanTree`, also pass `spanProcessors: [getEvalsSpanProcessor()]` to the browser `configure()`: a processor on the application's provider alone records only the spans that the application creates there.
+- Updated dependencies [f6bf0dd]
+- Updated dependencies [dda1935]
+- Updated dependencies [dda1935]
+- Updated dependencies [dda1935]
+- Updated dependencies [dda1935]
+- Updated dependencies [dda1935]
+  - logfire@0.30.2
+  - @pydantic/logfire-session-replay@0.16.0
+
 ## 0.44.11
 
 ### Patch Changes

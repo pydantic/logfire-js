@@ -1,5 +1,33 @@
 # @pydantic/logfire-session-replay
 
+## 0.16.0
+
+### Minor Changes
+
+- dda1935: Apply one set of masking rules to page text, metadata, and links, also when a script changes them during a recording.
+  
+  - Text masking covers the page title and text directly in a shadow root. A text selector that matches a shadow host includes its shadow root.
+  - The `<meta>` elements that a snapshot leaves out, such as descriptions and social tags, have empty `content` when a script adds them later.
+  - A link to an element of the page is recorded as the page address and the element ID.
+  
+  **Behavior change:** with `maskAllImages`, icon links, prefetch links, and other links that can load an image have a placeholder address. Malformed URLs, and URLs longer than 4,096 characters, are recorded as their scheme only. `data:` URLs have no length limit.
+- dda1935: Make stopping, flushing, and error reporting more predictable.
+  
+  - `stop({ discard: true })` also applies to earlier pages of the tab that the browser restores when the user goes back.
+  - `stop()` takes effect when a callback calls it, also while a new session starts.
+  - `getSessionId()` returns the last session ID after `stop()`.
+  - `flush()` resolves when the buffered events and the queued chunks are sent, or after 30 seconds.
+  - Periodic full snapshots run after the page's own call. Replay waits longer after each failed snapshot, up to one minute.
+  
+  **Behavior change:** `onError` is called at most once a minute for each distinct message, for at most ten messages a minute, and not for errors that occur while it runs. Upload errors are always reported.
+- dda1935: **Behavior change:** string values from `getSessionAttributes()` pass through the `scrubber` and URL redaction. When a key or a value matches a sensitive pattern, such as the key `auth_provider`, the value is `[Scrubbed]`. Use a `scrubber` with a callback to keep a match.
+- dda1935: Read stylesheets with the token rules of CSS Syntax when `maskAllImages` is on, so that every form of an image address gets the placeholder: in nested blocks, in `if()` and other functions, in custom properties, and across the text nodes of one `<style>` element. The work is proportional to the length of the stylesheet.
+  
+  **Behavior change:** comments, and strings that look like a URL outside image values, such as `content: "https://..."` or `img[src="/a.png"]`, are empty in the recording. Declarations that the browser ignores as malformed are left out. Of the `data:` URLs, only embedded images and fonts stay.
+  
+  **Behavior change:** `redactUrlPatterns` and `transformUrl` also apply to the font, import, and image URLs that stay in a stylesheet. Redaction keeps a query of the URL's own, such as `?v=4`, unless the query holds a `/`, or the URL has the origin of the page and the page query starts with the same text.
+- dda1935: **Behavior change:** when `getUser()` or `getDistinctId()` changes from one known user to another, replay drops the buffered events and takes a new full snapshot. Queued chunks are dropped only when `headers` or `token` is a function. Call `flush()` before you switch users to keep the last events. With `getUser()`, a sign-in from an anonymous visit and a sign-out keep the events. With `getDistinctId()` alone, every change of the ID counts as a change of user. Replay calls `getUser()` about once a second, so keep it cheap.
+
 ## 0.15.0
 
 ### Minor Changes
