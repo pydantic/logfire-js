@@ -117,6 +117,29 @@ describe('LogfireRemoteVariableProvider -- SSE and polling reliability', () => {
     provider.shutdown()
   })
 
+  it('does not follow a redirect of the update stream', async () => {
+    const requests: (RequestInit | undefined)[] = []
+    const provider = new LogfireRemoteVariableProvider({
+      apiKey: 'test-key',
+      baseUrl: 'https://example.com',
+      fetch: async (input, init) => {
+        await Promise.resolve()
+        if (requestUrl(input).includes('/v1/variable-updates/')) {
+          requests.push(init)
+        }
+        return new Response(null, { headers: { Location: 'https://example.org/' }, status: 302 })
+      },
+      polling: false,
+      sse: true,
+    })
+
+    provider.start()
+    await vi.advanceTimersByTimeAsync(0)
+    provider.shutdown()
+
+    expect(requests.map((init) => init?.redirect)).toEqual(['manual'])
+  })
+
   // -------------------------------------------------------------------------
   // 2. Keepalive lines reset the reconnect backoff
   // -------------------------------------------------------------------------
