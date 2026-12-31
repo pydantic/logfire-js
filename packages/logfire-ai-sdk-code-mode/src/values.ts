@@ -64,6 +64,40 @@ class Budget {
   }
 }
 
+// A larger integer is an ordinary key, which keeps its place among the others.
+const MAX_ARRAY_INDEX = 2 ** 32 - 1
+
+export function isIntegerKey(key: string): boolean {
+  return /^(?:0|[1-9]\d{0,9})$/u.test(key) && Number(key) < MAX_ARRAY_INDEX
+}
+
+const LARGEST_INTEGER_KEY = String(MAX_ARRAY_INDEX - 1)
+
+/**
+ * `Object.fromEntries` for untrusted integer keys. V8 keeps those in an array with room up to the largest key, so
+ * `{"900":0}` needs 12 kB, and keys with gaps can make it convert that array for every key, which takes seconds for a
+ * value of 1 MB. An object that once had the largest possible key uses a hash table instead.
+ */
+export function recordFrom(entries: Iterable<readonly [string, unknown]>): Record<string, unknown> {
+  const values = new Map(entries)
+  const record: Record<string, unknown> = {}
+  // Defined, not assigned: assigning a `__proto__` key would replace the object's prototype instead of adding data.
+  const define = (key: string, value: unknown): void => {
+    Object.defineProperty(record, key, { value, enumerable: true, writable: true, configurable: true })
+  }
+  const needsTable = !values.has(LARGEST_INTEGER_KEY) && [...values.keys()].some(isIntegerKey)
+  if (needsTable) {
+    define(LARGEST_INTEGER_KEY, undefined)
+  }
+  for (const [key, value] of values) {
+    define(key, value)
+  }
+  if (needsTable) {
+    Reflect.deleteProperty(record, LARGEST_INTEGER_KEY)
+  }
+  return record
+}
+
 /** `String(key)` under a budget: the text of a tuple key is as large as the tree that its items stand for. */
 function keyText(key: unknown, budget: Budget, depth = 0): string {
   if (Array.isArray(key)) {
@@ -93,14 +127,13 @@ export function fromSandbox(value: unknown, maxBytes: number): unknown {
   const entries = (pairs: Iterable<[unknown, unknown]>, depth: number): Record<string, unknown> => {
     checkDepth(depth)
     budget.spend(2)
-    const out: Record<string, unknown> = {}
+    const out = new Map<string, unknown>()
     for (const [key, item] of pairs) {
       const name = keyText(key, budget)
       budget.spend(4)
-      // Defined, not assigned: assigning a `__proto__` key would replace the object's prototype instead of adding data.
-      Object.defineProperty(out, name, { value: convert(item, depth), enumerable: true, writable: true, configurable: true })
+      out.set(name, convert(item, depth))
     }
-    return out
+    return recordFrom(out)
   }
   const convert = (item: unknown, depth: number): unknown => {
     if (item instanceof Map) {
@@ -210,7 +243,7 @@ export function boundedJson(value: unknown, maxBytes: number): string | undefine
       if (item instanceof Map) {
         // Only the last of the keys with the same text is written, and the shared budget pays for it then. Here a key
         // must fit on its own, unless its property can be left out, and the total only bounds the work.
-        json = Object.fromEntries(entriesOf(item, hasOmitted(item))) as object
+        json = recordFrom(entriesOf(item, hasOmitted(item)))
       } else {
         // The shortest list has one character for each element, the commas and the brackets.
         if (item.size * 2 + 1 > maxBytes && item.size > 0) {
@@ -275,7 +308,7 @@ export function forModel(value: unknown): unknown {
     return value.map(forModel)
   }
   if (typeof value === 'object' && value !== null) {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, forModel(item)]))
+    return recordFrom(Object.entries(value).map(([key, item]) => [key, forModel(item)]))
   }
   return value
 }
@@ -353,8 +386,113 @@ function isScrubbedPreview(text: string): boolean {
   return text.length > PREVIEW_CHARS && isSensitive(text)
 }
 
+/** `value` as the scrubber leaves it in an attribute: as an object, and as the JSON text that a later pass sees. */
+function scrubbedForms(value: unknown): { forms: unknown[]; word: string } {
+  const { scrubber } = logfireApiConfig
+  const [asObject, objectNotes] = scrubber.scrubValue([], { value })
+  const [asText, textNotes] = scrubber.scrubValue([], { value: JSON.stringify(value) })
+  const word = [...objectNotes, ...textNotes].find((note) => note.matched_substring.length <= MAX_SENSITIVE_WORD_CHARS)
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(asText.value)
+  } catch {
+    // The whole text was redacted, so nothing of the value is left.
+  }
+  return { forms: [asObject.value, parsed], word: word?.matched_substring ?? '' }
+}
+
+/**
+ * `message`, which quotes a part of `value`, for a place that a trace can export. The rest of the value can be what makes
+ * the quoted part sensitive, so the message then names the word, and the exporter redacts it like the value.
+ */
+export function markSensitive(message: string, value: unknown): string {
+  if (isSensitive(message)) {
+    return message
+  }
+  try {
+    const { forms, word } = scrubbedForms(value)
+    const json = JSON.stringify(value)
+    if (forms.every((form) => JSON.stringify(form) === json)) {
+      return message
+    }
+    const marked = `${message} (the value includes '${word}')`
+    return isSensitive(marked) ? marked : `<scrubbed, ${String(message.length)} chars>`
+  } catch {
+    return `<scrubbed, ${String(message.length)} chars>`
+  }
+}
+
+const MAX_NAME_CHARS = 1000
+const MAX_NAME_PARTS = 20
+const MAX_CONTEXT_MEMBERS = 100
+
+/** Whether the scrubber can find more in a long text than `isSensitive` does, because it reads JSON text as a value. */
+function isLikeJson(text: string): boolean {
+  return /^\s*[[{"]/u.test(text)
+}
+
+/** What the scrubber needs of a member to judge it and the members beside it. */
+function contextOf(item: unknown, isPart = false): unknown {
+  if (typeof item === 'string') {
+    return item.length <= MAX_NAME_CHARS || isLikeJson(item) || isSensitive(item) ? item : ''
+  }
+  if (Array.isArray(item)) {
+    return isPart ? null : item.slice(-MAX_NAME_PARTS).map((part: unknown) => contextOf(part, true))
+  }
+  if (typeof item === 'object' && item !== null) {
+    return Object.hasOwn(item, 'key') ? { key: contextOf((item as { key: unknown }).key, true) } : null
+  }
+  return item
+}
+
+/** The shown members and those that can make them sensitive, or `undefined` for too many of those. */
+function contextMembers(value: object): Record<string, unknown> | undefined {
+  const members = Object.entries(value).map(([key, item]: [string, unknown]) => [key, contextOf(item)] as const)
+  // A member that is not shown matters only when it names something sensitive.
+  const naming = members.slice(PREVIEW_ITEMS).filter(([key, context]) => isSensitive(key) || isSensitive(JSON.stringify(context)))
+  return naming.length > MAX_CONTEXT_MEMBERS ? undefined : recordFrom([...members.slice(0, PREVIEW_ITEMS), ...naming])
+}
+
+/** Whether the scrubber redacts a shown member because of the members around it, which the preview may not show. */
+function hiddenMembers(value: object): (key: string) => boolean {
+  const view = Array.isArray(value)
+    ? // An item of a list depends only on the items before it.
+      value.slice(0, PREVIEW_ITEMS).map((item: unknown) => contextOf(item))
+    : contextMembers(value)
+  if (view === undefined) {
+    return () => true
+  }
+  try {
+    const { forms } = scrubbedForms(view)
+    return (key) => forms.some((form) => typeof form !== 'object' || form === null || Reflect.get(form, key) !== Reflect.get(view, key))
+  } catch {
+    return () => true
+  }
+}
+
 /** pydantic-ai's `_preview`: a value for an error message, cut before it is rendered. */
-export function preview(value: unknown, nested = false): string {
+export function preview(value: unknown): string {
+  const text = render(value)
+  if (isSensitive(text) || value === null || (typeof value !== 'object' && typeof value !== 'string')) {
+    return text
+  }
+  if (typeof value === 'string') {
+    return (value.length <= PREVIEW_CHARS || isLikeJson(value)) && isRedacted(value) ? `<scrubbed, ${String(value.length)} chars>` : text
+  }
+  return render(value, false, hiddenMembers(value))
+}
+
+function isRedacted(text: string): boolean {
+  try {
+    return scrubbedForms(text).forms.some((form) => form !== text)
+  } catch {
+    return true
+  }
+}
+
+function render(value: unknown, nested = false, isHidden: (key: string) => boolean = () => false): string {
+  const member = (key: string, item: unknown): string =>
+    (typeof item !== 'object' || item === null) && isHidden(key) ? '<scrubbed>' : render(item, true)
   if (typeof value === 'string') {
     if (isScrubbedPreview(value)) {
       // Not the scrubber's own marker: that repeats the matched word, so the exporter would redact the whole error.
@@ -366,7 +504,7 @@ export function preview(value: unknown, nested = false): string {
     if (nested) {
       return `[${String(value.length)} items]`
     }
-    const shown = value.slice(0, PREVIEW_ITEMS).map((item) => preview(item, true))
+    const shown = value.slice(0, PREVIEW_ITEMS).map((item, index) => member(String(index), item))
     return `[${shown.join(', ')}]` + elided(value.length, PREVIEW_ITEMS, 'items')
   }
   if (typeof value === 'object' && value !== null) {
@@ -376,7 +514,7 @@ export function preview(value: unknown, nested = false): string {
     }
     const shown = entries
       .slice(0, PREVIEW_ITEMS)
-      .map(([key, item]) => `${preview(key, true)}: ${isScrubbedPreview(key) ? '<scrubbed>' : preview(item, true)}`)
+      .map(([key, item]) => `${render(key, true)}: ${isScrubbedPreview(key) ? '<scrubbed>' : member(key, item)}`)
     return `{${shown.join(', ')}}` + elided(entries.length, PREVIEW_ITEMS, 'items')
   }
   return value === undefined || value === null || typeof value === 'boolean' || typeof value === 'number' ? pyRepr(value) : '<object>'

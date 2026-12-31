@@ -3,7 +3,7 @@ import type { FlexibleSchema } from 'ai'
 import { MontyError } from '@pydantic/monty'
 import { asSchema } from 'ai'
 
-import { byteLength, cutMiddle, isSensitive, MAX_DEPTH } from './values'
+import { byteLength, cutMiddle, isSensitive, markSensitive, MAX_DEPTH, recordFrom } from './values'
 
 // A schema error lists every failing element, so small arguments can produce megabytes of text (zod before 4.6.6
 // validates each element of an oversized array, GHSA-mrhx-c7xc-m3w5). The model needs only the start of it.
@@ -202,7 +202,7 @@ function fits(error: unknown, maxBytes: number, isCause: boolean, causes: number
     if (typeof code === 'string' && code.length > LABEL_CHARS) {
       return false
     }
-    if (isCause && !hasRoom(Object.fromEntries(Object.entries(error).filter(([key]) => key !== 'cause')), maxBytes)) {
+    if (isCause && !hasRoom(recordFrom(Object.entries(error).filter(([key]) => key !== 'cause')), maxBytes)) {
       return false
     }
     const members: unknown[] = error instanceof AggregateError ? error.errors : []
@@ -341,5 +341,5 @@ export async function validate(
   }
   const room = VALIDATION_MESSAGE_CHARS + 1
   const message = `Type validation failed: Value: ${jsonStart(value, room)}.\nError message: ${jsonStart(result.issues, room)}`
-  return { success: false, message: cutEnd(message, VALIDATION_MESSAGE_CHARS) }
+  return { success: false, message: markSensitive(cutEnd(message, VALIDATION_MESSAGE_CHARS), value) }
 }
