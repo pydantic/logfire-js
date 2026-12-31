@@ -106,9 +106,13 @@ it('recognizes adjacent URLs independently of their enclosing syntax', () => {
 
 it('preserves syntax and prose', () => {
   fc.assert(
-    fc.property(fc.constantFrom('obj?.foo', 'x?: string', 'issue#123', 'a?b:c', 'obj?.data?.records[0]'), fc.boolean(), (expr, stack) => {
-      expect(replaceUrlsInText(expr, () => '[removed]', stack)).toBe(expr)
-    })
+    fc.property(
+      fc.constantFrom('obj?.foo', 'obj.data?.foo', 'x?: string', 'issue#123', 'a?b:c', 'obj?.data?.records[0]'),
+      fc.boolean(),
+      (expr, stack) => {
+        expect(replaceUrlsInText(expr, () => '[removed]', stack)).toBe(expr)
+      }
+    )
   )
 })
 
@@ -180,19 +184,24 @@ it('includes punctuation after a path apostrophe when applying an anchored URL p
   )
 })
 
-it('matches a complete origin-scoped URL across path separators and quoted query punctuation', () => {
+it('matches complete absolute and relative URLs across path separators and quoted query punctuation', () => {
   fc.assert(
-    fc.property(fc.constantFrom(',', '=', '('), fc.constantFrom(...Array.from('!$&()*+,;=:@-._~%/')), (separator, punctuation) => {
-      const url = 'https://api.example.test/a' + separator + "/b?filter=a'" + punctuation + 'b&code=fixture'
-      expect(
-        replaceUrlsInText(
-          "GET '" + url + "' failed",
-          () => '[removed]',
-          false,
-          (candidate) => candidate === url
-        )
-      ).toBe("GET '[removed]' failed")
-    }),
+    fc.property(
+      fc.constantFrom('https://api.example.test', '//api.example.test', ''),
+      fc.constantFrom(',', '=', '('),
+      fc.constantFrom(...Array.from('!$&()*+,;=:@-._~%/')),
+      (origin, separator, punctuation) => {
+        const url = origin + '/a' + separator + "/b?filter=a'" + punctuation + 'b&code=fixture'
+        expect(
+          replaceUrlsInText(
+            "GET '" + url + "' failed",
+            () => '[removed]',
+            false,
+            (candidate) => candidate === url
+          )
+        ).toBe("GET '[removed]' failed")
+      }
+    ),
     { numRuns: 300 }
   )
 })

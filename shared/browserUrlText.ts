@@ -1,7 +1,7 @@
 // Recognize a start without consuming another candidate in the path. Bare
 // words need query syntax to distinguish them from JS expressions and prose.
 const URL_START =
-  /\bdata:[^\s,:]*,|https?:\/\/|(^|[[\s("'@=:<`,])(?:[\w.+%~-]*\/|[\w.+%~-]+(?=[?#][[\]\w.%+~-]+=|#\/)|[\w.-]+\.[\w-]+(?=[?#](?!\.))|(?=[?#][[\]\w.-]+=|#\/))/iu
+  /\bdata:[^\s,:]*,|https?:\/\/|(^|[[\s("'@=:<`,])(?:[\w.+%~-]*\/|[\w.+%~-]+(?=[?#][[\]\w.%+~-]+=|#\/)|[\w.-]+\.[\w-]+(?=[?#](?!\.)|[?#]\.[^\s?#]*[&=])|(?=[?#][[\]\w.-]+=|#\/))/iu
 const EMBEDDED_URL_BOUNDARY = /(?=https?:\/\/)/iu
 const LOCATION_SUFFIX_PATTERN = /:\d+:\d+\)?$/u
 // Firefox and Safari put @ immediately before the frame URL. V8 starts the line with at.
@@ -159,12 +159,10 @@ function recognize(line: string, start: number, cursor: number, frame: boolean):
   let end = data ? line.length : cursor
   if (!data) {
     let authority = line.slice(cursor - 2, cursor) === '//'
-    let hasAuthority = authority
     while (end < line.length) {
       const char = line.charAt(end)
       if (char === '/') {
         authority = line[end - 1] === '/'
-        hasAuthority ||= authority
       }
       if (/[\s"<>\x60?#]/u.test(char)) {
         break
@@ -192,10 +190,6 @@ function recognize(line: string, start: number, cursor: number, frame: boolean):
         if (endsSingleQuotedUrl(line, end)) {
           break
         }
-      }
-      // Avoid repeatedly scanning long runs of nested relative expressions.
-      if (!hasAuthority && (char === ',' || char === '=' || char === '(') && line[end + 1] === '/') {
-        break
       }
       end++
     }
@@ -257,6 +251,11 @@ export function replaceUrlsInText(
           return '[REDACTED]'
         }
         if (!candidate.eligible) {
+          // A path without a query needs no second scan unless it contains
+          // an independent authority or a data URL.
+          if (!/\/\/|\bdata:[^\s,:]*,/iu.test(line.slice(start, candidate.end))) {
+            starts.lastIndex = Math.max(starts.lastIndex, candidate.end)
+          }
           continue
         }
         const url = line.slice(candidate.start, candidate.end)

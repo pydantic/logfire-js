@@ -411,3 +411,14 @@ it.each([',', '=', '('])('applies the origin policy across %s before a slash', (
     'GET ' + path + ' failed'
   )
 })
+
+it.each([',', '=', '('])('retains the relative policy prefix before %s and a slash', (separator) => {
+  const path = '/api/redirect' + separator + '/private'
+  expect(redactUrlsInText(path + '?token=fixture', [/^\/api\//u], baseUrl)).toBe('https://app.example.test' + path)
+})
+
+it('removes dot-prefixed queries on relative filenames', () => {
+  expect(redactUrlsInText('GET callback.html?.flag&code=fixture failed', [/.+/u], baseUrl)).toBe(
+    'GET https://app.example.test/current/callback.html failed'
+  )
+})
