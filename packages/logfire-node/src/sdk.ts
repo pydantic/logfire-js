@@ -82,14 +82,23 @@ const PROCESS_LISTENER_EVENTS = ['beforeExit', 'SIGTERM', 'uncaughtExceptionMoni
 
 type LogfireSignalListenerState = 'logfire-only' | 'user-listeners-present' | 'logfire-missing-no-others' | 'logfire-missing-with-others'
 
+// They only observe the process and create no spans. Once disabled, they report nothing in the last metric collection.
+const METRICS_ONLY_INSTRUMENTATIONS = new Set([
+  '@opentelemetry/instrumentation-host-metrics',
+  '@opentelemetry/instrumentation-runtime-node',
+])
+const UNDICI_INSTRUMENTATION = '@opentelemetry/instrumentation-undici'
+
 interface ActiveRuntime {
   /** The propagator the application had registered, which goes back when this runtime releases its own. */
   displacedPropagator: TextMapPropagator | undefined
   fleet: FleetHook | undefined
-  instrumentations: Instrumentation[]
-  instrumentationsDisabled: boolean
+  /** Those that this runtime still has to disable. */
+  instrumentations: Set<Instrumentation>
   logRecordProcessors: LogRecordProcessor[]
   metricReaders: MetricReader[]
+  /** Those that ignore new requests during the flush, with the `enabled` setting to put back. */
+  pausedInstrumentations: Map<Instrumentation, boolean>
   processListeners: Partial<ProcessListeners> | undefined
   scope: RuntimeScope
   sdk: NodeSDK
@@ -105,6 +114,8 @@ let activeRuntime: ActiveRuntime | undefined
 let globalsRegistrant: ActiveRuntime | undefined
 // What the running Fleet client joined with: it is one per process, and a later hook shares it.
 let joinedFleetTarget: string | undefined
+/** The runtime that used each instrumentation last. A later configuration can take one back before an earlier one has shut down. */
+const instrumentationOwners = new WeakMap<Instrumentation, ActiveRuntime>()
 
 function safelyDisable(disable: () => void): void {
   try {
@@ -114,30 +125,62 @@ function safelyDisable(disable: () => void): void {
   }
 }
 
-function disableInstrumentations(runtime: ActiveRuntime, retainedInstrumentations?: ReadonlySet<Instrumentation>): void {
-  // A shutdown() that a configure() overtakes gets here second, when the instances can be in use again.
-  if (runtime.instrumentationsDisabled) {
-    return
-  }
-  runtime.instrumentationsDisabled = true
-  for (const instrumentation of runtime.instrumentations) {
-    // Instances the replacement configuration reuses must keep their patches:
-    // disable() flips only the private enabled flag, and registerInstrumentations
-    // skips enable() while getConfig().enabled is true, stranding them disabled.
-    if (retainedInstrumentations?.has(instrumentation) === true) {
-      continue
+function disableInstrumentations(runtime: ActiveRuntime, selected: (instrumentation: Instrumentation) => boolean = () => true): void {
+  for (const instrumentation of [...runtime.instrumentations].filter(selected)) {
+    runtime.instrumentations.delete(instrumentation)
+    if (instrumentationOwners.get(instrumentation) === runtime) {
+      safelyDisable(() => {
+        instrumentation.disable()
+      })
     }
+  }
+}
+
+function isMetricsOnly(instrumentation: Instrumentation): boolean {
+  return METRICS_ONLY_INSTRUMENTATIONS.has(instrumentation.instrumentationName)
+}
+
+/** Leaves what only finishes earlier work: no instrumentation starts a span after this. */
+function stopNewInstrumentationSpans(runtime: ActiveRuntime): void {
+  for (const instrumentation of runtime.instrumentations) {
+    if (instrumentation.instrumentationName === UNDICI_INSTRUMENTATION) {
+      safelyDisable(() => {
+        const config = instrumentation.getConfig()
+        // disable() would also drop the events that end the spans of the requests in progress. This setting is
+        // read for new requests only.
+        instrumentation.setConfig({ ...config, enabled: false })
+        runtime.pausedInstrumentations.set(instrumentation, config.enabled !== false)
+      })
+    }
+  }
+  disableInstrumentations(
+    runtime,
+    (instrumentation) => !isMetricsOnly(instrumentation) && !runtime.pausedInstrumentations.has(instrumentation)
+  )
+}
+
+/** Disables all but the metrics-only instrumentations, which the last metric collection still needs. */
+function releaseInstrumentations(runtime: ActiveRuntime, retainedInstrumentations?: ReadonlySet<Instrumentation>): void {
+  for (const [instrumentation, enabled] of runtime.pausedInstrumentations) {
     safelyDisable(() => {
-      instrumentation.disable()
+      instrumentation.setConfig({ ...instrumentation.getConfig(), enabled })
     })
   }
+  runtime.pausedInstrumentations.clear()
+  // Instances the replacement configuration reuses must keep their patches:
+  // disable() flips only the private enabled flag, and registerInstrumentations
+  // skips enable() while getConfig().enabled is true, stranding them disabled.
+  for (const instrumentation of retainedInstrumentations ?? []) {
+    runtime.instrumentations.delete(instrumentation)
+  }
+  disableInstrumentations(runtime, (instrumentation) => !isMetricsOnly(instrumentation))
 }
 
 // NodeSDK.start() registers the OTel API globals but its shutdown() never
 // unregisters them, and the API refuses duplicate registration — leaving them
 // behind makes the next start() silently keep routing to this dead runtime.
 function releaseRuntimeGlobals(runtime: ActiveRuntime, retainedInstrumentations?: ReadonlySet<Instrumentation>): void {
-  disableInstrumentations(runtime, retainedInstrumentations)
+  releaseInstrumentations(runtime, retainedInstrumentations)
   if (globalsRegistrant !== runtime) {
     return
   }
@@ -237,12 +280,19 @@ async function settleWithDeadline(label: string, deadline: Deadline, operations:
   return errors
 }
 
-async function flushRuntime(runtime: ActiveRuntime, deadline: Deadline): Promise<void> {
-  const errors = await settleWithDeadline('forceFlush', deadline, [
+function processorFlushes(runtime: ActiveRuntime): Promise<void>[] {
+  return [
     ...runtime.spanProcessors.map(async (processor) => processor.forceFlush()),
     ...runtime.logRecordProcessors.map(async (processor) => processor.forceFlush()),
-    ...runtime.metricReaders.map(async (reader) => reader.forceFlush({ timeoutMillis: remainingTimeoutMillis(deadline) })),
-  ])
+  ]
+}
+
+function metricFlushes(runtime: ActiveRuntime, deadline: Deadline): Promise<void>[] {
+  return runtime.metricReaders.map(async (reader) => reader.forceFlush({ timeoutMillis: remainingTimeoutMillis(deadline) }))
+}
+
+async function flushRuntime(runtime: ActiveRuntime, deadline: Deadline): Promise<void> {
+  const errors = await settleWithDeadline('forceFlush', deadline, [...processorFlushes(runtime), ...metricFlushes(runtime, deadline)])
   if (errors.length === 1) {
     throw errors[0]
   }
@@ -361,18 +411,20 @@ async function shutdownRuntime(runtime: ActiveRuntime, options: ShutdownRuntimeO
   runtime.shutdownPromise = (async () => {
     removeProcessListeners(runtime)
     // Before the flush, so that the requests span processors send in it are not traced. A span that a processor
-    // records itself is still exported.
-    disableInstrumentations(runtime)
+    // records itself is still exported, and so is that of an application request that completes in the meantime.
+    stopNewInstrumentationSpans(runtime)
     const deadline = createDeadline(options.timeoutMillis)
     const errors: unknown[] = []
+    let metricFlush: Promise<unknown[]> | undefined
 
     try {
       if (options.flush !== false) {
-        try {
-          await flushRuntime(runtime, deadline)
-        } catch (e: unknown) {
-          errors.push(e)
-        }
+        const processorFlush = settleWithDeadline('forceFlush', deadline, processorFlushes(runtime))
+        metricFlush = settleWithDeadline('forceFlush', deadline, metricFlushes(runtime, deadline))
+        errors.push(...(await processorFlush))
+        // Spans that ended during the flush are sent by the SDK's own shutdown below. A slow metrics endpoint
+        // must leave time for it, and its flush can go on beside it.
+        await settleWithDeadline('metrics flush', { expiresAt: Date.now() + remainingTimeoutMillis(deadline) / 2 }, [metricFlush])
       }
 
       // Read after the flush: a configure() during it may have put a newer runtime on the same client.
@@ -396,6 +448,7 @@ async function shutdownRuntime(runtime: ActiveRuntime, options: ShutdownRuntimeO
         configureVariables()
       }
       errors.push(...(await settleWithDeadline('shutdown', deadline, [runtime.sdk.shutdown()])))
+      errors.push(...((await metricFlush) ?? []))
 
       if (errors.length === 1) {
         throw errors[0]
@@ -404,6 +457,7 @@ async function shutdownRuntime(runtime: ActiveRuntime, options: ShutdownRuntimeO
         throw new AggregateError(errors, 'logfire SDK: shutdown failed')
       }
     } finally {
+      disableInstrumentations(runtime)
       if (activeRuntime === runtime) {
         activeRuntime = undefined
       }
@@ -633,10 +687,10 @@ function startRuntime(fleet: FleetHook | undefined): void {
   const runtime: ActiveRuntime = {
     displacedPropagator,
     fleet,
-    instrumentations,
-    instrumentationsDisabled: false,
+    instrumentations: new Set(instrumentations),
     logRecordProcessors,
     metricReaders,
+    pausedInstrumentations: new Map(),
     processListeners: undefined,
     scope,
     sdk,
@@ -644,6 +698,9 @@ function startRuntime(fleet: FleetHook | undefined): void {
     spanProcessors,
   }
   activeRuntime = runtime
+  for (const instrumentation of instrumentations) {
+    instrumentationOwners.set(instrumentation, runtime)
+  }
   // Marked before start() so a mid-registration throw still gets its partially
   // registered globals disabled by the next teardown. Deliberately tracks the
   // attempt rather than registration success (registerGlobal refuses duplicates
