@@ -22,9 +22,9 @@ export const MAX_WAITING_SPANS = 10_000
  */
 export const MAX_HELD_SIZE = 32_000_000
 /** Bytes that a span takes in memory in addition to its size in a request. */
-export const HELD_SPAN_OVERHEAD = 1500
+export const HELD_SPAN_OVERHEAD = 500
 /** Bytes that a trace keeps in memory when its configuration belongs to it alone, as in a Durable Object. */
-const HELD_CONFIG_OVERHEAD = 4000
+const HELD_CONFIG_OVERHEAD = 5000
 
 /** How long an export that was given up counts as using memory. An exporter may never call back at all. */
 const ABANDONED_EXPORT_MS = 10 * EXPORT_DEADLINE_MS

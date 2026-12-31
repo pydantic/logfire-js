@@ -307,9 +307,9 @@ Spans are sent when the trace they belong to completes, one request at a time fo
 To stay within the memory of the isolate, some spans are dropped when there are too many, with a warning once per isolate:
 
 - At most 10,000 spans, or about 32 MB of them, wait for a request in flight. In a Durable Object, that is about 5,000 calls with one span each. Then new traces are dropped. A trace with an error replaces traces without one.
-- One trace can have about 32 MB of finished spans. Each span counts for at least 2 kB, so that is about 16,000 small spans. Then further spans are dropped, except for its first span. A span with an error replaces spans without one.
+- One trace can have about 32 MB of finished spans. Each span counts for at least 1 kB, so that is about 30,000 small spans. Then further spans are dropped, except for its first span. A span with an error replaces spans without one.
 
-After the handler, an invocation of a Worker waits for `forceFlush()` of your span processors for up to 30 seconds. When a processor that several invocations share did not finish in that time, the later ones wait for up to 5 seconds, until it finishes again. Calls of a Durable Object do not have such a time limit, and share flushes when more than 10 of one processor are running.
+After the handler, an invocation of a Worker waits for `forceFlush()` of your span processors for up to 30 seconds. When a processor that several invocations share did not finish in that time, the later ones wait for up to 5 seconds, until it finishes again. One of them every 30 seconds still waits for the full time. Calls of a Durable Object do not have such a time limit, and share flushes when more than 10 of one processor are running in the object.
 
 The exporter configured with a `url` splits large traces into requests of at most 512 spans and about 4 MB. It does not follow redirects, so configure the final URL of the endpoint.
 

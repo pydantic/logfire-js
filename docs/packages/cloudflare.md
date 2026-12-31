@@ -200,7 +200,7 @@ runtime to shut down after deployment. Use `ctx.waitUntil()` for any asynchronou
 work that should be included in request-lifetime telemetry.
 
 An isolate has 128 MB of memory, so the package limits the finished spans that it
-keeps: about 32 MB (or 16,000 small spans) for one trace, and about 32 MB (or 10,000 spans) that wait
+keeps: about 32 MB (or 30,000 small spans) for one trace, and about 32 MB (or 10,000 spans) that wait
 while an earlier export is still being sent. Past a limit it drops spans, keeps
 those with errors before others, and writes one warning to the console. Use the
 `sampling` option if a Worker regularly produces more.

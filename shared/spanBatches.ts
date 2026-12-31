@@ -2,8 +2,8 @@ import { Buffer } from 'node:buffer'
 
 interface SizedSpan {
   attributes: object
-  events: readonly { attributes?: object | undefined; name: string }[]
-  links: readonly { attributes?: object | undefined }[]
+  events?: readonly { attributes?: object | undefined; name: string }[]
+  links?: readonly { attributes?: object | undefined }[]
   name: string
 }
 
@@ -28,10 +28,10 @@ function textLength(text: unknown): number {
 /** Rough size of a span in an OTLP request, in bytes. */
 export function spanSize(span: SizedSpan): number {
   let size = SPAN_OVERHEAD + textLength(span.name) + attributesSize(span.attributes)
-  for (const event of span.events) {
+  for (const event of span.events ?? []) {
     size += textLength(event.name) + attributesSize(event.attributes)
   }
-  for (const link of span.links) {
+  for (const link of span.links ?? []) {
     size += attributesSize(link.attributes)
   }
   return size

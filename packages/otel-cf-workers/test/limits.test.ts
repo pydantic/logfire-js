@@ -181,6 +181,25 @@ describe('a span with a name that is not a string', () => {
   })
 })
 
+describe('many small spans', () => {
+  it('fit in one trace', async () => {
+    const exporter = new InMemorySpanExporter()
+    const handler = instrument(
+      {
+        fetch: () => {
+          for (let index = 0; index < 25_000; index += 1) {
+            trace.getTracer('app').startSpan('small').end()
+          }
+          return new Response('ok')
+        },
+      },
+      { ...baseConfig, exporter }
+    )
+    await sendRequest(handler)
+    expect(exporter.getFinishedSpans()).toHaveLength(25_001)
+  })
+})
+
 describe('traces that wait for an upload of a Durable Object', () => {
   it('are limited in size, and keep errors', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -345,6 +364,40 @@ describe('the waitUntil() promises of a Durable Object', () => {
     expect(endedAtFlush).toBe(4)
   })
 
+  it('do not wait for flushes that another object started', async () => {
+    let flushed = 0
+    const processor: SpanProcessor = {
+      forceFlush: async () => {
+        flushed += 1
+        return flushed <= 10 ? deferred<undefined>().promise.then(() => undefined) : Promise.resolve()
+      },
+      onEnd: () => undefined,
+      onStart: () => undefined,
+      shutdown: async () => Promise.resolve(),
+    }
+    const config = { ...otlpConfig, additionalSpanProcessors: [processor] }
+    await callMany(createRoom(config).room, 20)
+    expect(flushed).toBe(10)
+    const { room, settled } = createRoom(config)
+    room.say('hello')
+    expect(await settledWithin(settled(), 1000)).toBe(true)
+    expect(flushed).toBe(11)
+  })
+
+  it('share flushes of a simple processor between objects', async () => {
+    const { exporter, release } = heldExporter()
+    const shared = new SimpleSpanProcessor(exporter)
+    const forceFlush = vi.spyOn(shared, 'forceFlush')
+    const rooms = Array.from({ length: 50 }, () => createRoom({ ...otlpConfig, additionalSpanProcessors: [shared] }))
+    rooms.forEach(({ room }) => {
+      room.say('hello')
+    })
+    await flushMicrotasks()
+    release()
+    await Promise.all(rooms.map(async ({ settled }) => settled()))
+    expect(forceFlush.mock.calls.length).toBeLessThan(15)
+  })
+
   it('flush processors that each call brings before too many are kept', async () => {
     let flushed = 0
     const config = (): TraceConfig => ({
@@ -473,10 +526,13 @@ describe('a processor that invocations share', () => {
       await vi.advanceTimersByTimeAsync(2000)
       expect(await invoke(6000)).toBe(true)
       expect(await invoke(4000)).toBe(false)
-      await vi.advanceTimersByTimeAsync(2000)
+      await vi.advanceTimersByTimeAsync(20_000)
+      // One invocation in 30 seconds gets the full time.
+      expect(await invoke(6000)).toBe(false)
+      expect(await invoke(6000)).toBe(true)
       expect(warn.mock.calls).toEqual([
         [
-          'Logfire: forceFlush() of a span processor did not finish in 30 seconds. Until it finishes again, each invocation waits at most 5 seconds for this processor.',
+          'Logfire: forceFlush() of a span processor did not finish in 30 seconds. Until it finishes again, most invocations wait at most 5 seconds for this processor.',
         ],
       ])
 
