@@ -1,16 +1,25 @@
+import type { Span } from '@opentelemetry/api'
 import { context as ContextAPI, createContextKey, propagation, trace as TraceAPI } from '@opentelemetry/api'
 
+import type { ScrubbedNote } from '../AttributeScrubber'
+import { recordScrubbedNotes, scrubOrFail } from '../exportScrubbing'
 import { murmurhash3x64128 } from '../murmurhash'
 import { getOwn, setOwn } from '../ownRecord'
+import { toAttributeRecord } from '../attributeRecord'
 import { startSpan } from '../index'
 import { logfireApiConfig } from '../logfireApiConfig'
 import { PlatformAPIClient, encodePathSegment } from '../platform/http'
 import { PlatformHTTPError } from '../platform/errors'
+import { recordExceptionSafely, safeSetSpanAttribute } from '../spanException'
 import { expandReferences, findReferences, findReferencesAndErrors, firstCompositionError, MAX_COMPOSITION_DEPTH } from './composition'
 import type { ComposedReference, ExpandReferencesResult, ResolvedReference, TemplateSource } from './composition'
 import { VariableCompositionError, VariableRenderError } from './errors'
 import { copyValue } from './copyValue'
+import { hasChangedSinceExposed, rememberExposed } from './exposedInstances'
 import { parseSerializedValue } from './json'
+import { compilePattern, MAX_VALUE_LENGTH } from './linearPattern'
+import type { PatternTest } from './linearPattern'
+import { LiteralTexts } from './literalText'
 import { renderSerializedTemplate } from './template'
 import { TemplateEngineError } from './templateEngine'
 import { validateTemplateInputs } from './templateValidation'
@@ -738,6 +747,8 @@ export class LogfireRemoteVariableProvider implements VariableProvider {
             'Cache-Control': 'no-cache',
           },
           method: 'GET',
+          // As for every other request with the API key, the base URL is configured explicitly.
+          redirect: 'manual',
           signal: controller.signal,
         })
         if (!response.ok || response.body === null) {
@@ -885,8 +896,14 @@ interface ResolutionContext {
 interface ResolutionTelemetry {
   /** The rejected value and everything it was composed from. The codec's error can quote them. */
   exceptionSources: ComposedReference[]
+  /** Names that were looked up and that belong to a variable with a sensitive name, for example through an alias. */
+  sensitiveNames: Set<string>
   /** `ResolvedVariable.composedFrom` lists the failed attempt's references after a fallback. */
   valueSources: ComposedReference[]
+}
+
+function createTelemetry(): ResolutionTelemetry {
+  return { exceptionSources: [], sensitiveNames: new Set(), valueSources: [] }
 }
 
 interface ResolveAttempt<T> {
@@ -913,6 +930,7 @@ export class Variable<T> {
     if (options.templateInputsSchema !== undefined) {
       this.templateInputsSchema = options.templateInputsSchema
     }
+    freezeSharedDefault(this)
   }
 
   async get(options: VariableGetOptions = {}): Promise<ResolvedVariable<T>> {
@@ -949,43 +967,55 @@ export class Variable<T> {
       targeting_key: targetingKey,
     })
     try {
-      const telemetry: ResolutionTelemetry = { exceptionSources: [], valueSources: [] }
+      const telemetry = createTelemetry()
       const result = await this.resolve(targetingKey, attributes, label, telemetry)
-      span.setAttribute('name', result.name)
-      span.setAttribute('reason', result.reason)
+      const nameIsSensitive = isNameScrubbed(this.name) || telemetry.sensitiveNames.has(this.name)
+      const details: Record<string, string | number> = { name: result.name, reason: result.reason }
       if (result.label !== undefined) {
-        span.setAttribute('label', result.label)
+        details['label'] = result.label
       }
       if (result.version !== undefined) {
-        span.setAttribute('version', result.version)
+        details['version'] = result.version
       }
       if (result.composedFrom.length > 0) {
-        span.setAttribute('composed_from', JSON.stringify(result.composedFrom.map(toComposedFromAttribute)))
+        details['composed_from'] = JSON.stringify(result.composedFrom.map(toComposedFromAttribute))
       }
-      if (isNameScrubbed(this.name)) {
+      const notes: ScrubbedNote[] = []
+      setDetails(span, details, notes)
+      if (nameIsSensitive) {
         span.setAttribute('value', '[Scrubbed: the variable name matches a scrubbing pattern]')
-      } else if (hasScrubbedSource(telemetry.valueSources)) {
+      } else if (hasScrubbedSource(telemetry.valueSources, telemetry.sensitiveNames)) {
         span.setAttribute('value', '[Scrubbed: composed from a scrubbed variable value]')
       } else {
-        try {
-          span.setAttribute('value', serializeWithCodec(this.codec, result.value))
-        } catch {
-          span.setAttribute('value', formatUnknown(result.value))
-        }
+        setDetails(span, { value: this.describeValue(result.value) }, notes)
       }
       if (
         result.exception !== undefined &&
-        (hasScrubbedSource(telemetry.exceptionSources) || (isNameScrubbed(this.name) && !isTemplateError(result.exception)))
+        (hasScrubbedSource(telemetry.exceptionSources, telemetry.sensitiveNames) || (nameIsSensitive && !isTemplateError(result.exception)))
       ) {
         span.recordException(
           new Error(`Variable resolution failed (${errorName(result.exception)}). Details withheld because scrubbing redacts the value`)
         )
       } else if (result.exception !== undefined) {
-        span.recordException(result.exception instanceof Error ? result.exception : formatUnknown(result.exception))
+        recordExceptionSafely(
+          span,
+          result.exception instanceof Error ? result.exception : formatUnknown(result.exception),
+          result.exception,
+          notes
+        )
       }
+      recordScrubbedNotes(span, notes)
       return result
     } finally {
       span.end()
+    }
+  }
+
+  private describeValue(value: T): string {
+    try {
+      return serializeWithCodec(this.codec, value)
+    } catch {
+      return formatUnknown(value)
     }
   }
 
@@ -993,7 +1023,7 @@ export class Variable<T> {
     targetingKey: string | undefined,
     attributes: Record<string, unknown>,
     label: string | undefined,
-    telemetry: ResolutionTelemetry = { exceptionSources: [], valueSources: [] }
+    telemetry: ResolutionTelemetry = createTelemetry()
   ): Promise<ResolvedVariable<T>> {
     const context: ResolutionContext = {
       attributes,
@@ -1072,7 +1102,14 @@ export class Variable<T> {
     const overrideValue = await resolveMaybeFunction(value, context.targetingKey, context.attributes)
     const serializedText = this.serializeLocalValue(overrideValue, typeof value === 'function')
     if (serializedText === undefined) {
-      return new ResolvedVariable({ name: this.name, reason: 'context_override', value: copyLocalValue(this.codec, overrideValue) })
+      return withRenderSource(
+        new ResolvedVariable({
+          name: this.name,
+          reason: 'context_override',
+          value: copyLocalValue(this.codec, overrideValue, undefined),
+        }),
+        'literal'
+      )
     }
 
     const serialized = toSerializedResolved(serializedText, { name: this.name, reason: 'context_override' })
@@ -1117,6 +1154,9 @@ export class Variable<T> {
 
     if (label !== undefined && providerResult.value === undefined && providerResult.label === undefined) {
       providerResult = await context.provider.getSerializedValue(name, context.targetingKey, context.attributes)
+    }
+    if ([providerResult.name, ...(configAliases.get(providerResult) ?? [])].some(isNameScrubbed)) {
+      context.telemetry.sensitiveNames.add(name)
     }
     if (providerResult.value !== undefined) {
       return providerResult
@@ -1167,7 +1207,7 @@ export class Variable<T> {
     }
 
     try {
-      const deserializer = (value: string): T => this.codec.parse(parseSerializedValue(value))
+      const deserializer = (value: string): T => parseForCaller(this, parseSerializedValue(value))
       const value = deserializer(serializedValue)
       const init: ResolvedVariableInit<T> = {
         composedFrom,
@@ -1308,10 +1348,12 @@ export class Variable<T> {
   ): Promise<ResolvedVariable<T>> {
     try {
       const { serialized, value } = await this.getDefaultCached(context)
+      // The application can replace or extend the default after it defined the variable.
+      freezeSharedDefault(this)
       const init: ResolvedVariableInit<T> = {
         name: this.name,
         reason: options.reason ?? 'code_default',
-        value: copyLocalValue(this.codec, value),
+        value: copyLocalValue(this.codec, value, serialized?.value),
       }
       if (options.composedFrom !== undefined) {
         init.composedFrom = options.composedFrom
@@ -1325,7 +1367,11 @@ export class Variable<T> {
       if (options.version !== undefined) {
         init.version = options.version
       }
-      return withRenderSource(new ResolvedVariable(init), serialized?.literal === true ? 'literal' : undefined)
+      // Never `undefined`, which renders the text of the returned value.
+      return withRenderSource(
+        new ResolvedVariable(init),
+        serialized === undefined || serialized.literal ? 'literal' : { literals: new LiteralTexts(), serializedValue: serialized.value }
+      )
     } catch (error) {
       emitResolutionWarning(
         `Variable '${this.name}' could not be resolved and its code default raised; returning undefined: ${describeError(error)}`
@@ -1350,7 +1396,7 @@ export class Variable<T> {
     if (!context.defaultCache.has(this)) {
       try {
         const value = await resolveMaybeFunction(this.defaultValue, context.targetingKey, context.attributes)
-        const serialized = this.serializeLocalValue(value, typeof this.defaultValue === 'function')
+        const serialized = typeof this.defaultValue === 'function' ? this.serializeLocalValue(value, true) : staticDefaultText(this)
         context.defaultCache.set(this, { ok: true, serialized, value })
       } catch (error) {
         context.defaultCache.set(this, { error, ok: false })
@@ -1375,18 +1421,21 @@ export class Variable<T> {
   }
 
   private serializeLocalValue(value: T, fromFunction: boolean): SerializedText | undefined {
+    if (!fromFunction) {
+      return staticText(this.codec, value)
+    }
     const serialized = trySerializeWithCodec(this.codec, value)
     if (serialized === undefined) {
       return undefined
     }
     // A function returns a finished value. Templates belong in static defaults and provider values.
-    if (fromFunction && !this.warnedFunctionTemplate && (serialized.includes('@{') || serialized.includes('{{'))) {
+    if (!this.warnedFunctionTemplate && (serialized.includes('@{') || serialized.includes('{{'))) {
       this.warnedFunctionTemplate = true
       emitResolutionWarning(
         `Variable '${this.name}' function returned template syntax. Function results are plain text, so it is not composed or rendered.`
       )
     }
-    return { literal: fromFunction, value: serialized }
+    return { literal: true, value: serialized }
   }
 }
 
@@ -1436,18 +1485,83 @@ function trySerializeWithCodec<T>(codec: VariableCodec<T>, value: T): string | u
 /**
  * Returns a value that the caller can change without changing the process-wide default or override.
  * Values that resolve normally are already fresh, because the codec parses them on every call.
+ *
+ * @param serialized The text of `original`, from which the codec can rebuild class instances.
  */
-function copyLocalValue<T>(codec: VariableCodec<T>, original: T): T {
-  const { sharesInstances, value } = copyValue(original)
-  // Only a codec with its own `serialize` knows how to rebuild class instances.
-  if (sharesInstances && codec.serialize !== undefined) {
+function copyLocalValue<T>(codec: VariableCodec<T>, original: T, serialized: string | undefined): T {
+  const { hasInstances, sharedObjects, value } = copyValue(original)
+  if (sharedObjects.length === 0) {
+    return value
+  }
+  if (hasInstances && serialized !== undefined) {
     try {
-      return codec.parse(parseSerializedValue(codec.serialize(original)))
+      const rebuilt = codec.parse(parseSerializedValue(serialized))
+      if (rebuilt !== original) {
+        return rebuilt
+      }
     } catch {
-      return value
+      // The codec rejects its own default, so only the instance itself is left.
     }
   }
+  rememberExposed([original as object, ...sharedObjects])
   return value
+}
+
+/** A codec can answer an invalid value with the default itself, as a schema with a catch value does. */
+function parseForCaller<T>(variable: Variable<T>, input: unknown): T {
+  const value = variable.codec.parse(input)
+  if (typeof value !== 'object' || value !== variable.defaultValue) {
+    return value
+  }
+  freezeSharedDefault(variable)
+  return copyLocalValue(variable.codec, value, undefined)
+}
+
+interface FrozenDefault {
+  codec: unknown
+  text: SerializedText
+  value: unknown
+}
+
+const frozenDefaults = new WeakMap<object, FrozenDefault>()
+
+/**
+ * The text of a static default, which is a template. When a caller can reach the default through a returned value,
+ * the text is read only once: what callers add to it later, such as a user's message, must never become a template.
+ */
+function staticDefaultText<T>(variable: Variable<T>): SerializedText | undefined {
+  const frozen = frozenDefault(variable)
+  return frozen === undefined ? staticText(variable.codec, variable.defaultValue as T) : frozen.text
+}
+
+function frozenDefault<T>(variable: Variable<T>): FrozenDefault | undefined {
+  const frozen = frozenDefaults.get(variable)
+  // Both are public fields that the application can replace.
+  return frozen?.codec === variable.codec && Object.is(frozen.value, variable.defaultValue) ? frozen : undefined
+}
+
+function staticText<T>(codec: VariableCodec<T>, value: T): SerializedText | undefined {
+  const text = trySerializeWithCodec(codec, value)
+  return text === undefined ? undefined : { literal: hasChangedSinceExposed(value, codec.serialize === undefined), value: text }
+}
+
+function freezeSharedDefault<T>(variable: Variable<T>): void {
+  if (typeof variable.defaultValue === 'function' || frozenDefault(variable) !== undefined || !sharesState(variable.defaultValue)) {
+    return
+  }
+  const text = staticDefaultText(variable)
+  // A default that is not ready yet can still get a text later.
+  if (text !== undefined) {
+    frozenDefaults.set(variable, { codec: variable.codec, text, value: variable.defaultValue })
+  }
+}
+
+function sharesState(value: unknown): boolean {
+  try {
+    return copyValue(value).sharedObjects.length > 0
+  } catch {
+    return true
+  }
 }
 
 function emitResolutionWarning(message: string): void {
@@ -1491,10 +1605,10 @@ export class TemplateVariable<T, InputsT extends Record<string, unknown>> extend
         this.checkTemplateInputs(source?.serializedValue ?? serializedValue, resolved.label)
       }
       const renderedSerializedValue = renderResolved(resolved, serializedValue, inputs)
-      const renderedValue = this.codec.parse(JSON.parse(renderedSerializedValue))
+      const renderedValue = parseForCaller(this, JSON.parse(renderedSerializedValue))
       const init: ResolvedVariableInit<T> = {
         composedFrom: resolved.composedFrom,
-        deserializer: (value) => this.codec.parse(parseSerializedValue(value)),
+        deserializer: (value) => parseForCaller(this, parseSerializedValue(value)),
         name: resolved.name,
         reason: resolved.reason,
         serializedValue: renderedSerializedValue,
@@ -1537,7 +1651,10 @@ export class TemplateVariable<T, InputsT extends Record<string, unknown>> extend
       return resolved.value
     }
     try {
-      return copyLocalValue(this.codec, await resolveDefaultForVariable(this, options))
+      const value = await resolveDefaultForVariable(this, options)
+      freezeSharedDefault(this)
+      const serialized = typeof this.defaultValue === 'function' ? trySerializeWithCodec(this.codec, value) : staticDefaultText(this)?.value
+      return copyLocalValue(this.codec, value, serialized)
     } catch (error) {
       emitResolutionWarning(
         `Variable '${this.name}' could not be rendered and its code default raised; returning undefined: ${describeError(error)}`
@@ -1636,8 +1753,8 @@ function staticCompositionRefs(variable: VariableDefinition): string[] {
   if (!(variable instanceof Variable) || typeof variable.defaultValue === 'function') {
     return []
   }
-  const serialized = trySerializeWithCodec(variable.codec, variable.defaultValue)
-  return serialized === undefined ? [] : findReferences(serialized)
+  const serialized = staticDefaultText(variable)
+  return serialized === undefined ? [] : findReferences(serialized.value)
 }
 
 function warnPlainComposesTemplate(plainName: string, templateName: string): void {
@@ -2050,7 +2167,7 @@ function getStaticSerializedDefault(variable: VariableDefinition | undefined): s
   if (!(variable instanceof Variable) || typeof variable.defaultValue === 'function') {
     return undefined
   }
-  return trySerializeWithCodec(variable.codec, variable.defaultValue)
+  return staticDefaultText(variable)?.value
 }
 
 function resolveLabelSourceForValidation(
@@ -2487,12 +2604,25 @@ async function getSerializedValueForLabel(
  * Composition copies a field out of a referenced value, so the key that makes the scrubber redact
  * it (`password`) is gone from the composed text. The composed value is recorded like its source.
  */
-function hasScrubbedSource(references: ComposedReference[]): boolean {
+function hasScrubbedSource(references: ComposedReference[], sensitiveNames: ReadonlySet<string>): boolean {
   return references.some(
     (reference) =>
-      (reference.value !== undefined && (isNameScrubbed(reference.name) || isScrubbed(reference.value))) ||
-      (reference.composedFrom !== undefined && hasScrubbedSource(reference.composedFrom))
+      (reference.value !== undefined &&
+        (sensitiveNames.has(reference.name) || isNameScrubbed(reference.name) || isScrubbed(reference.value))) ||
+      (reference.composedFrom !== undefined && hasScrubbedSource(reference.composedFrom, sensitiveNames))
   )
+}
+
+/**
+ * The span is scrubbed here and not only on export, because an application can use this package with a tracer
+ * provider that has no export pass.
+ */
+function setDetails(span: Span, details: Record<string, string | number>, notes: ScrubbedNote[]): void {
+  for (const [key, value] of Object.entries(details)) {
+    const isSafe = typeof value === 'number' || logfireApiConfig.scrubber.isSafeAttributeKey?.(key) === true
+    const scrubbed = isSafe ? value : scrubOrFail(['attributes', key], value, notes)
+    safeSetSpanAttribute(span, key, typeof scrubbed === 'string' || typeof scrubbed === 'number' ? scrubbed : JSON.stringify(scrubbed))
+  }
 }
 
 /** The value is recorded apart from the variable's name, so the scrubber cannot connect the two. */
@@ -2652,11 +2782,19 @@ function serializeWithCodec<T>(codec: VariableCodec<T>, value: T): string {
   return codec.serialize?.(value) ?? JSON.stringify(value)
 }
 
+function staticExample<T>(variable: Variable<T>): string | null {
+  const text = staticDefaultText(variable)
+  if (text === undefined) {
+    return serializeWithCodec(variable.codec, variable.defaultValue as T)
+  }
+  return text.literal ? null : text.value
+}
+
 function variableToConfig<T>(variable: Variable<T>): VariableConfig {
   const isFunctionDefault = typeof variable.defaultValue === 'function'
   return {
     description: variable.description ?? null,
-    example: isFunctionDefault ? null : serializeWithCodec(variable.codec, variable.defaultValue as T),
+    example: isFunctionDefault ? null : staticExample(variable),
     json_schema: variable.codec.jsonSchema ?? null,
     labels: {},
     name: variable.name,
@@ -2678,7 +2816,7 @@ function resolveSerializedValue(
     return new SerializedResolvedVariable({ name, reason: 'unrecognized_variable', value: undefined })
   }
   const resolved = resolveValue(variableConfig, targetingKey, attributes)
-  return serializedResolvedFromValue(variableConfig.name, resolved)
+  return serializedResolvedFromValue(variableConfig, resolved)
 }
 
 function resolveSerializedValueForLabel(config: VariablesConfig, name: string, label: string): SerializedResolvedVariable {
@@ -2695,15 +2833,18 @@ function resolveVariableConfigForLabel(config: VariableConfig, label: string): S
     return new SerializedResolvedVariable({ name: config.name, reason: 'resolved', value: undefined })
   }
   const followed = followRef(config, labeled)
-  return serializedResolvedFromValue(config.name, {
+  return serializedResolvedFromValue(config, {
     label,
     serializedValue: followed.serializedValue,
     version: followed.version,
   })
 }
 
+// Kept outside `SerializedResolvedVariable`, which is public.
+const configAliases = new WeakMap<SerializedResolvedVariable, readonly string[]>()
+
 function serializedResolvedFromValue(
-  name: string,
+  { aliases, name }: VariableConfig,
   resolved: { label: string | undefined; serializedValue: string | undefined; version: number | undefined }
 ): SerializedResolvedVariable {
   const init: SerializedResolvedVariableInit = {
@@ -2717,7 +2858,11 @@ function serializedResolvedFromValue(
   if (resolved.version !== undefined) {
     init.version = resolved.version
   }
-  return new SerializedResolvedVariable(init)
+  const result = new SerializedResolvedVariable(init)
+  if (Array.isArray(aliases)) {
+    configAliases.set(result, aliases)
+  }
+  return result
 }
 
 function resolveValue(
@@ -2831,7 +2976,7 @@ function matchesCondition(condition: Condition, attributes: Record<string, unkno
       return attributes[condition.attribute] !== condition.value
     case 'value-does-not-match-regex': {
       const value = attributes[condition.attribute]
-      return typeof value !== 'string' || (isPatternValue(value) && !new RegExp(condition.pattern, 'u').test(value))
+      return typeof value !== 'string' || (isPatternValue(value) && !matchesPattern(condition, value))
     }
     case 'value-equals':
       return attributes[condition.attribute] === condition.value
@@ -2841,21 +2986,32 @@ function matchesCondition(condition: Condition, attributes: Record<string, unkno
       return condition.values.every((value) => value !== attributes[condition.attribute])
     case 'value-matches-regex': {
       const value = attributes[condition.attribute]
-      return typeof value === 'string' && isPatternValue(value) && new RegExp(condition.pattern, 'u').test(value)
+      return typeof value === 'string' && isPatternValue(value) && matchesPattern(condition, value)
     }
     default:
       return assertNever(condition)
   }
 }
 
-// Conditions match short identifiers such as a plan or an email address. Matching time grows with length.
-const MAX_PATTERN_VALUE_LENGTH = 512
+// Conditions match short identifiers such as a plan or an email address. Matching time grows with length, and very fast
+// for the patterns that only `RegExp` can match.
 
 /**
  * A longer value fails both the positive and the negative condition, so it never selects an override.
  */
 function isPatternValue(value: string): boolean {
-  return value.length <= MAX_PATTERN_VALUE_LENGTH
+  return value.length <= MAX_VALUE_LENGTH
+}
+
+const compiledPatterns = new WeakMap<object, { pattern: string; test: PatternTest }>()
+
+function matchesPattern(condition: ValueDoesNotMatchRegex | ValueMatchesRegex, value: string): boolean {
+  let compiled = compiledPatterns.get(condition)
+  if (compiled?.pattern !== condition.pattern) {
+    compiled = { pattern: condition.pattern, test: compilePattern(condition.pattern) }
+    compiledPatterns.set(condition, compiled)
+  }
+  return compiled.test(value)
 }
 
 function normalizeVariablesConfig(data: unknown): VariablesConfig {
@@ -3115,12 +3271,15 @@ function getMergedAttributes(attributes: Record<string, unknown> | undefined): R
       }
     }
   }
-  if (attributes !== undefined) {
-    for (const [key, value] of Object.entries(attributes)) {
-      merged.set(key, value)
-    }
+  for (const [key, value] of Object.entries(isAttributeRecord(attributes) ? attributes : toAttributeRecord(attributes))) {
+    merged.set(key, value)
   }
   return Object.fromEntries(merged)
+}
+
+/** Conditions can use every key of a record. For another value, `Object.entries` throws or splits it into characters. */
+function isAttributeRecord(attributes: unknown): attributes is Record<string, unknown> {
+  return typeof attributes === 'object' && attributes !== null && !(attributes instanceof String) && !ArrayBuffer.isView(attributes)
 }
 
 function shouldInstrumentVariables(): boolean {

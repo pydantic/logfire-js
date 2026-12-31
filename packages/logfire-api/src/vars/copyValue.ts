@@ -1,6 +1,8 @@
 export interface CopiedValue<T> {
-  /** Whether the copy still shares a class instance with the original. */
-  sharesInstances: boolean
+  /** Whether the copy still holds a class instance of the original. */
+  hasInstances: boolean
+  /** The objects of the original whose data the copy can still reach. */
+  sharedObjects: object[]
   value: T
 }
 
@@ -13,7 +15,8 @@ export function copyValue<T>(original: T): CopiedValue<T> {
   const copies = new Map<object, unknown>()
   // A queue and not recursion, because a function default can return deeply nested input.
   const pending: (() => void)[] = []
-  let sharesInstances = false
+  let hasInstances = false
+  const sharedObjects = new Set<object>()
 
   const register = <C extends object>(value: object, copied: C): C => {
     copies.set(value, copied)
@@ -21,7 +24,12 @@ export function copyValue<T>(original: T): CopiedValue<T> {
       for (const key of Reflect.ownKeys(value)) {
         const descriptor = Object.getOwnPropertyDescriptor(value, key) as PropertyDescriptor
         if ('value' in descriptor) {
+          if (typeof descriptor.value === 'function') {
+            sharedObjects.add(value)
+          }
           descriptor.value = copy(descriptor.value)
+        } else {
+          sharedObjects.add(value)
         }
         Object.defineProperty(copied, key, descriptor)
       }
@@ -69,9 +77,14 @@ export function copyValue<T>(original: T): CopiedValue<T> {
     }
     const isArray = Array.isArray(value) && isBuiltInArrayPrototype(prototype)
     if (isArray || prototype === null || Object.getPrototypeOf(prototype) === null) {
+      // A root object of the application's own can hold data. `Object.prototype` of any realm has this method.
+      if (!isArray && prototype !== null && !Object.hasOwn(prototype, 'propertyIsEnumerable')) {
+        sharedObjects.add(value)
+      }
       return register(value, isArray ? [] : (Object.create(prototype) as object))
     }
-    sharesInstances = true
+    hasInstances = true
+    sharedObjects.add(value)
     return value
   }
 
@@ -79,7 +92,7 @@ export function copyValue<T>(original: T): CopiedValue<T> {
   for (let fill = pending.pop(); fill !== undefined; fill = pending.pop()) {
     fill()
   }
-  return { sharesInstances, value }
+  return { hasInstances, sharedObjects: [...sharedObjects], value }
 }
 
 /** Arrays from another realm have their own `Array.prototype`, which also sits right above an `Object.prototype`. */
