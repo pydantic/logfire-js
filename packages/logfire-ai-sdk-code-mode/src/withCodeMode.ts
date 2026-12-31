@@ -171,6 +171,7 @@ export class CodeModeAgent<
  *
  * Each `generate()` or `stream()` call gets its own sandbox session and closes it when the call ends, so Python
  * state lasts for one call. A run that pauses for a tool approval resumes in a new call, with a fresh session.
+ * A `stream()` call runs to its end even when the client disconnects. To stop it then, pass the request's `abortSignal`.
  * For per-call tool context, such as the current user, return `toolsContext: { run_code: { toolName: context } }`
  * from the agent's `prepareCall`.
  * A `prepareCall` that returns `tools` without `run_code` turns code mode off for that call.

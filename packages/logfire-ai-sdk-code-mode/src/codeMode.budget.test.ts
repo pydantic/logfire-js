@@ -93,12 +93,16 @@ describe('telemetry', () => {
       throw new Error('broken')
     },
   })
-  const source = 'await page(note="private")\ntry:\n    await failing(note="private")\nexcept Exception as e:\n    r = str(e)\nr'
+  const source =
+    'await page(note="argument-marker-5d1c")\ntry:\n    await failing(note="argument-marker-5d1c")\nexcept Exception as e:\n    r = str(e)\nr'
 
   test('records the arguments by default', async () => {
     await using code = codeMode({ tools: { page, failing }, sandboxes: pool, typeCheck: 'off' })
     await runCode(code, { code: source })
-    expect(spans.getFinishedSpans().map(({ attributes }) => attributes['arguments'])).toEqual(['{"note":"private"}', '{"note":"private"}'])
+    expect(spans.getFinishedSpans().map(({ attributes }) => attributes['arguments'])).toEqual([
+      '{"note":"argument-marker-5d1c"}',
+      '{"note":"argument-marker-5d1c"}',
+    ])
   })
 
   test('leaves the arguments out with recordInputs: false', async () => {
@@ -106,7 +110,7 @@ describe('telemetry', () => {
     expect(await runCode(code, { code: source })).toBe('broken')
     const finished = spans.getFinishedSpans()
     expect(finished.map(({ attributes }) => attributes['tool_name'])).toEqual(['page', 'failing'])
-    expect(JSON.stringify(finished.map(({ attributes, events }) => ({ attributes, events })))).not.toContain('private')
+    expect(JSON.stringify(finished.map(({ attributes, events }) => ({ attributes, events })))).not.toContain('argument-marker-5d1c')
   })
 
   test('records nothing with isEnabled: false, and calls still work', async () => {

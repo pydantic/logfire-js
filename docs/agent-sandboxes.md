@@ -161,8 +161,10 @@ try {
 ```
 
 With `streamText`, the function returns before the stream is read, so a block-scoped close would end the session too
-early. Call `code.closeWhenDone(result)` instead, which closes once the stream finishes, fails or is aborted. A session
-also ends after `idleTimeout` milliseconds without a call (default 300,000, five minutes).
+early. Call `code.closeWhenDone(result)` instead, which closes once the stream finishes, fails or is aborted. It reads
+the result to its end, so the model and the tools keep running after the client disconnects. To stop the run then, pass
+the request's signal: `streamText({ ..., abortSignal: request.signal })`. A session also ends after `idleTimeout`
+milliseconds without a call (default 300,000, five minutes).
 
 Calling a tool from the sandbox skips the AI SDK's own call handling. These parts of it do not apply to calls that
 sandbox code makes:
@@ -203,6 +205,10 @@ sandbox code makes:
 - A tool result is sent to the sandbox as JSON. A `Map` becomes a dict and a `Set` becomes a list. Arguments that JSON
   cannot carry to a tool are refused: `nan`, and the keys `__proto__` and `constructor.prototype`.
 
+Agent Sandboxes has its own [resource limits](https://pydantic.dev/docs/logfire/agent-sandboxes/limits/), which apply
+next to `limits`: 50 milliseconds of processing time per run, without the time spent waiting for your tools, and 20 MiB
+of memory and 1,000 function calls per session. Do heavy work in a tool and return only the data that the code needs.
+
 If you pass your own `sandboxes`, set its `requestTimeout`, which Monty takes in seconds, above `limits.timeout`, so that a long snippet gets the
 time-limit message instead of a dropped connection. `codeMode()` does this for the pool it creates.
 
@@ -219,7 +225,8 @@ const { text } = await agent.generate({ prompt })
 ```
 
 Each `generate()` or `stream()` call gets its own sandbox session and closes it when the call ends, including on error
-and abort, so Python state lasts for one call. A run that pauses for a tool approval resumes in a new call, with a fresh
+and abort, so Python state lasts for one call. A `stream()` call runs to its end even when the client disconnects, unless
+you pass the request's `abortSignal`. A run that pauses for a tool approval resumes in a new call, with a fresh
 session. The agent works with `createAgentUIStreamResponse()`, and earlier `run_code` results in the conversation
 history reach the model the same way as with `codeMode()`. Without `sandboxes`, the agent creates one
 `agentSandboxes()` pool on first use and shares it across calls; close it with `await agent.close()` when your
