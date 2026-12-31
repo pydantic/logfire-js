@@ -1,5 +1,40 @@
 # @pydantic/otel-cf-workers
 
+## 2.3.0
+
+### Minor Changes
+
+- 21b3b4e: Make email header capture opt-in for Cloudflare Workers, as it already is for request and response headers. Email handler spans no longer record every message header as `email.header.<name>`. To keep the headers you use, select them with the new `handlers.email.captureHeaders` option, for example `['subject']`, or set it to `true` for all headers. The recipient and the `Message-Id` are still recorded.
+- 21b3b4e: Send Cloudflare Workers spans in fewer, smaller requests:
+  
+  - Traces that complete while an upload is in flight are sent together in the next one. Logs written in `ctx.waitUntil()` and calls to one Durable Object no longer make one request each.
+  - A large trace is split into requests of at most 512 spans and about 4 MB.
+  - When more than 10,000 spans wait for an upload, new traces are dropped with a warning once per isolate.
+  
+  The export no longer starts a timer in Durable Objects, which could stall an object that waits on its own timer in `blockConcurrencyWhile()`. In a Worker handler, the end of an invocation no longer waits for uploads that another invocation started, and it waits at most 30 seconds for a custom span processor to flush.
+  
+  Requests that an exporter or span processor makes while exporting are no longer traced, which could make a `fetch`-based exporter export its own requests without end.
+- 21b3b4e: Run `additionalSpanProcessors` before the export for every span. The last span of a trace was exported before they received it, so edits made in `onEnd` were missing from it. With `@pydantic/logfire-cf-workers`, these processors now receive that span before scrubbing, like every other span and as documented.
+  
+  The name of a `fetch` handler span now follows its `url.path` attribute when a post-processor or span processor changes it, and a name set with `updateName()` in the handler is kept.
+
+### Patch Changes
+
+- 21b3b4e: Apply Cloudflare Workers configuration as written:
+  
+  - Calling `instrument()` again with the same handler object returns a new handler and leaves the configuration of the first one in place. Use the returned handler.
+  - Options that a configuration class defines as methods or getters are applied.
+  - `propagation.extract()` and `propagation.inject()` report an error from the propagator to the OpenTelemetry diagnostic logger instead of throwing it.
+  - Acronyms in names of outgoing `cf` properties are kept as one word: `userJWT` is recorded as `cf.user_jwt` instead of `cf.user_j_w_t`.
+  - The warning about a span started outside an instrumented handler no longer contains the span name.
+- 21b3b4e: Do not follow redirects when exporting from Cloudflare Workers. The exporters report a redirect as a failed export, so set `LOGFIRE_BASE_URL`, `baseUrl`, or the exporter `url` to the final URL of the endpoint. The console exporter of `@pydantic/logfire-cf-workers` no longer prints the trace state of a span, its parent, and its links.
+- 21b3b4e: Keep the behavior of the Cloudflare runtime in instrumented code:
+  
+  - Instrumented bindings, D1 statements, and Durable Objects can be converted to a string again, and members inherited from `Object.prototype` are no longer traced or callable as Durable Object methods.
+  - `fetch` keeps the `encodeResponseBody` option.
+  - Storage, KV, D1, and Analytics Engine calls no longer fail when the SDK cannot describe their arguments, such as `storage.put()` with a `null` key or `kv.get()` with `null` options.
+  - `instrumentDO()` keeps a `ctx` or `env` that the class replaced with its own value. Bindings read from such an `env` are not traced.
+
 ## 2.2.0
 
 ### Minor Changes

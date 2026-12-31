@@ -1,5 +1,27 @@
 # @pydantic/logfire-cf-workers
 
+## 2.4.0
+
+### Minor Changes
+
+- 21b3b4e: Make email header capture opt-in for Cloudflare Workers, as it already is for request and response headers. Email handler spans no longer record every message header as `email.header.<name>`. To keep the headers you use, select them with the new `handlers.email.captureHeaders` option, for example `['subject']`, or set it to `true` for all headers. The recipient and the `Message-Id` are still recorded.
+
+### Patch Changes
+
+- 21b3b4e: Run `additionalSpanProcessors` before the export for every span. The last span of a trace was exported before they received it, so edits made in `onEnd` were missing from it. With `@pydantic/logfire-cf-workers`, these processors now receive that span before scrubbing, like every other span and as documented.
+  
+  The name of a `fetch` handler span now follows its `url.path` attribute when a post-processor or span processor changes it, and a name set with `updateName()` in the handler is kept.
+- 21b3b4e: Do not follow redirects when exporting from Cloudflare Workers. The exporters report a redirect as a failed export, so set `LOGFIRE_BASE_URL`, `baseUrl`, or the exporter `url` to the final URL of the endpoint. The console exporter of `@pydantic/logfire-cf-workers` no longer prints the trace state of a span, its parent, and its links.
+- Updated dependencies [b2e6cbd]
+- Updated dependencies [21b3b4e]
+- Updated dependencies [21b3b4e]
+- Updated dependencies [21b3b4e]
+- Updated dependencies [21b3b4e]
+- Updated dependencies [21b3b4e]
+- Updated dependencies [21b3b4e]
+  - logfire@0.29.1
+  - @pydantic/otel-cf-workers@2.3.0
+
 ## 2.3.12
 
 ### Patch Changes
