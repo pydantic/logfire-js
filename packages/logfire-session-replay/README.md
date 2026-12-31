@@ -145,6 +145,22 @@ change of user. To keep the last events of a user who
 signs out, call `await replay.flush()` before you change the user or the
 credentials.
 
+Replay reads `headers` and a `token` function when it sends a chunk, not when it
+records the events, and it cannot tell the token of another account from a
+refreshed token. If the credentials depend on the user or the tenant:
+
+- Set `getUser`, or `getDistinctId` if you do not use `getUser`. Without them, events
+  that were recorded for one account can be sent with the credentials of the next one.
+  While `getUser` returns a user, only the ID of that user counts.
+- Return an ID that changes whenever the credentials change to another account. If one
+  user can switch tenant, include the tenant in the ID, such as `acme:42`. Change the
+  ID before the credentials or together with them, not after.
+- If you cannot return such an ID, call `await replay.stop()` before the account
+  changes, and start replay again after a page load. Do the same before a sign-out if
+  the credentials change then, because a sign-out keeps the recorded events. `flush()`
+  is not sufficient: replay that waits for an error, or for `minSessionDurationMs`,
+  keeps its buffer.
+
 ## Startup Errors
 
 `startSessionReplay()` throws when the recorder cannot start on the page.
@@ -473,8 +489,10 @@ rrweb resolves relative URLs in a stylesheet against the page address. Where a
 pattern in `redactUrlPatterns` matches, the recorder removes the credentials and
 the query that such a URL takes over from the page. A query of the URL's own, such
 as `?v=4`, stays, because the font or stylesheet can depend on it. Replay removes
-a query when it cannot tell where it comes from: when it holds a `/`, or when the
-URL has the origin of the page and the page query starts with the same text.
+a query that holds a `/`. If the query of the page, of its base address, or of a
+recorded frame holds a `/`, replay also removes the query of a URL with the same path,
+because it can come from that address. A query that stays is recorded as the
+stylesheet has it, whatever the page query is.
 `transformUrl` also runs on the stylesheet URLs that are kept.
 
 Paths can also carry private values, such as reset tokens or email addresses.
@@ -495,7 +513,8 @@ Use `blockSelector` to omit entire DOM subtrees. Set `maskAllText: false` only
 when visible text recording is acceptable; `maskTextSelector` can then retain
 selective text masking. Set `captureConsole: true` only after auditing console
 arguments. An explicit `redactUrlPatterns: []` restores raw captured page,
-network, and navigation URLs. `captureNetwork` and `captureNavigation` can
+network, and navigation URLs, except that URLs longer than 4,096 characters still
+keep only the scheme. `captureNetwork` and `captureNavigation` can
 disable those capture classes completely.
 
 Text attribute masking applies only with `maskAllText: true`; a selective

@@ -31,6 +31,14 @@ describe('redactUrl', () => {
     expect(urls.map((url) => redactUrl(url, [/.+/u], baseUrl))).toEqual(['https:', 'https:', 'tel:', 'sms:', '[REDACTED]'])
   })
 
+  it('applies the length limit without patterns', () => {
+    const long = `https://e.test/${'a'.repeat(5_000)}`
+    expect(redactUrl(long, [], baseUrl)).toBe('https:')
+    expect(redactUrl('https://e.test/a?b=1#c', [], baseUrl)).toBe('https://e.test/a?b=1#c')
+    const embedded = `data:text/plain,${'a'.repeat(5_000)}`
+    expect(redactUrl(embedded, [], baseUrl)).toBe(embedded)
+  })
+
   it('limits the length of a path that only looks like a data URL', () => {
     expect(cleanStylesheetUrl(`\u00a0data:${'a'.repeat(5_000)}`, [/.+/u], baseUrl, undefined)).toBe('[REDACTED]')
   })

@@ -24,6 +24,7 @@ afterEach(() => {
 })
 
 function start(options: Partial<RecorderOptions> = {}): RrwebEvent[] {
+  recorder?.stop()
   const events: RrwebEvent[] = []
   recorder = startRecording({
     emit: (event) => {
@@ -192,6 +193,30 @@ describe('long addresses', () => {
     return () => parsed
   }
 
+  it('shortens long addresses also when URLs are recorded as they are', async () => {
+    const raw = { maskAllImages: false, maskAllText: false, redactUrlPatterns: [] }
+    const base = document.createElement('base')
+    base.href = `https://e.test/${'a'.repeat(5_000)}/`
+    document.head.append(base)
+    const links = await recordedText(() => {
+      document.body.innerHTML =
+        '<p style="background:url(x)">x</p><a href="x">x</a><img srcset="y 1x, z 2x"><a href="https://e.test/p?q=1#r">x</a>'
+    }, raw)
+    expect(links).not.toContain('a'.repeat(5_000))
+    expect(links).toContain('https://e.test/p?q=1#r')
+    base.remove()
+
+    history.replaceState(null, '', `/page?next=/${'b'.repeat(5_000)}/c`)
+    const css = '/* note?@ */.a{background:url(photo.png)}.b{content:"what?"}/* url(photo.png) */'
+    const styles = await recordedText(async () => {
+      await appendStyleText(css)
+      document.body.innerHTML = '<p style="background:url(photo.png)">x</p>'
+    }, raw)
+    expect(styles.replace(/"href":"[^"]*"/gu, '')).not.toContain('b'.repeat(5_000))
+    expect(styles).toContain('/* note?@ */.a{background')
+    expect(styles).toContain('.b{content:\\"what?\\"}')
+  })
+
   it('does not parse the page fragment again for every link', async () => {
     history.replaceState(null, '', `/page#${'a'.repeat(100_000)}`)
     document.body.innerHTML = '<a href="/other"></a><a href="#x"></a><i style="color:red"></i>'.repeat(200)
@@ -246,6 +271,139 @@ describe('stylesheet URLs', () => {
     const text = await recordedText(async () => appendStyleText('.a{background:url(photo.png)}'), { maskAllImages: false })
     expect(text).toContain('.a{background')
     expect(text).not.toContain('marker')
+  })
+
+  /** The recorded form of one rule for each guess, with the guess itself taken out. */
+  async function recordedForms(page: string, rule: (guess: string) => string, guesses: string[], options: Partial<RecorderOptions> = {}) {
+    document.head.replaceChildren()
+    history.replaceState(null, '', page)
+    const events = start(options)
+    for (const guess of guesses) {
+      // eslint-disable-next-line no-await-in-loop -- each rule is recorded on its own.
+      await appendStyleText(rule(guess))
+    }
+    await delay(0)
+    recorder?.stop()
+    const forms = events
+      .flatMap((event) => (event.data as { adds?: { node: { textContent?: string } }[] }).adds ?? [])
+      .flatMap(({ node }) => (node.textContent === undefined || node.textContent === '' ? [] : [node.textContent]))
+    expect(forms.length).toBe(guesses.length)
+    return new Set(
+      forms.map((form, index) =>
+        form
+          .split(MASKED_IMAGE_SOURCE)
+          .join('MASKED')
+          .split(guesses[index] ?? '')
+          .join('GUESS')
+      )
+    )
+  }
+
+  const hideSegment = (url: string) => url.replace(/\/reset\/[^/#?]+/u, '/reset/:token')
+
+  it.each([
+    ['a font query', '/forum?member=4821', (guess: string) => `@font-face{font-family:F;src:url(/f.woff2?member=${guess})}`, {}],
+    [
+      'a query on the page path',
+      '/forum?member=4821&next=/x',
+      (guess: string) => `@font-face{font-family:F;src:url(/forum?member=${guess})}`,
+      {},
+    ],
+    [
+      'a query on the path of a page without an inherited query',
+      '/forum?member=4821',
+      (guess: string) => `@font-face{font-family:F;src:url(/forum?member=${guess})}`,
+      {},
+    ],
+    ['an image query', '/forum?member=4821', (guess: string) => `.a{background:url(/f.png?member=${guess})}`, { maskAllImages: false }],
+    ['a page fragment', '/forum/thread#4821', (guess: string) => `.a{filter:url(#${guess})}`, {}],
+    ['a page fragment on a directory', '/forum/#4821', (guess: string) => `.a{filter:url(#${guess})}`, {}],
+    ['a fragment on the page path', '/forum/thread#4821', (guess: string) => `.a{filter:url(/forum/thread#${guess})}`, {}],
+    ['a hidden path', '/reset/4821', (guess: string) => `.a{filter:url(/reset/${guess}#c)}`, { transformUrl: hideSegment }],
+    ['a hidden directory', '/reset/4821/edit', (guess: string) => `.a{filter:url(/reset/${guess}/#c)}`, { transformUrl: hideSegment }],
+    [
+      'a query on a hidden path',
+      '/reset/4821',
+      (guess: string) => `@font-face{font-family:F;src:url(/reset/${guess}?a=1)}`,
+      { transformUrl: hideSegment },
+    ],
+  ] as const)('records the same form whether or not %s has the text of the page address', async (_name, page, rule, options) => {
+    const forms = await recordedForms(page, rule, ['4', '48', '4821', '4820', '5'], options)
+    expect(forms.size).toBe(1)
+  })
+
+  it('keeps the query of a font and the reference to a filter', async () => {
+    history.replaceState(null, '', '/account/live?v=4&next=1#section')
+    const text = await recordedText(async () =>
+      appendStyleText('@font-face{font-family:F;src:url(/f.woff2?v=4)}.a{filter:url(#blur)}.b{mask:url("#fade")}')
+    )
+    expect(text).toContain('/f.woff2?v=4')
+    expect(text).toContain('#blur')
+    expect(text).toContain('#fade')
+  })
+
+  it('removes the part of the page query that a relative address without a name takes over', async () => {
+    history.replaceState(null, '', '/account/reset?token=marker&next=/dashboard')
+    const text = await recordedText(async () =>
+      appendStyleText('@font-face{font-family:F;src:url(.)}@font-face{font-family:G;src:url(..)}')
+    )
+    expect(text).toContain('@font-face')
+    expect(text).not.toContain('marker')
+  })
+
+  it('removes the query that a stylesheet URL takes over from a frame or a base address', async () => {
+    const rules = '@font-face{font-family:F;src:url(.)}.a{background:url(.)}.b{background:url(https://app.test/f.png?v=4)}'
+    const frame = document.createElement('iframe')
+    document.body.append(frame)
+    const text = await recordedText(
+      async () => {
+        const inner = frame.contentDocument
+        if (inner === null) {
+          throw new Error('the frame has no document')
+        }
+        inner.head.innerHTML = `<base href="/embed?token=marker&next=/x"><style>${rules}</style>`
+        await delay(0)
+        document.head.innerHTML = '<base href="/other?token=marker&next=/x">'
+        await appendStyleText(rules)
+      },
+      { maskAllImages: false }
+    )
+    expect(text).toContain('/f.png?v=4')
+    expect(text).toContain('@font-face')
+    expect(text).not.toContain('marker')
+  })
+
+  it('keeps the query of a URL on the page path when the page has no query to take over', async () => {
+    history.replaceState(null, '', '/?tab=1')
+    const text = await recordedText(async () => appendStyleText('@import url(/?custom-css=abc);'))
+    expect(text).toContain('/?custom-css=abc')
+  })
+
+  it.each([
+    '@import "url(a.png)";',
+    '@font-face{font-family:F;src:"url(a)"}',
+    `.a{background:image-set("data:image/svg+xml,<svg fill='url(#g)'/>" 1x)}`,
+    '.a{background:image-set("url(a.png)" 1x)}',
+    '.a{width:--my-url(a)}',
+    '.a{width:--my-url("a.png")}',
+    `.a{background:URL("data:image/svg+xml,<svg fill='url(#g)'/>")}`,
+    '@font-face{font-family:F;src:URL("x url(a)")}',
+    '@import u\\72l("x url(a)");',
+    '@url(a);',
+    '/* url(a.png) */',
+    '.a{content:"url(a.png) url(b.png)"}',
+  ])('does not record the page address that rrweb writes into %s', async (rule) => {
+    const transformUrl = (url: string) => url.replace(/hidden/u, ':id')
+    for (const maskAllImages of [true, false]) {
+      history.replaceState(null, '', '/reset/hidden/edit?token=marker&next=/dash')
+      // eslint-disable-next-line no-await-in-loop -- one recording at a time.
+      const inQuery = await recordedText(async () => appendStyleText(rule), { maskAllImages, transformUrl })
+      expect(inQuery).not.toMatch(/marker|hidden/u)
+      history.replaceState(null, '', '/reset/hidden/edit')
+      // eslint-disable-next-line no-await-in-loop -- one recording at a time.
+      const inPath = await recordedText(async () => appendStyleText(rule), { maskAllImages, transformUrl })
+      expect(inPath).not.toMatch(/marker|hidden/u)
+    }
   })
 
   it('keeps a fragment in an image address only when it names an element', async () => {

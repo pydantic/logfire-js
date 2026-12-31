@@ -159,7 +159,7 @@ Use `blockSelector` to omit a subtree. Set `maskAllText: false` only when
 visible text recording is acceptable; `maskTextSelector` can then selectively
 mask sensitive text, but it does not mask attributes. `captureConsole: true` is
 an explicit opt-in, and `redactUrlPatterns: []` explicitly restores raw replay
-URLs. Masking does not scrub other DOM attributes, stylesheet content, or
+URLs of up to 4,096 characters; longer ones keep only the scheme. Masking does not scrub other DOM attributes, stylesheet content, or
 arbitrary custom-event payloads, so those values still require
 application-side care.
 
@@ -237,6 +237,17 @@ if `headers` or `token` is a function. If you configure `getDistinctId` and no
 `getUser`, every change of the ID counts as a change of user. To keep the last events of a user who
 signs out, call `await cleanup.sessionReplay?.flush()` before you change the user
 or the credentials.
+
+Replay reads `headers` and a `token` function when it sends a chunk, and it cannot
+tell the token of another account from a refreshed token. If the credentials
+depend on the user or the tenant, return an ID from `getUser`, or from
+`getDistinctId` if you do not use `getUser`, that changes whenever the account does,
+and not later than the credentials. If one user can switch tenant, include the tenant
+in the ID. Without such an ID, events that were recorded for one account can be sent
+with the credentials of the next one. In that case, call
+`await cleanup.sessionReplay?.stop()` before the account changes, and start replay
+again after a page load. Do the same before a sign-out if the credentials change then,
+because a sign-out keeps the recorded events.
 
 When `sessionReplay.getDistinctId` is not configured, replay uses the same
 snapshot's `id` as `meta.distinctId`, so replay rows and span `user.id` agree.
