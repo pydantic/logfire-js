@@ -1,7 +1,7 @@
 export const EXPORT_DEADLINE_MS = 30_000
 
 /** Waits until `promise` settles or the deadline passes. Returns whether it settled. */
-export async function settledInTime(promise: Promise<unknown>): Promise<boolean> {
+export async function settledInTime(promise: Promise<unknown>, milliseconds: number = EXPORT_DEADLINE_MS): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined
   const settled = promise.then(
     () => true,
@@ -11,7 +11,7 @@ export async function settledInTime(promise: Promise<unknown>): Promise<boolean>
     try {
       timer = setTimeout(() => {
         resolve(false)
-      }, EXPORT_DEADLINE_MS)
+      }, milliseconds)
     } catch {
       // The runtime limits active timers. An application at that limit loses the deadline, not its export.
     }

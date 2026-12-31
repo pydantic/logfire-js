@@ -143,8 +143,8 @@ describe('instrumentDOClass', () => {
       expect(durableObject.increment(3)).toBe(5)
 
       await durableObject.callFetch()
-      // One span export per method call (increment twice, callFetch once) plus fetch's own waitUntil.
-      expect(durableObjectState.waitUntilPromises).toHaveLength(4)
+      // The spans of calls in the same turn share a waitUntil.
+      expect(durableObjectState.waitUntilPromises).toHaveLength(2)
       await Promise.allSettled(durableObjectState.waitUntilPromises)
     } finally {
       consoleError.mockRestore()
@@ -162,7 +162,7 @@ describe('instrumentDOClass', () => {
       const alarm = Reflect.get(durableObject, 'alarm') as () => Promise<void>
       await alarm()
 
-      expect(durableObjectState.waitUntilPromises).toHaveLength(3)
+      expect(durableObjectState.waitUntilPromises).toHaveLength(2)
       await Promise.allSettled(durableObjectState.waitUntilPromises)
     } finally {
       consoleError.mockRestore()

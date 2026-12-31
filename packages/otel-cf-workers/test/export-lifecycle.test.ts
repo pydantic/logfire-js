@@ -453,8 +453,15 @@ describe('Durable Object uploads', () => {
     firstUpload.resolve(new Response('ok'))
     await settled()
 
-    expect(network.uploadedSpans()).toHaveLength(10_001)
-    expect(warn.mock.calls).toEqual([['Logfire: spans were dropped because more than 10000 were waiting to be exported.']])
+    // Each call has a configuration of its own, which counts for more memory than its one small span.
+    const sent = network.uploadedSpans().length
+    expect(sent).toBeGreaterThan(5000)
+    expect(sent).toBeLessThan(6000)
+    expect(warn.mock.calls).toEqual([
+      [
+        'Logfire: spans were dropped because more than 10000, or about 32 MB of them, were waiting to be exported. Traces with errors are kept before others.',
+      ],
+    ])
   })
 
   it('continue after a stalled upload when no more spans may wait', async () => {
@@ -475,7 +482,8 @@ describe('Durable Object uploads', () => {
     room.webSocketMessage()
     await settled()
 
-    expect(network.uploadedSpans()).toHaveLength(10_001)
+    // The stalled upload, and all that were waiting for it.
+    expect(network.uploadedSpans().length).toBeGreaterThan(5000)
   })
 
   it('stay separate for calls that export to different destinations', async () => {

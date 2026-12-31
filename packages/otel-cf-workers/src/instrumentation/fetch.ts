@@ -72,11 +72,23 @@ const camelToSnakeCase = (s: string): string => {
     .toLowerCase()
 }
 
+// The names that Logfire scrubs by default. This package does not depend on the one that has the scrubber.
+const SENSITIVE_NAME =
+  /pass[._-]?word|passwd|mysql_pwd|secret|auth(?!ors?\b)|credential|private[._ -]?key|passphrase|(?:signing|hmac)[._ -]?key|api[._ -]?key|session|cookie|csrf|xsrf|jwt|ssn|social[._ -]?security|credit[._ -]?card|logfire[._ -]?token|(?:access|refresh|bearer|(?:\b|_)id)[._ -]?token/iu
+const CAMEL_CASE_ID_TOKEN = /I[Dd][._ -]?[Tt]oken/u
+
+/** The conversion has to guess where a word ends in `APIkey`, and `ap_ikey` would hide the word `API` from scrubbing. */
+const cfAttributeName = (key: string): string => {
+  const converted = camelToSnakeCase(key)
+  const isSensitive = SENSITIVE_NAME.test(key) || CAMEL_CASE_ID_TOKEN.test(key)
+  return isSensitive && !SENSITIVE_NAME.test(converted) ? key : converted
+}
+
 const gatherOutgoingCfAttributes = (cf: RequestInitCfProperties): Attributes => {
   const attrs: Record<string, string | number> = {}
   Object.keys(cf).forEach((key) => {
     const value = cf[key]
-    const destKey = camelToSnakeCase(key)
+    const destKey = cfAttributeName(key)
     if (!netKeysFromCF.has(destKey)) {
       if (typeof value === 'string' || typeof value === 'number') {
         attrs[`cf.${destKey}`] = value

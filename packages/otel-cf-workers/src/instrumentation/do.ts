@@ -6,7 +6,7 @@ import { ATTR_FAAS_COLDSTART, ATTR_FAAS_TRIGGER } from '../semconv.js'
 import { ExportQueue, shareExportQueue } from '../exportqueue.js'
 import type { DOConstructorTrigger, ResolvedTraceConfig } from '../types.js'
 import { passthroughGet, unwrap, wrap } from '../wrap.js'
-import { exportObjectSpans, PromiseTracker } from './common.js'
+import { ObjectExports, PromiseTracker } from './common.js'
 import { instrumentStorage } from './do-storage.js'
 import { instrumentEnv } from './env.js'
 import {
@@ -20,6 +20,8 @@ import {
 type FetchFn = DurableObject['fetch']
 type AlarmFn = DurableObject['alarm']
 type Env = Record<string, unknown>
+/** Exports the spans of a call that has ended. `config` is the configuration of the call. */
+type FlushSpans = (config: ResolvedTraceConfig) => void
 
 // The stub stays the runtime's own object, with only `fetch` replaced: a Proxy around it turns
 // RPC property reads (`await stub.value`) into functions and is not serializable as a stub.
@@ -158,9 +160,7 @@ function instrumentFetchFn(
   initialiser: Initialiser,
   env: Env,
   state: DurableObjectState,
-  waitUntil: DurableObjectState['waitUntil'],
-  tracker: PromiseTracker,
-  constructorConfig: ResolvedTraceConfig
+  flushSpans: FlushSpans
 ): FetchFn {
   const fetchHandler: ProxyHandler<FetchFn> = {
     async apply(target, thisArg, argArray: Parameters<FetchFn>) {
@@ -171,22 +171,14 @@ function instrumentFetchFn(
         const bound = target.bind(unwrap(thisArg))
         return await api_context.with(context, executeDOFetch, undefined, bound, request, state.id)
       } finally {
-        waitUntil(exportObjectSpans([constructorConfig, config], tracker))
+        flushSpans(config)
       }
     },
   }
   return wrap(fetchFn, fetchHandler)
 }
 
-function instrumentAlarmFn(
-  alarmFn: AlarmFn,
-  initialiser: Initialiser,
-  env: Env,
-  state: DurableObjectState,
-  waitUntil: DurableObjectState['waitUntil'],
-  tracker: PromiseTracker,
-  constructorConfig: ResolvedTraceConfig
-) {
+function instrumentAlarmFn(alarmFn: AlarmFn, initialiser: Initialiser, env: Env, state: DurableObjectState, flushSpans: FlushSpans) {
   if (!alarmFn) {
     return undefined
   }
@@ -199,7 +191,7 @@ function instrumentAlarmFn(
         const bound = target.bind(unwrap(thisArg))
         await api_context.with(context, executeDOAlarm, undefined, bound, state.id)
       } finally {
-        waitUntil(exportObjectSpans([constructorConfig, config], tracker))
+        flushSpans(config)
       }
     },
   }
@@ -256,9 +248,7 @@ function instrumentMethod(
   initialiser: Initialiser,
   env: Env,
   state: DurableObjectState,
-  waitUntil: DurableObjectState['waitUntil'],
-  tracker: PromiseTracker,
-  constructorConfig: ResolvedTraceConfig
+  flushSpans: FlushSpans
 ) {
   const methodHandler: ProxyHandler<typeof fn> = {
     apply(target, _thisArg, argArray: unknown[]) {
@@ -269,7 +259,7 @@ function instrumentMethod(
       const config = initialiser(env, trigger)
       const context = setConfig(config)
       const flush = () => {
-        waitUntil(exportObjectSpans([constructorConfig, config], tracker))
+        flushSpans(config)
       }
       const bound = (): unknown => Reflect.apply(target, doObj, argArray)
       let result: unknown
@@ -294,33 +284,21 @@ function instrumentDurableObject(
   initialiser: Initialiser,
   env: Env,
   state: DurableObjectState,
-  waitUntil: DurableObjectState['waitUntil'],
-  tracker: PromiseTracker,
-  constructorConfig: ResolvedTraceConfig
+  flushSpans: FlushSpans
 ) {
   const objHandler: ProxyHandler<DurableObject> = {
     get(target, prop, receiver) {
       if (prop === 'fetch') {
         const fetchFn = Reflect.get(target, prop)
-        return instrumentFetchFn(fetchFn, initialiser, env, state, waitUntil, tracker, constructorConfig)
+        return instrumentFetchFn(fetchFn, initialiser, env, state, flushSpans)
       } else if (prop === 'alarm') {
         const alarmFn = Reflect.get(target, prop)
-        return instrumentAlarmFn(alarmFn, initialiser, env, state, waitUntil, tracker, constructorConfig)
+        return instrumentAlarmFn(alarmFn, initialiser, env, state, flushSpans)
       } else {
         const result = Reflect.get(target, prop)
         if (typeof result === 'function') {
           if (typeof prop === 'string' && prop !== 'constructor') {
-            return instrumentMethod(
-              target,
-              prop,
-              result as (...args: unknown[]) => unknown,
-              initialiser,
-              env,
-              state,
-              waitUntil,
-              tracker,
-              constructorConfig
-            )
+            return instrumentMethod(target, prop, result as (...args: unknown[]) => unknown, initialiser, env, state, flushSpans)
           }
           return result.bind(receiver)
         }
@@ -382,7 +360,10 @@ export function instrumentDOClass<Env = Record<string, unknown>>(doClass: DOClas
       const context = setConfig(constructorConfig)
       const tracker = new PromiseTracker()
       // Read before the class can replace it, see `proxyExecutionContext`.
-      const waitUntil = orig_state.waitUntil.bind(orig_state)
+      const objectExports = new ObjectExports(exportQueue, tracker, orig_state.waitUntil.bind(orig_state))
+      const flushSpans: FlushSpans = (config) => {
+        objectExports.flush([constructorConfig, config])
+      }
       const state = instrumentState(orig_state, tracker)
       const env = instrumentEnv(orig_env as Record<string, unknown>)
       const DOClassTarget = target
@@ -396,7 +377,7 @@ export function instrumentDOClass<Env = Record<string, unknown>>(doClass: DOClas
       }
       const doObj = api_context.with(context, createDO)
 
-      return instrumentDurableObject(doObj, objectInitialiser, env, state, waitUntil, tracker, constructorConfig)
+      return instrumentDurableObject(doObj, objectInitialiser, env, state, flushSpans)
     },
   }
   return wrap(doClass, classHandler)

@@ -4,11 +4,19 @@ import { JsonTraceSerializer } from '@opentelemetry/otlp-transformer'
 import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-base'
 import { scrubSpanForExport } from 'logfire'
 
+import { splitSpans } from '../../../shared/spanBatches'
 import type { IExportTraceServiceRequest, IKeyValue } from './OtlpTransformerTypes'
+
+// The message is built in memory several times over, in an isolate limited to 128 MB.
+const MAX_MESSAGE_SPANS = 512
+const MAX_MESSAGE_SIZE = 1_000_000
 
 export class TailWorkerExporter implements SpanExporter {
   export(spans: ReadableSpan[], resultCallback: (result: ExportResult) => void): void {
-    this.sendSpans(spans, resultCallback)
+    for (const batch of splitSpans(spans, MAX_MESSAGE_SPANS, MAX_MESSAGE_SIZE)) {
+      this.sendSpans(batch)
+    }
+    resultCallback({ code: ExportResultCode.SUCCESS })
   }
 
   async shutdown(): Promise<void> {
@@ -35,7 +43,7 @@ export class TailWorkerExporter implements SpanExporter {
     return message
   }
 
-  private sendSpans(spans: ReadableSpan[], done?: (result: ExportResult) => void): void {
+  private sendSpans(spans: ReadableSpan[]): void {
     // The tail worker forwards this output to Logfire as is, so it must leave this worker scrubbed.
     for (const span of spans) {
       scrubSpanForExport(span)
@@ -47,8 +55,6 @@ export class TailWorkerExporter implements SpanExporter {
     const exportMessage = this.cleanNullValues(response)
 
     console.log(exportMessage)
-
-    return done?.({ code: ExportResultCode.SUCCESS })
   }
 }
 
