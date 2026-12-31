@@ -1,7 +1,9 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 import { instrument as instrumentFunction, startPendingSpan, withSettings, withTags } from 'logfire'
-import type { SpanProcessor } from '@opentelemetry/sdk-trace-base'
+import type { ExportResult } from '@opentelemetry/core'
+import { ExportResultCode } from '@opentelemetry/core'
+import type { SpanExporter, SpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { NoopSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import * as packageRoot from '@pydantic/logfire-cf-workers'
 import type * as OtelCfWorkers from '@pydantic/otel-cf-workers'
@@ -162,5 +164,56 @@ describe('in-process config', () => {
     expect(second?.additionalSpanProcessors).toHaveLength(2)
     expect(first?.additionalSpanProcessors[0]).toBe(userProcessor)
     expect(second?.additionalSpanProcessors[0]).toBe(userProcessor)
+  })
+
+  type ExporterConfigFn = (env: Record<string, string | undefined>) => { exporter: unknown }
+
+  async function inProcessConfigFn(config: { baseUrl?: string } = {}): Promise<ExporterConfigFn> {
+    vi.resetModules()
+    let captured: ExporterConfigFn | undefined
+    vi.doMock('@pydantic/otel-cf-workers', () => ({
+      instrument: (handler: unknown, configFn: ExporterConfigFn): unknown => {
+        captured = configFn
+        return handler
+      },
+      instrumentDO: (doClass: unknown): unknown => doClass,
+      OTLP_EXPORTER_USER_AGENT: 'otel-cf-workers/0.0.0',
+    }))
+    // Imported after doMock and resetModules, so each call gets a fresh module with its own one-time warning.
+    const { instrumentInProcess } = await import('./index')
+    instrumentInProcess({}, { ...config, service: { name: 'test-service' } })
+    if (captured === undefined) {
+      throw new Error('instrumentInProcess did not pass a config function')
+    }
+    return captured
+  }
+
+  it('discards spans instead of exporting them when neither a token nor a base URL is set, and warns once', async () => {
+    const configFn = await inProcessConfigFn()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const exporter = configFn({}).exporter as SpanExporter
+      expect(configFn({ LOGFIRE_TOKEN: ' ' }).exporter).toBe(exporter)
+      // The package's TypeScript lib predates Promise.withResolvers.
+      const result = await new Promise<ExportResult>((resolve) => {
+        exporter.export([], resolve)
+      })
+      expect(result).toEqual({ code: ExportResultCode.SUCCESS })
+      expect(warn.mock.calls).toEqual([['No LOGFIRE_TOKEN set, not sending spans to Logfire']])
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it.each([
+    ['LOGFIRE_BASE_URL', {}, { LOGFIRE_BASE_URL: 'http://127.0.0.1:4318/' }],
+    ['the baseUrl option', { baseUrl: 'http://127.0.0.1:4318' }, {}],
+  ] as const)('still exports without a token when %s is set', async (_source, config, env) => {
+    const configFn = await inProcessConfigFn(config)
+    expect(configFn(env).exporter).toEqual({
+      headers: { Authorization: '' },
+      url: 'http://127.0.0.1:4318/v1/traces',
+      userAgent: expectedUserAgent,
+    })
   })
 })
