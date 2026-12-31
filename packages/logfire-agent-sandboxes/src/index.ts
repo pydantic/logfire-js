@@ -28,6 +28,9 @@ export interface AgentSandboxesOptions extends MontyRemoteOptions {
   url?: string
 }
 
+// gRPC servers commonly limit all metadata of a call to 8 KB.
+const MAX_PROPAGATED_VALUE_LENGTH = 8192
+
 type Metadata = () => Record<string, string> | Promise<Record<string, string>>
 
 /**
@@ -43,6 +46,7 @@ type Metadata = () => Record<string, string> | Promise<Record<string, string>>
  *
  * No connection is made until a session is checked out. The current trace context is sent
  * with each checkout, so the spans Logfire records for the session join the caller's trace.
+ * OpenTelemetry baggage is not sent; add it through `metadata` if a session needs it.
  * Checkout refusals raise `AgentSandboxRefusedError`, and other connection or checkout failures
  * raise `AgentSandboxConnectionError`. Both preserve the original error as `cause`. Refusals add
  * Logfire hints for authentication, permissions, and capacity. Configuration failures raise
@@ -69,9 +73,9 @@ export async function agentSandboxes(options: AgentSandboxesOptions = {}): Promi
 
   const metadata = async (): Promise<Record<string, string>> => {
     const carrier: Record<string, string> = {}
-    propagation.inject(context.active(), carrier)
-    carrier['authorization'] = `Bearer ${apiKey}`
-    const result = lowercaseNames(carrier)
+    // Baggage is the application's own data about its callers, and the spans of a session do not need it.
+    propagation.inject(propagation.deleteBaggage(context.active()), carrier)
+    const result = lowercaseNames({ ...sendableEntries(carrier), authorization: `Bearer ${apiKey}` })
     // gRPC metadata names are lowercase, so lowercasing the user's names lets them replace the Logfire entries.
     return userMetadata === undefined ? result : { ...result, ...lowercaseNames(await userMetadata()) }
   }
@@ -92,6 +96,15 @@ export async function agentSandboxes(options: AgentSandboxesOptions = {}): Promi
 
 function wrapError(url: string, error: unknown): AgentSandboxError {
   return error instanceof MontyRefusedError ? new AgentSandboxRefusedError(error) : new AgentSandboxConnectionError(url, error)
+}
+
+/**
+ * What gRPC can carry. A checkout matters more than continuing the trace, which is what the other values are for.
+ */
+function sendableEntries(carrier: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(carrier).filter(([, value]) => value.length <= MAX_PROPAGATED_VALUE_LENGTH && /^[ -~]*$/u.test(value))
+  )
 }
 
 function lowercaseNames(record: Record<string, string>): Record<string, string> {

@@ -2,26 +2,30 @@ import type { Context } from '@opentelemetry/api'
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto'
 import type { ReadableSpan, Span, SpanExporter, SpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { BatchSpanProcessor, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
-import { scrubSpanForExport } from 'logfire'
 
+import { prepareSpanForExport, spanValueLengthLimit } from './exportPreparation'
 import { logfireConfig } from './logfireConfig'
 import { USER_AGENT } from './userAgent'
 import { LogfireConsoleSpanExporter } from './LogfireConsoleSpanExporter'
 import type { ConsoleConfig } from './consoleOptions'
 import { resolveConsoleOptions } from './consoleOptions'
 import { isPendingSpan, RemovePendingSpansExporter } from './RemovePendingSpansExporter'
+import { RuntimeScope } from './runtimeScope'
 import { VoidTraceExporter } from './VoidTraceExporter'
 
-export function logfireSpanProcessor(consoleConfig: ConsoleConfig | undefined): SpanProcessor {
+export function logfireSpanProcessor(consoleConfig: ConsoleConfig | undefined, scope: RuntimeScope = new RuntimeScope()): SpanProcessor {
   const consoleOptions = resolveConsoleOptions(consoleConfig)
   const consoleProcessor = consoleOptions.enabled ? new SimpleSpanProcessor(new LogfireConsoleSpanExporter(consoleOptions)) : undefined
-  return new LogfireSpanProcessor(new BatchSpanProcessor(traceExporter()), consoleProcessor, { pendingSpans: logfireConfig.pendingSpans })
+  return new LogfireSpanProcessor(new BatchSpanProcessor(traceExporter(scope)), consoleProcessor, {
+    pendingSpans: logfireConfig.pendingSpans,
+    valueLengthLimit: spanValueLengthLimit(),
+  })
 }
 
 /**
  * returns an OTLPTraceExporter instance pointing to the Logfire endpoint.
  */
-export function traceExporter(): SpanExporter {
+export function traceExporter(scope: RuntimeScope = new RuntimeScope()): SpanExporter {
   if (!logfireConfig.sendToLogfire) {
     return new VoidTraceExporter()
   }
@@ -34,7 +38,7 @@ export function traceExporter(): SpanExporter {
 
   return new RemovePendingSpansExporter(
     new OTLPTraceExporter({
-      headers: logfireConfig.authorizationHeaders,
+      headers: scope.bindHeaders(logfireConfig.authorizationHeaders),
       url: logfireConfig.traceExporterUrl,
       userAgent: USER_AGENT,
     })
@@ -44,15 +48,17 @@ export function traceExporter(): SpanExporter {
 export class LogfireSpanProcessor implements SpanProcessor {
   private readonly console: SpanProcessor | undefined
   private readonly pendingSpans: boolean
+  private readonly valueLengthLimit: number | undefined
   private readonly wrapped: SpanProcessor
 
   constructor(
     wrapped: SpanProcessor,
     consoleProcessor: SpanProcessor | undefined,
-    { pendingSpans = true }: { pendingSpans?: boolean } = {}
+    { pendingSpans = true, valueLengthLimit }: { pendingSpans?: boolean; valueLengthLimit?: number | undefined } = {}
   ) {
     this.console = consoleProcessor
     this.pendingSpans = pendingSpans
+    this.valueLengthLimit = valueLengthLimit
     this.wrapped = wrapped
   }
 
@@ -64,7 +70,7 @@ export class LogfireSpanProcessor implements SpanProcessor {
     // Serialization has to happen when `logfire.span` and friends create the span, because the
     // OpenTelemetry API rejects non-primitive attribute values. Scrubbing primitives here also covers
     // instrumentation spans, attributes set after creation, events, and links.
-    scrubSpanForExport(span)
+    prepareSpanForExport(span, this.valueLengthLimit)
     this.console?.onEnd(span)
 
     // Dropped before the batch queue, not at export, so discarded placeholders never take queue slots from real spans.

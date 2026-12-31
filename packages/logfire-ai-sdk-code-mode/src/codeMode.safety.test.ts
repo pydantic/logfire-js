@@ -393,6 +393,24 @@ describe('size and concurrency caps', () => {
     expect(counted.sessions).toHaveLength(2)
   })
 
+  test.each(['len(await load())', 'try:\n    await load()\nexcept MemoryError:\n    pass'])(
+    'replace the session when a tool result does not fit in its memory: %s',
+    async (source) => {
+      const counted = new CountingSandboxes(pool)
+      const load = tool({ inputSchema: z.object({}), outputSchema: z.string(), execute: () => 'a'.repeat(9_000_000) })
+      await using code = codeMode({ tools: { load }, sandboxes: counted, typeCheck: 'off', limits: { memory: 5_000_000 } })
+      await runCode(code, { code: 'kept = 1' })
+      const message = await runCodeError(code, { code: source })
+      expect(message).toMatch(/MemoryError: the worker exceeded its memory limit and was terminated/u)
+      expect(message).toMatch(
+        /1 nested tool calls started before execution stopped:\n- load\(\{\}\) returned 'a+' \.\.\. \(9000000 chars total\)/u
+      )
+      expect(message).toMatch(/The code ran out of memory and was stopped, so the session was reset\./u)
+      expect(await runCodeError(code, { code: 'kept' })).toMatch(/NameError/u)
+      expect(counted.sessions).toHaveLength(2)
+    }
+  )
+
   test('cut a huge exception message to the output budget', async () => {
     await using code = codeMode({ tools: {}, sandboxes: pool, limits: { outputBytes: 1000 } })
     const message = await runCodeError(code, { code: 'raise ValueError("X" * 200000)' })

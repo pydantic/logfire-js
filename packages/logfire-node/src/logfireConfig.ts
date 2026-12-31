@@ -1,7 +1,8 @@
 import type { BaggageOptions, JsonSchemaMode, LogFireLevel, MinLevel, SamplingOptions } from 'logfire'
-import type { VariablesConfigOptions } from 'logfire/vars'
+import type { LocalVariablesOptions, VariablesConfigOptions } from 'logfire/vars'
 
 import type { Attributes, DiagLogLevel } from '@opentelemetry/api'
+import { diag } from '@opentelemetry/api'
 import type { InstrumentationConfigMap } from '@opentelemetry/auto-instrumentations-node'
 import type { Instrumentation } from '@opentelemetry/instrumentation'
 import type { MetricReader } from '@opentelemetry/sdk-metrics'
@@ -264,13 +265,42 @@ const MYSQL2_INSTRUMENTATION = '@opentelemetry/instrumentation-mysql2'
  * silently turn masking off; an explicit `maskStatement: false` still wins. `undefined` counts as
  * unset, because the instrumentation reads it as `false`.
  */
-function resolveNodeAutoInstrumentations(config: InstrumentationConfigMap | undefined): InstrumentationConfigMap {
+function resolveNodeAutoInstrumentations(
+  config: InstrumentationConfigMap | undefined,
+  passedInstances: Instrumentation[]
+): InstrumentationConfigMap {
   const resolved = config ?? DEFAULT_AUTO_INSTRUMENTATION_CONFIG
   const mysql2Config = resolved[MYSQL2_INSTRUMENTATION]
-  return {
+  const result = {
     ...resolved,
     [MYSQL2_INSTRUMENTATION]: { ...mysql2Config, maskStatement: mysql2Config?.maskStatement ?? true },
   }
+  // Configurable, because several instances can have the same name. Not enumerable, because the automatic set
+  // reports every enumerable name that it does not know as an error.
+  for (const name of replacedByPassedInstances(config, passedInstances)) {
+    Object.defineProperty(result, name, { configurable: true, enumerable: false, value: { enabled: false } })
+  }
+  return result
+}
+
+/** The hooks of a passed instance decide what is recorded for its package, so it is the only one to run. */
+function replacedByPassedInstances(config: InstrumentationConfigMap | undefined, passedInstances: Instrumentation[]): string[] {
+  const replaced: string[] = []
+  for (const instance of passedInstances) {
+    const name = instance.instrumentationName
+    const automatic = (config as Record<string, { enabled?: boolean } | undefined> | undefined)?.[name]
+    if (automatic !== undefined && automatic.enabled !== false) {
+      diag.warn(`logfire: the instance of ${name} in instrumentations replaces its nodeAutoInstrumentations configuration`)
+    }
+    replaced.push(name)
+    if (name === MYSQL2_INSTRUMENTATION) {
+      const instanceConfig = instance.getConfig() as { maskStatement?: boolean }
+      if (instanceConfig.maskStatement === undefined) {
+        instance.setConfig({ ...instanceConfig, maskStatement: true } as ReturnType<Instrumentation['getConfig']>)
+      }
+    }
+  }
+  return replaced
 }
 
 /**
@@ -441,16 +471,23 @@ export function configure(config: LogfireConfigOptions = {}): void {
   const localCredentials = shouldReadLocalCredentials ? readLocalProjectCredentials(dataDir) : undefined
   const token = codeToken ?? envToken?.trim() ?? localCredentials?.token.trim()
   const variables = cnf.variables
-  const remoteVariables = variables !== undefined && variables !== false && !('config' in variables) ? variables : undefined
+  const remoteVariables = variables !== undefined && variables !== false && !hasLocalConfig(variables) ? variables : undefined
   const apiKey = trimNonEmpty(remoteVariables?.apiKey) ?? trimNonEmpty(cnf.apiKey) ?? trimNonEmpty(env['LOGFIRE_API_KEY'])
   const sendToLogfire = resolveSendToLogfire(cnf.sendToLogfire, token)
   const baseUrl = resolveBaseUrl(env, cnf.advanced?.baseUrl, token, sendToLogfire, localCredentials?.logfire_api_url)
   const deploymentEnvironment = cnf.environment ?? readNonEmptyEnv(env, 'LOGFIRE_ENVIRONMENT')
   const serviceName = cnf.serviceName ?? readServiceNameEnv(env)
   const serviceVersion = cnf.serviceVersion ?? readServiceVersionEnv(env) ?? logfireApi.readInjectedRelease()
+  const passedBaseUrl = trimNonEmpty(cnf.advanced?.baseUrl)
   const variablesBaseUrl =
-    remoteVariables?.baseUrl ??
-    (apiKey !== undefined ? logfireApi.resolveBaseUrl(env, cnf.advanced?.baseUrl, apiKey) : cnf.advanced?.baseUrl)
+    trimNonEmpty(remoteVariables?.baseUrl) ??
+    (apiKey !== undefined
+      ? logfireApi.resolveBaseUrl(
+          env,
+          passedBaseUrl ?? trimNonEmpty(env['LOGFIRE_BASE_URL']) ?? selfHostedUrl(localCredentials?.logfire_api_url),
+          apiKey
+        )
+      : passedBaseUrl)
   if (remoteVariables !== undefined && apiKey === undefined) {
     throw new Error('Remote variables require an API key. Set LOGFIRE_API_KEY or pass apiKey to configure().')
   }
@@ -473,13 +510,13 @@ export function configure(config: LogfireConfigOptions = {}): void {
     idGenerator: cnf.advanced?.idGenerator ?? new logfireApi.ULIDGenerator(),
     pendingSpans: resolvePendingSpans(cnf.advanced?.pendingSpans),
     processHooks: resolveProcessHooks(cnf.advanced?.processHooks ?? true),
-    instrumentations: cnf.instrumentations ?? [],
+    instrumentations: (cnf.instrumentations ?? []).flat(),
     jsonSchema: jsonSchema ?? logfireConfig.jsonSchema,
     logsExporterUrl: `${baseUrl}/${LOGS_ENDPOINT_PATH}`,
     metricExporterUrl: `${baseUrl}/${METRIC_ENDPOINT_PATH}`,
     metrics: cnf.metrics,
     minLevel: logfireConfig.minLevel,
-    nodeAutoInstrumentations: resolveNodeAutoInstrumentations(cnf.nodeAutoInstrumentations),
+    nodeAutoInstrumentations: resolveNodeAutoInstrumentations(cnf.nodeAutoInstrumentations, (cnf.instrumentations ?? []).flat()),
     resourceAttributes: cnf.resourceAttributes ?? {},
     sampling: resolveSampling(sampling),
     sendToLogfire,
@@ -487,7 +524,7 @@ export function configure(config: LogfireConfigOptions = {}): void {
     serviceVersion,
     token,
     traceExporterUrl: `${baseUrl}/${TRACE_ENDPOINT_PATH}`,
-    variables: cnf.variables,
+    variables: withoutBlankBaseUrl(cnf.variables),
     variablesBaseUrl,
   })
 
@@ -496,6 +533,20 @@ export function configure(config: LogfireConfigOptions = {}): void {
   }
 
   start()
+}
+
+/** An undefined `config` counts as absent, as it does for the variables runtime, which then fetches remotely. */
+function hasLocalConfig(variables: Exclude<VariablesConfigOptions, false | undefined>): variables is LocalVariablesOptions {
+  return 'config' in variables && (variables as { config?: unknown }).config !== undefined
+}
+
+/** The variables runtime uses the resolved URL only when the options have none. */
+function withoutBlankBaseUrl(variables: VariablesConfigOptions): VariablesConfigOptions {
+  if (variables === undefined || variables === false || !('baseUrl' in variables) || trimNonEmpty(variables.baseUrl) !== undefined) {
+    return variables
+  }
+  const { baseUrl: _blank, ...rest } = variables
+  return rest
 }
 
 function configureSharedApi(apiConfig: logfireApi.LogfireApiConfigOptions, minLevelSource: 'code' | 'env' | undefined): boolean {
@@ -560,7 +611,7 @@ function resolveBaseUrl(
   if (!sendToLogfire) {
     return ''
   }
-  const configuredBaseUrl = passedUrl?.trim() ?? trimNonEmpty(env['LOGFIRE_BASE_URL'])
+  const configuredBaseUrl = trimNonEmpty(passedUrl) ?? trimNonEmpty(env['LOGFIRE_BASE_URL'])
   if (typeof token === 'function') {
     if (configuredBaseUrl === undefined || configuredBaseUrl === '') {
       throw new Error('advanced.baseUrl or LOGFIRE_BASE_URL is required when token is a function.')
@@ -575,6 +626,18 @@ function resolveBaseUrl(
     return removeTrailingSlash(baseUrl)
   }
   return logfireApi.resolveBaseUrl(env, undefined, token)
+}
+
+/**
+ * The credentials-file URL for an API key. Not a cloud one: an API key names its own cloud region, which need
+ * not be the region of the linked project.
+ */
+function selfHostedUrl(credentialsUrl: string | undefined): string | undefined {
+  const url = trimNonEmpty(credentialsUrl)
+  if (url === undefined || !URL.canParse(url) || /(^|\.)pydantic\.(dev|info)$/u.test(new URL(url).hostname)) {
+    return undefined
+  }
+  return url
 }
 
 function removeTrailingSlash(url: string): string {

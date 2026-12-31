@@ -5,6 +5,7 @@ import { BatchLogRecordProcessor } from '@opentelemetry/sdk-logs'
 import { scrubLogRecordForExport } from 'logfire'
 
 import { logfireConfig } from './logfireConfig'
+import { RuntimeScope } from './runtimeScope'
 import { USER_AGENT } from './userAgent'
 
 type BatchLogRecordProcessorConstructor = {
@@ -34,7 +35,7 @@ export function makeBatchLogRecordProcessor(exporter: LogRecordExporter): LogRec
  * Returns null when sendToLogfire is disabled — the OTel API logs methods will
  * become no-ops.
  */
-export function logfireLogRecordProcessor(): LogRecordProcessor | null {
+export function logfireLogRecordProcessor(scope: RuntimeScope = new RuntimeScope()): LogRecordProcessor | null {
   const token = logfireConfig.token
   if (!logfireConfig.sendToLogfire || !(typeof token === 'function' || (token !== undefined && token !== ''))) {
     return null
@@ -42,7 +43,7 @@ export function logfireLogRecordProcessor(): LogRecordProcessor | null {
   return new ScrubbingLogRecordProcessor(
     makeBatchLogRecordProcessor(
       new OTLPLogExporter({
-        headers: logfireConfig.authorizationHeaders,
+        headers: scope.bindHeaders(logfireConfig.authorizationHeaders),
         url: logfireConfig.logsExporterUrl,
         userAgent: USER_AGENT,
       })

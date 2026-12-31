@@ -1,3 +1,4 @@
+import type { SpanContext } from '@opentelemetry/api'
 import type { ExportResult } from '@opentelemetry/core'
 import { ExportResultCode, hrTimeToMicroseconds } from '@opentelemetry/core'
 import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-base'
@@ -36,6 +37,15 @@ const DEFAULT_OPTIONS = {
   minLevel: Level.Info,
 } satisfies ResolvedConsoleOptions
 
+// One entry per line, because the column layout has to measure every text first, on the application's own call to
+// the logging API.
+const PRINT_OPTIONS = { compact: false } as const
+
+// The trace state belongs to other tracing systems. The IDs are what identifies a span here.
+function withoutTraceState({ isRemote, spanId, traceFlags, traceId }: SpanContext): SpanContext {
+  return { spanId, traceFlags, traceId, ...(isRemote === undefined ? {} : { isRemote }) }
+}
+
 export class LogfireConsoleSpanExporter implements SpanExporter {
   private readonly options: ResolvedConsoleOptions
 
@@ -67,16 +77,15 @@ export class LogfireConsoleSpanExporter implements SpanExporter {
       id: span.spanContext().spanId,
       instrumentationScope: span.instrumentationScope,
       kind: span.kind,
-      links: span.links,
+      links: span.links.map((link) => ({ ...link, context: withoutTraceState(link.context) })),
       name: span.name,
-      parentSpanContext: span.parentSpanContext,
+      parentSpanContext: span.parentSpanContext === undefined ? undefined : withoutTraceState(span.parentSpanContext),
       resource: {
         attributes: span.resource.attributes,
       },
       status: span.status,
       timestamp: hrTimeToMicroseconds(span.startTime),
       traceId: span.spanContext().traceId,
-      traceState: span.spanContext().traceState?.serialize(),
     }
   }
 
@@ -89,8 +98,8 @@ export class LogfireConsoleSpanExporter implements SpanExporter {
 
       const { attributes, name, ...rest } = this.exportInfo(span)
       console.log(`${pc.bgMagentaBright('Logfire')} ${ColorMap[type](type)} ${name}`)
-      console.dir(this.printedAttributes(attributes))
-      console.dir(this.printedMetadata(rest))
+      console.dir(this.printedAttributes(attributes), PRINT_OPTIONS)
+      console.dir(this.printedMetadata(rest), PRINT_OPTIONS)
     }
     if (done) {
       done({ code: ExportResultCode.SUCCESS })
