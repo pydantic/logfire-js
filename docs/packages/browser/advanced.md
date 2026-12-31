@@ -99,6 +99,8 @@ The same applies to a field that reads a URL from inside an object, such as
 `{url.full}` with `{ url: { full } }`. In the attribute, the policy reads each
 name as it was recorded, so it does not change the `full` member of a `url`
 object, and the query stays there. Record the URL as `'url.full'` to remove it.
+Such a message can also become its template when scrubbing changed the attribute
+or the message is very long, because Logfire then cannot tell what it shows.
 
 This policy preserves URL paths. Keep personal data and tokens out of paths
 and arbitrary log messages. Set

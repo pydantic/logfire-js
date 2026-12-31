@@ -280,6 +280,11 @@ it.each([
   ['{http.referrer}', { http: { referrer: 'https://shop.example/#K7Q2' } }],
   ['{page.url}', { page: { url: 'https://shop.example/cb?page=K7Q2' } }],
   ['{request.url.full}', { request: { url: { full: 'https://shop.example/cb?state=K7Q2' } } }],
+  ['{url.href}', { url: { href: 'https://shop.example/cb?page=K7Q2' } }],
+  ['{url.search}', { url: { search: '?page=K7Q2' } }],
+  ['{page.url.searchParams}', { page: { url: { searchParams: new URLSearchParams({ page: 'K7Q2' }) } } }],
+  ['{page.url.search.page}', { page: { url: { search: { page: 'K7Q2' } } } }],
+  ['{url.full}', { url: { full: "https://shop.example/cb?page=K7Q2&n=[Scrubbed due to 'x']" } }],
   ['{page.url.hash}', { page: { url: { hash: '#K7Q2' } } }],
   ['{page.url.raw}', { page: { url: { raw: 'https://shop.example/cb?page=K7Q2' } } }],
   ['{pages.0.url}', { pages: [{ url: 'https://shop.example/cb?page=K7Q2' }] }],
@@ -300,6 +305,11 @@ it.each([
   ['{url.full}#{id}', { id: 3, url: { full: '/a' } }, '/a#3'],
   ['{url.full}? {id}', { id: 3, url: { full: '/a' } }, '/a? 3'],
   ['{url.full} {email}', { email: 'a@b.example', url: { full: '/a' } }, '/a a@b.example'],
+  [
+    '{email} {url.full} {time:.1f} {none} {tags}',
+    { email: 'a@b.example', none: null, tags: ['a', 'b'], time: 1.234, url: { full: '/a' } },
+    'a@b.example /a 1.2 null a,b',
+  ],
   ['{page.url.time:.1f}', { page: { url: { time: 1.234 } } }, '1.2'],
   ['{page.url.title}', { page: { url: { title: '#1 product' } } }, '#1 product'],
   ['{url.port}', { url: { full: 'https://shop.example/cb?page=2', port: 8443 } }, '8443'],
@@ -323,6 +333,19 @@ it.each(['{url.full}', '{http.url}', '{request.url.full}'])('does not keep a sen
 
   expect(exporters.sent).toHaveLength(1)
   expect(JSON.stringify(exporters.sent)).not.toContain('K7Q2')
+})
+
+it.each([
+  `https://shop.example/${'a'.repeat(1200)}?password=${'b'.repeat(1200)}K7Q2`,
+  `https://K7Q2${'u'.repeat(1300)}:password@shop.example/${'c'.repeat(1200)}`,
+  `https://shop.example/${'a'.repeat(975)}\u{1F600}?password=${'b'.repeat(1200)}K7Q2`,
+])('does not keep a part of a URL that the message shortens', async (full) => {
+  cleanup = configureFrontend(frontend('pylf_v1_us_north'))
+  info('{url.full}', { url: { full } })
+  await cleanup()
+
+  expect(exporters.sent).toHaveLength(1)
+  expect(String(exporters.sent[0]?.attributes['logfire.msg'])).not.toContain('K7Q2')
 })
 
 const cleaned: [string, (value: string) => string][] = [
