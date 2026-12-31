@@ -85,7 +85,6 @@ import {
   createProviderGate,
   forceFlushActiveProvider,
   getStableBrowserTracer,
-  getStableBrowserTracerProvider,
   initializeProviderLifecycleGlobals,
   settleProviderCleanup,
 } from './providerLifecycle'
@@ -860,7 +859,8 @@ function restoreUnchangedLogfireApiConfig(
     jsonSchema: current.jsonSchema === configured.jsonSchema ? snapshot.jsonSchema : current.jsonSchema,
     minLevel: current.minLevel === configured.minLevel ? snapshot.minLevel : current.minLevel,
     scrubber: current.scrubber === configured.scrubber ? snapshot.scrubber : current.scrubber,
-    // Retained tracers follow the active configuration by themselves.
+    // A retained tracer follows the active configuration by itself, and a retained provider records
+    // nothing after its configuration, so spans do not go to a provider of the application instead.
     tracer: current.tracer,
     tracerProvider: current.tracerProvider,
   })
@@ -1039,7 +1039,8 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
       diag.setLogger(new DiagConsoleLogger(), options.diagLogLevel)
     }
     logfireApiConfig.tracer = getStableBrowserTracer(logfireApiConfig.otelScope)
-    logfireApiConfig.tracerProvider = getStableBrowserTracerProvider()
+    // Of this configuration only, so an evaluator that starts after a switch does not report to the next one.
+    logfireApiConfig.tracerProvider = providerGate.provider
     if (batchSpanProcessorConfig.disableAutoFlushOnDocumentHide !== true) {
       removeDocumentHideFlush = installDocumentHideFlush(() => {
         flushNewestFirst().catch((error: unknown) => {
