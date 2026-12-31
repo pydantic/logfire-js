@@ -1,5 +1,12 @@
 # @pydantic/logfire-browser
 
+## 0.44.8
+
+### Patch Changes
+
+- Updated dependencies [3106ef5]
+  - logfire@0.29.0
+
 ## 0.44.7
 
 ### Patch Changes

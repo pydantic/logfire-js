@@ -1,5 +1,12 @@
 # @pydantic/logfire-cf-workers
 
+## 2.3.12
+
+### Patch Changes
+
+- Updated dependencies [3106ef5]
+  - logfire@0.29.0
+
 ## 2.3.11
 
 ### Patch Changes
