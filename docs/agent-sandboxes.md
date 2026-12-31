@@ -259,7 +259,8 @@ is a complete agent over a larger data set, with a smoke test.
 
 Each checkout sends the trace context that is active when you call `pool.checkout()`, so the spans Logfire records for
 the session join your application's trace. This works with any OpenTelemetry setup that registers a W3C trace context
-propagator, including [`@pydantic/logfire-node`](packages/node.md).
+propagator, including [`@pydantic/logfire-node`](packages/node.md). OpenTelemetry baggage
+is not sent. To send it, or other values of your own, use the `metadata` option.
 
 The code you run, its inputs, host function arguments and results, and printed output are sent to Logfire's servers to
 be executed. Session state is stored for up to 7 days unless the session is ephemeral.

@@ -36,12 +36,15 @@ const mocks = vi.hoisted(() => {
   }
 
   const nodeSdkInstances: MockNodeSDK[] = []
-  const logfireApiConfig = { otelScope: 'logfire', tracer: undefined as unknown }
+  const logfireApiConfig = {
+    otelScope: 'logfire',
+    scrubber: { scrubValue: (_path: unknown, value: unknown) => [value, []] },
+    tracer: undefined as unknown,
+  }
   const configureVariablesCalls: unknown[][] = []
   const createdMetricReaders: MockMetricReader[] = []
   const metricReaderCallCounts = new Map<number, { forceFlush: number; shutdown: number }>()
   const shutdownPromises: Promise<void>[] = []
-  const shutdownVariablesPromises: Promise<void>[] = []
   let evalForceFlushCalls = 0
   let evalShutdownCalls = 0
   let logForceFlushCalls = 0
@@ -223,7 +226,6 @@ const mocks = vi.hoisted(() => {
       reportErrorCalls.length = 0
       shutdownVariablesCalls = 0
       shutdownPromises.length = 0
-      shutdownVariablesPromises.length = 0
       traceForceFlushCalls = 0
       traceOnEndSpans.length = 0
       traceOnStartSpans.length = 0
@@ -238,13 +240,9 @@ const mocks = vi.hoisted(() => {
     get shutdownVariablesCalls() {
       return shutdownVariablesCalls
     },
-    queueShutdownVariablesPromise(promise: Promise<void>) {
-      shutdownVariablesPromises.push(promise)
-    },
-    shutdownVariables: async () => {
+    shutdownVariables: () => {
       shutdownVariablesCalls++
       variableState = makeEmptyVariableState()
-      return shutdownVariablesPromises.shift() ?? Promise.resolve()
     },
     get traceForceFlushCalls() {
       return traceForceFlushCalls
@@ -296,9 +294,14 @@ vi.mock('logfire/evals', () => ({
 
 vi.mock('logfire/vars', () => ({
   configureVariables: (...args: unknown[]) => {
+    if (args.length === 0) {
+      mocks.shutdownVariables()
+      return
+    }
     mocks.configureVariables(args[0], args[1])
   },
-  shutdownVariables: async () => mocks.shutdownVariables(),
+  getVariableProvider: () => ({}),
+  variablesGet: () => [],
 }))
 
 vi.mock('../logsExporter', () => ({
@@ -315,6 +318,7 @@ vi.mock('../traceExporter', () => ({
 
 import { forceFlush, shutdown, start } from '../sdk'
 import { logfireConfig } from '../logfireConfig'
+import { ScopedSpanProcessor } from '../runtimeScope'
 import { DebugIdSpanProcessor, PendingSpanProcessor, TailSamplingProcessor } from 'logfire'
 
 type AnyProcessListener = (...args: unknown[]) => void
@@ -375,7 +379,9 @@ function getLatestSpanProcessors(): SpanProcessor[] {
   if (instance === undefined) {
     throw new Error('expected NodeSDK mock instance')
   }
-  return (instance.options as { spanProcessors: SpanProcessor[] }).spanProcessors
+  return (instance.options as { spanProcessors: SpanProcessor[] }).spanProcessors.map((processor) =>
+    processor instanceof ScopedSpanProcessor ? processor.wrapped : processor
+  )
 }
 
 function getLatestMetricReaders(): { forceFlush: () => Promise<void>; id?: number; shutdown: () => Promise<void> }[] {
@@ -578,8 +584,7 @@ describe('sdk lifecycle helpers', () => {
 
     start()
 
-    const instance = mocks.nodeSdkInstances[mocks.nodeSdkInstances.length - 1]
-    expect((instance?.options as { spanProcessors: SpanProcessor[] }).spanProcessors).toContain(additionalProcessor)
+    expect(getLatestSpanProcessors()).toContain(additionalProcessor)
 
     await forceFlush()
 
@@ -756,58 +761,51 @@ describe('sdk lifecycle helpers', () => {
     expect(mocks.traceForceFlushCalls).toBe(1)
   })
 
-  it('reports both shutdown failures and waits for the slower one', async () => {
-    const sdkError = new Error('sdk shutdown failed')
-    const variablesError = new Error('variables shutdown failed')
-    let rejectVariables!: (reason: Error) => void
-    let variablesSettled = false
-    mocks.queueShutdownPromise(Promise.reject(sdkError))
-    mocks.queueShutdownVariablesPromise(
-      new Promise<void>((_resolve, reject) => {
-        rejectVariables = reject
-      }).catch((error: unknown) => {
-        variablesSettled = true
-        throw error
-      })
-    )
+  it('reports a failed flush and a failed shutdown together', async () => {
+    const processor: SpanProcessor = {
+      forceFlush: async () => Promise.reject(new Error('flush failed')),
+      onEnd: () => undefined,
+      onStart: () => undefined,
+      shutdown: async () => Promise.resolve(),
+    }
+    Object.assign(logfireConfig, { additionalSpanProcessors: [processor] })
+    mocks.queueShutdownPromise(Promise.reject(new Error('sdk shutdown failed')))
     start()
 
-    const shutdownCall = shutdown()
-    // The flush runs first, so the queued promise is not consumed yet. Rejecting before the
-    // teardown has started would make the pending-ness below prove nothing.
-    await vi.waitFor(() => {
-      expect(mocks.shutdownVariablesCalls).toBe(1)
-    })
-    expect(variablesSettled).toBe(false)
-    rejectVariables(variablesError)
+    const error: unknown = await shutdown().catch((caught: unknown) => caught)
 
-    const error: unknown = await shutdownCall.catch((caught: unknown) => caught)
-    expect(variablesSettled).toBe(true)
     expect(error).toBeInstanceOf(AggregateError)
     expect((error as AggregateError).message).toBe('logfire SDK: shutdown failed')
-    // Sorted: errors are recorded in settle order, which is not something to pin.
-    expect(((error as AggregateError).errors as Error[]).map((e) => e.message).sort()).toEqual([
-      'sdk shutdown failed',
-      'variables shutdown failed',
-    ])
+    expect(((error as AggregateError).errors as Error[]).map((e) => e.message)).toEqual(['flush failed', 'sdk shutdown failed'])
   })
 
-  it('keeps an early shutdown failure when the other teardown outlives the deadline', async () => {
-    const sdkError = new Error('sdk shutdown failed')
-    mocks.queueShutdownPromise(Promise.reject(sdkError))
-    mocks.queueShutdownVariablesPromise(
-      new Promise<void>(() => {
-        // Never settles: the point is that the SDK error must survive the deadline firing.
-      })
-    )
+  it('keeps an early flush failure when another flush outlives the deadline', async () => {
+    const processor = (flush: () => Promise<void>): SpanProcessor => ({
+      forceFlush: flush,
+      onEnd: () => undefined,
+      onStart: () => undefined,
+      shutdown: async () => Promise.resolve(),
+    })
+    Object.assign(logfireConfig, {
+      additionalSpanProcessors: [
+        processor(async () => Promise.reject(new Error('flush failed'))),
+        processor(
+          async () =>
+            new Promise<void>(() => {
+              // Never settles: the point is that the other error must survive the deadline firing.
+            })
+        ),
+      ],
+    })
     start()
 
-    const error: unknown = await shutdown({ flush: false, timeoutMillis: 20 }).catch((caught: unknown) => caught)
+    const error: unknown = await forceFlush({ timeoutMillis: 20 }).catch((caught: unknown) => caught)
+    await shutdown({ flush: false })
 
     expect(error).toBeInstanceOf(AggregateError)
     expect(((error as AggregateError).errors as Error[]).map((e) => e.message)).toEqual([
-      'sdk shutdown failed',
-      'logfire SDK: shutdown timed out',
+      'flush failed',
+      'logfire SDK: forceFlush timed out',
     ])
   })
 
@@ -1156,7 +1154,7 @@ describe('sdk lifecycle helpers', () => {
     }).not.toThrow()
     await waitForBackgroundLifecycle()
 
-    expect(warnSpy).toHaveBeenCalledWith('logfire SDK: error re-emitting SIGTERM', killError)
+    expect(warnSpy).toHaveBeenCalledWith('logfire SDK: error re-emitting SIGTERM', 'Error: kill failed')
   })
 
   it('SIGTERM uses the latest runtime listener after start is called twice', async () => {
@@ -1239,7 +1237,7 @@ describe('sdk lifecycle helpers', () => {
     }).not.toThrow()
     await waitForBackgroundLifecycle()
 
-    expect(warnSpy).toHaveBeenCalledWith('logfire SDK: error flushing during unhandledRejection', flushError)
+    expect(warnSpy).toHaveBeenCalledWith('logfire SDK: error flushing during unhandledRejection', 'Error: flush failed')
     rejectFlush = false
   })
 
@@ -1288,7 +1286,7 @@ describe('sdk lifecycle helpers', () => {
       listener(new Error('boom'))
     }).not.toThrow()
 
-    expect(warnSpy).toHaveBeenCalledWith('logfire SDK: error handling uncaughtExceptionMonitor', handlerError)
+    expect(warnSpy).toHaveBeenCalledWith('logfire SDK: error handling uncaughtExceptionMonitor', 'Error: diag failed')
   })
 
   it('reports every thrown value under the constant title of its hook', () => {

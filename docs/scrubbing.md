@@ -7,7 +7,11 @@ description: Scrub sensitive data from Logfire TypeScript SDK span attributes be
 
 The TypeScript SDK scrubs sensitive-looking attribute values before export. Scrubbing applies to every exported span, including spans from automatic instrumentation and attributes set after a span starts, and to span event attributes, span link attributes, and Node.js log records.
 
-In the browser and in Cloudflare Workers, span processors you add yourself (`spanProcessors` and `additionalSpanProcessors`) run before this pass and receive unscrubbed spans.
+In the browser and in Cloudflare Workers, span processors you add yourself (`spanProcessors` and `additionalSpanProcessors`) run before this pass and receive unscrubbed spans. In Node.js, `additionalSpanProcessors` receive scrubbed spans when a span ends, with tail sampling too. A tail sampling callback sees the recorded values.
+
+Metrics are not scrubbed. Metric attributes identify a series, and redacting them would merge series that are different. Do not put sensitive values in metric attributes.
+
+In Node.js, `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` and `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` cut span values after scrubbing. Log record attributes are cut as they are recorded, before scrubbing.
 
 Exception messages are scrubbed wherever they appear: the `exception.message` attribute, the exception event, the span status message, and the message and `Caused by` lines of `exception.stacktrace`. Stack frame lines are kept as they are. In the browser, `configureFrontend` removes query strings and fragments from URL attributes and from the URLs inside exception stack traces.
 

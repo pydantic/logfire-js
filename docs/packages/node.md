@@ -107,8 +107,11 @@ logfire.configure({
 })
 ```
 
-Instrumentation instances that you pass through `instrumentations` use their
-own configuration and do not get this default.
+To set up an instrumentation yourself, pass an instance through
+`instrumentations`. The instance replaces the automatic one for that package,
+including its `nodeAutoInstrumentations` configuration, so its hooks decide
+what is recorded. A mysql2 instance also gets `maskStatement: true`, unless it
+sets that option.
 
 ## Manual API
 
@@ -242,19 +245,35 @@ await logfire.forceFlush({ timeoutMillis: 5000 })
 `forceFlush()` drains the Logfire-managed span, log, evaluation, metric-reader,
 and additional span processor paths without shutting down the SDK.
 
+## Configure Again
+
+`configure()` can run again to change the configuration. From that call on,
+tracers, loggers, and spans of the earlier configuration record nothing more.
+What the earlier configuration has already queued is sent to its own
+destination, with the credentials it already used. A token provider is not
+called again for it, so data queued before the provider first returned a token
+is dropped. To be sure that everything is sent, shut down first:
+
+```ts
+await logfire.shutdown()
+logfire.configure({ token: nextToken })
+```
+
 ## Process Hooks
 
 Logfire installs process hooks for `beforeExit`, `SIGTERM`,
 `uncaughtExceptionMonitor`, and `unhandledRejection`.
 
 On `beforeExit`, Logfire runs a bounded best-effort shutdown. On `SIGTERM`,
-if Logfire's listener is the only `SIGTERM` listener, Logfire runs the same
-shutdown and then re-emits the signal with `process.kill(process.pid, 'SIGTERM')`
+if Logfire's listener is the only `SIGTERM` listener, apart from those of the
+`signal-exit` package, Logfire runs the same shutdown and then re-emits the signal with `process.kill(process.pid, 'SIGTERM')`
 so Node keeps signal-style termination.
 
 If your application installs its own `SIGTERM` handler, Logfire only flushes on
 `SIGTERM` and leaves shutdown and process termination to that handler. The SDK
 keeps running, so spans the handler records while it drains work are exported.
+Managed variables keep their last values but receive no more updates, because
+the update stream would keep the process alive.
 End the handler with `await logfire.shutdown()`, after the last span it
 records. This matters most when the handler calls `process.exit()`: `beforeExit`
 does not run then, so spans recorded after the flush are otherwise lost. If the
