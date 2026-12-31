@@ -1,5 +1,5 @@
 import type { BaseScrubber, MemberName, ScrubbedNote } from './AttributeScrubber'
-import { findSensitiveName, isDatabaseTextKey, isNameOfValue, namesOfMember, usesKeyValueStore } from './AttributeScrubber'
+import { findSensitiveName, isDatabaseTextKey, isNameOfValue, namesOfMember, nestedName, usesKeyValueStore } from './AttributeScrubber'
 import { ATTRIBUTES_SCRUBBED_KEY, MESSAGE_FORMATTED_VALUE_LENGTH_LIMIT } from './constants'
 import { compactSparseArray } from './ownRecord'
 import { scrubbedText } from './scrubbedNotes'
@@ -200,9 +200,8 @@ class ChunksFormatter {
   ): [string, ScrubbedNote[]] {
     const isTopLevelKey = Object.hasOwn(record, fieldName)
     const isCommand = isDatabaseTextKey(fieldName) && usesKeyValueStore(record)
-    // Scrub before truncating so the scrubber can see the full value. Application-declared safe keys
-    // cover top-level attributes only, so a dotted field that walks into a nested value is scrubbed.
-    if ((!isCommand && scrubber.SAFE_KEYS.includes(fieldName)) || (isTopLevelKey && scrubber.isSafeAttributeKey?.(fieldName) === true)) {
+    // Scrub before truncating so the scrubber can see the full value. Safe keys cover top-level attributes only, so a dotted field that walks into a nested value is scrubbed.
+    if (isTopLevelKey && ((!isCommand && scrubber.SAFE_KEYS.includes(fieldName)) || scrubber.isSafeAttributeKey?.(fieldName) === true)) {
       return [truncateString(value, MESSAGE_FORMATTED_VALUE_LENGTH_LIMIT), []]
     }
 
@@ -211,14 +210,16 @@ class ChunksFormatter {
     const isNamed = !isCommand && !['boolean', 'number', 'undefined'].includes(typeof rawValue) && rawValue !== null
     if (isNamed) {
       // Another member can name the value, as in `{ name: 'password', value }`.
-      const own: MemberName = { isTitle: false, name: fieldName, value: rawValue }
+      const own: MemberName = { isTitle: false, name: nestedName(scrubber, fieldName), value: rawValue }
       const others = namesOfField(fieldName, record)
       const isSensitive = scrubber.isSensitiveName?.bind(scrubber)
       // As in the attributes, a sensitive name redacts the whole value, before its text is scrubbed in part.
       const names =
         isSensitive === undefined ? [own, ...others.filter(isNameOfValue)] : [findSensitiveName([own, ...others], isSensitive) ?? own, own]
       for (const { name } of new Set(names)) {
-        const [{ [name]: named }, notes] = scrubber.scrubValue<Record<string, unknown>>(['message'], { [name]: value })
+        const [scrubbedField, notes] = scrubber.scrubValue<Record<string, unknown>>(['message'], Object.fromEntries([[name, value]]))
+        // The scrubber can replace the name too.
+        const [named] = Object.values(scrubbedField)
         if (named !== value || notes.length > 0) {
           return [truncateString(scrubbedText(named), MESSAGE_FORMATTED_VALUE_LENGTH_LIMIT), notes]
         }

@@ -1,6 +1,7 @@
 import { isErrorObject } from './isErrorObject'
 import { murmurhash3x64128 } from './murmurhash'
 import { isUnreadableStack, lastFrames, MAX_SCANNED_EXCEPTION_TEXT_LENGTH } from './exceptionText'
+import { stringifyValue } from './formatter'
 import { isSpacedNameFrameLine, isStackFrameLine, MAX_FRAME_LINE_LENGTH } from './stackFrames'
 
 const HEADER_SAMPLE_LENGTH = 1000
@@ -16,6 +17,7 @@ const V8_PATTERN_NO_PARENS = /^\s*at\s+(.+?):\d+:\d+/u
 const V8_PATTERN_EVAL = /^\s*at\s+(.+?)\s+\((.+?)\)/u
 const V8_PATTERN_BARE = /^\s*at\s+(.+)/u
 const URL_FRAME_PATTERN = /@[a-z][\w+.-]*:\S*:\d+:\d+$/iu
+const INDENTED_V8_LINE_PATTERN = /^(?:\s{4}|\t)\s*at /u
 const FIREFOX_PATTERN = /^(.+?)@(.+?):\d+:\d+/u
 
 /**
@@ -31,7 +33,7 @@ function parseStackFrames(stack: string | undefined, error?: Error): StackFrame[
   }
 
   const frames: StackFrame[] = []
-  const lines = linesAfterHeader(stack, error)
+  const lines = withoutMessageLines(linesAfterHeader(stack, error))
 
   for (const line of lines) {
     const withParensMatch = V8_PATTERN_WITH_PARENS.exec(line)
@@ -75,7 +77,7 @@ function parseStackFrames(stack: string | undefined, error?: Error): StackFrame[
  * such as `at noon` or `user@example.com 10:11:12` would otherwise become part of the fingerprint.
  */
 function linesAfterHeader(stack: string, error: Error | undefined): string[] {
-  const message = error?.message ?? ''
+  const message = errorText(error?.message ?? '')
   if (stack.length > MAX_SCANNED_EXCEPTION_TEXT_LENGTH) {
     return linesAfterLongHeader(stack, message)
   }
@@ -91,6 +93,29 @@ function linesAfterHeader(stack: string, error: Error | undefined): string[] {
   const lines = stack.split('\n')
   const isV8 = isV8Stack(lines)
   return lines.filter((line) => isFrameLine(line, isV8))
+}
+
+/**
+ * The header can have more lines than the current message, and a stack can contain the stack of another error with
+ * its own message. The lines of an unchanged stack all have the indentation of V8, so they are kept.
+ */
+function withoutMessageLines(lines: string[]): string[] {
+  const isV8 = isV8Stack(lines)
+  if (!isV8) {
+    return lines.filter((line) => isFrameLine(line, false))
+  }
+  const isIndented = lines.some((line) => INDENTED_V8_LINE_PATTERN.test(line) && isFrameLine(line, true))
+  return lines.filter((line) => isUsualV8Line(line) || (!isIndented && isFrameLine(line, true)))
+}
+
+/** Whether a line has the indentation of V8, and ends like a frame or is only a name. */
+function isUsualV8Line(line: string): boolean {
+  return INDENTED_V8_LINE_PATTERN.test(line) && /(?:\)(?: \{)?|:\d+|:0x[\da-f]+|<anonymous>)\r?$|^\s*at (?:async |new )?\S+$/iu.test(line)
+}
+
+/** An application can copy any value to an error, and a nested array takes long to convert. */
+function errorText(value: unknown): string {
+  return typeof value === 'string' ? value : stringifyValue(value)
 }
 
 /** Firefox and Safari start a stack at the top frame, and V8 starts it with the name of the error. */
@@ -186,7 +211,7 @@ function canonicalize(error: Error, state: CanonicalizationState, depth: number)
 
   const lines: string[] = []
 
-  lines.push(error.constructor.name || 'Error')
+  lines.push(errorText(error.constructor.name) || 'Error')
   lines.push('----')
 
   const frames = parseStackFrames(error.stack, error)

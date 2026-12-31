@@ -163,16 +163,74 @@ const COMMAND_LINE_FLAG_PATTERN = /^--?[\w.-]+$/u
 const PLAIN_LABEL_PATTERN = /^[a-z.$_[\]-]{1,100}$/iu
 const HEADER_PAIR_KEYS = new Set(['rawHeaders', 'rawTrailers'])
 // Validation errors, header lists, and key-value lists keep a name and its value in separate members.
-const NAMING_MEMBERS = ['field', 'header', 'instancePath', 'key', 'label', 'loc', 'name', 'param', 'path', 'property']
-const NAMED_VALUE_MEMBERS = ['actual', 'data', 'input', 'received', 'rejectedValue', 'value', 'values']
-// The name or label of a tool, an event, or a chart says what it does, and these members then hold an object.
+const NAMING_MEMBERS = [
+  'attribute',
+  'column',
+  'field',
+  'fieldName',
+  'header',
+  'instancePath',
+  'key',
+  'label',
+  'loc',
+  'name',
+  'param',
+  'parameter',
+  'path',
+  'property',
+  'propertyName',
+]
+const NAMED_VALUE_MEMBER_PATTERN =
+  /^(?:actual|attempted|branch|data|given|got|input|new|old|original|previous|received|rejected)$|(?<!(?:allowed|default|enum|max|min|possible)_?)values?$/iu
+// The name or label of a tool, an event, or a chart says what it does. The members next to it can then hold an
+// object, except for these, which hold what was named.
 const TITLE_MEMBERS = new Set(['label', 'name'])
-const TITLED_MEMBERS = new Set(['data', 'input', 'values'])
+const UNTITLED_MEMBERS = new Set(['actual', 'received', 'rejectedValue', 'value'])
+// The text of an error can name the value next to it, and it can quote that value.
+const ERROR_TEXT_MEMBERS = ['detail', 'error', 'errorMessage', 'message', 'msg', 'problem', 'reason']
+// These hold the result of a call or a change more often than the value that an error is about.
+const RESULT_MEMBERS = new Set(['branch', 'data', 'new', 'old', 'previous', 'values'])
+const QUOTED_TEXT_PATTERN = /"[^"]+"|`[^`]+`|“[^”]+”|(?<!\w)'[^']+'(?!\w)/u
+const MIN_REPEATED_VALUE_LENGTH = 3
 const MAX_NAME_PARTS = 20
 const MAX_NAME_LENGTH = 1000
 const FRAME_QUERY_PATTERN = /^([^?]*\?)(.+?)((?::\d+:\d+)?\)?\r?)$/u
 const JSON_CONTAINER_PATTERN = /^\s*[[{]/u
 const JSON_ESCAPED_LETTER_PATTERN = /\\u00[2-7]/u
+const JSON_ESCAPED_LETTERS_PATTERN = /\\+u00([2-7][\da-f])/giu
+
+// A property name can hold data too: an HTTPS agent lists its connections under names that contain its private key.
+const PLAIN_URL_PATTERN = /^[a-z][\w+.-]*:\/\/[^\s/?#@\\]*(?:\/[^\s?#\\]*)?(?:#[\w.-]*)?$/iu
+const NAME_WORD_PATTERN = /^@?[\p{L}\p{M}_./:${}*[\]()<>&,'’-]+$/u
+const VERSION_SEGMENT_PATTERN = /(?<=[/._-]|^)v\d{1,2}(?=[/._-]|$)/giu
+const MAX_WORDS_NAME_LENGTH = 200
+const MAX_NAME_WORDS = 3
+// oxlint-disable-next-line no-control-regex -- Binary data that was converted to text contains control characters.
+const BINARY_TEXT_PATTERN = /[\u0000-\u0008\u000E-\u001F]/u
+const MIN_BINARY_NAME_LENGTH = 200
+const BINARY_NAME = '[binary name]'
+// Node.js names a connection after its host and port and all TLS options, with a key or a passphrase as text or as
+// base64, depending on the version. Only options that cannot be a secret are kept.
+const CONNECTION_NAME_PATTERN = /^([^:]*:\d*):((?:[^:]*:){12}[\s\S]*)$/u
+const PLAIN_CONNECTION_OPTION_PATTERN = /^(?:true|false|TLSv1(?:\.\d)?|[a-z]?\d{1,3})?$/u
+const MARKER_NAME_PATTERN = /^\[Scrubbed due to '([^']*)'\](?: \d+)?$/u
+
+// Header names that are part of nearly every request or response.
+const COMMON_HEADERS = new Set([
+  ':authority',
+  ':method',
+  ':path',
+  ':scheme',
+  ':status',
+  'accept',
+  'connection',
+  'content-length',
+  'content-type',
+  'date',
+  'host',
+  'user-agent',
+])
+const HEADER_NAME_PATTERN = /^:?[a-z][\w-]*$/iu
 
 // SQL text is useful and holds placeholders for values, so it is exempt. The commands of a key-value store
 // are mostly keys and values that the application chose.
@@ -190,6 +248,14 @@ export function usesKeyValueStore(attributes: Readonly<Record<string, unknown>>)
 
 export function isDatabaseTextKey(key: string): boolean {
   return DATABASE_TEXT_KEYS.has(key)
+}
+
+/**
+ * A name for scrubbing a nested value on its own. The scrubber takes the names of a record for attributes, and
+ * does not scrub `url.full` there.
+ */
+export function nestedName(scrubber: BaseScrubber, name: string): string {
+  return scrubber.SAFE_KEYS.includes(name) ? name.replaceAll('.', '_') : name
 }
 
 /** Whether the other attributes say which database a statement is for. */
@@ -216,13 +282,15 @@ interface Match {
   wordOnly: boolean
 }
 
-/** A match in a property name that is a sentence, which can hold the value too, so its object has to be redacted. */
-class EnclosingMatch {
-  readonly match: Match
-
-  constructor(match: Match) {
-    this.match = match
+/** Several names can get the same replacement, and each of them keeps its value. */
+function uniqueName(used: ReadonlyMap<string, unknown>, counts: Map<string, number>, name: string): string {
+  let unique = name
+  while (used.has(unique)) {
+    const count = (counts.get(name) ?? 1) + 1
+    counts.set(name, count)
+    unique = `${name} ${count.toString()}`
   }
+  return unique
 }
 
 interface ScrubState {
@@ -321,6 +389,16 @@ export class LogfireAttributeScrubber implements BaseScrubber {
   }
 
   private findMatch(text: string): Match | null {
+    const match = this.findPlainMatch(text)
+    // JSON can spell a word with escapes, also in a text that only contains JSON, such as the message of an error.
+    return match === null && JSON_ESCAPED_LETTER_PATTERN.test(text)
+      ? this.findPlainMatch(
+          text.replace(JSON_ESCAPED_LETTERS_PATTERN, (_escape, code: string) => String.fromCharCode(Number.parseInt(code, 16)))
+        )
+      : match
+  }
+
+  private findPlainMatch(text: string): Match | null {
     try {
       const word = text.match(this.pattern) ?? text.match(CAMEL_CASE_ID_TOKEN_PATTERN)
       const isWordOnly = word?.[0].length === text.length
@@ -418,20 +496,17 @@ export class LogfireAttributeScrubber implements BaseScrubber {
   private scrubString(path: JsonPath, value: string, state: ScrubState, depth: number): unknown {
     const match = this.findMatch(value)
     if (match === null) {
-      // JSON can spell a property name with escapes, which hide it until the text is parsed.
-      return JSON_CONTAINER_PATTERN.test(value) && JSON_ESCAPED_LETTER_PATTERN.test(value)
-        ? (this.scrubJsonText(path, value, null, state, depth) ?? value)
-        : value
+      return value
     }
     // A value that is only the matched word names something, such as `password` in a list of fields.
     if (match.wordOnly) {
       return value
     }
-    return this.scrubJsonText(path, value, match, state, depth) ?? this.redact(path, value, match, state)
+    return this.scrubJsonText(path, value, state, depth) ?? this.redact(path, value, match, state)
   }
 
   /** Redact only the matching members of JSON text, or return `undefined` when that is not possible. */
-  private scrubJsonText(path: JsonPath, text: string, match: Match | null, state: ScrubState, depth: number): string | undefined {
+  private scrubJsonText(path: JsonPath, text: string, state: ScrubState, depth: number): string | undefined {
     if (state.jsonTextLevel >= MAX_JSON_TEXT_LEVELS || text.length > MAX_JSON_TEXT_LENGTH || depth >= MAX_SCRUB_DEPTH) {
       return undefined
     }
@@ -447,9 +522,8 @@ export class LogfireAttributeScrubber implements BaseScrubber {
     state.jsonTextLevel++
     try {
       const scrubbed = this.scrub(path, parsed, state, depth + 1)
-      const result = JSON.stringify(scrubbed)
-      // Parsing drops duplicate members, so a text with a match is always written again.
-      return match === null && result === JSON.stringify(parsed) ? text : result
+      // Parsing drops duplicate members, so the text is always written again.
+      return JSON.stringify(scrubbed)
     } finally {
       state.jsonTextLevel--
     }
@@ -489,7 +563,7 @@ export class LogfireAttributeScrubber implements BaseScrubber {
   private scrubArray(path: JsonPath, items: unknown[], state: ScrubState, depth: number): unknown {
     const container = compactSparseArray(items)
     if (Array.isArray(container)) {
-      return this.scrubItems(path, container, state, depth)
+      return isHeaderList(container) ? this.scrubHeaderPairs(path, container, state, depth) : this.scrubItems(path, container, state, depth)
     }
     const keys = Object.keys(container)
     const scrubbed = this.scrubItems(path, Object.values(container), state, depth, keys)
@@ -584,18 +658,21 @@ export class LogfireAttributeScrubber implements BaseScrubber {
     // Collected in a Map and materialized with own keys, so a user's `__proto__` attribute key is
     // scrubbed and kept instead of running the inherited setter.
     const result = new Map<string, unknown>()
+    const nameCounts = new Map<string, number>()
     try {
       for (const key of keys) {
         // Requests, sockets, and agents keep internal state, such as raw header text, in these fields.
         if (isEmitter && key.startsWith('_')) {
           continue
         }
-        const scrubbed = this.scrubMember([...path, key], key, record, state, depth)
-        if (scrubbed instanceof EnclosingMatch) {
+        const keyMatch = this.findMatch(key)
+        if (keyMatch !== null && state.jsonTextLevel > 0 && isSentenceName(key)) {
           state.notes.length = notesBefore
-          return this.mark(path, undefined, scrubbed.match, state)
+          return this.mark(path, undefined, keyMatch, state)
         }
-        result.set(key, scrubbed)
+        // The notes repeat the path, so it must not contain a name that is redacted.
+        const name = uniqueName(result, nameCounts, this.scrubName(path, key, keyMatch, state, depth))
+        result.set(name, this.scrubMember([...path, name], key, keyMatch, record, state, depth))
       }
       return recordFromEntries(result)
     } finally {
@@ -603,7 +680,36 @@ export class LogfireAttributeScrubber implements BaseScrubber {
     }
   }
 
-  private scrubMember(path: JsonPath, key: string, record: Record<string, unknown>, state: ScrubState, depth: number): unknown {
+  /** The name of a member, or a replacement when the name can hold a value itself. */
+  private scrubName(path: JsonPath, key: string, match: Match | null, state: ScrubState, depth: number): string {
+    const [, address, options] = CONNECTION_NAME_PATTERN.exec(key) ?? []
+    if (options?.split(':').every((option) => PLAIN_CONNECTION_OPTION_PATTERN.test(option)) === false) {
+      return `${address ?? ''} [connection options]`
+    }
+    if (key.length >= MIN_BINARY_NAME_LENGTH && BINARY_TEXT_PATTERN.test(key)) {
+      return BINARY_NAME
+    }
+    if (match === null || isPlainName(key, match) || this.isMarkerName(key) || (depth === 0 && SAFE_KEYS.has(key))) {
+      return key
+    }
+    const replacement = this.callbackReplacement([...path, key], key, match, state)
+    return typeof replacement === 'string' ? replacement : this.mark(path, key, match, state)
+  }
+
+  /** Whether a name is a replacement of an earlier pass, and not a name that only looks like one. */
+  private isMarkerName(key: string): boolean {
+    const label = MARKER_NAME_PATTERN.exec(key)?.[1]
+    return label !== undefined && (label === CUSTOM_PATTERN_LABEL || this.findMatch(label)?.wordOnly === true)
+  }
+
+  private scrubMember(
+    path: JsonPath,
+    key: string,
+    keyMatch: Match | null,
+    record: Record<string, unknown>,
+    state: ScrubState,
+    depth: number
+  ): unknown {
     const value = record[key]
     if (key === EXCEPTION_STACKTRACE_KEY && typeof value === 'string') {
       return this.scrubStackTrace(path, value, state, depth + 1)
@@ -611,10 +717,6 @@ export class LogfireAttributeScrubber implements BaseScrubber {
     // The names of the semantic conventions mean something only as attributes, not inside a value.
     if (depth === 0 && SAFE_KEYS.has(key) && !(DATABASE_TEXT_KEYS.has(key) && usesKeyValueStore(record))) {
       return value
-    }
-    const keyMatch = this.findMatch(key)
-    if (keyMatch !== null && state.jsonTextLevel > 0 && !FIELD_NAME_PATTERN.test(key) && !URL_PATTERN.test(key)) {
-      return new EnclosingMatch(keyMatch)
     }
     // In the Python SDK, primitive values are scrubbed as well, to be extra careful.
     if (value === null || ['boolean', 'number', 'undefined'].includes(typeof value)) {
@@ -637,6 +739,60 @@ export class LogfireAttributeScrubber implements BaseScrubber {
     }
     return this.scrub(path, value, state, depth + 1)
   }
+}
+
+/** In JSON text, a name that is a sentence can hold the value too, so its whole object is redacted. */
+function isSentenceName(name: string): boolean {
+  return !FIELD_NAME_PATTERN.test(name) && !URL_PATTERN.test(name) && !MARKER_NAME_PATTERN.test(name)
+}
+
+/** Whether a name that matches a pattern only says what its value is, and holds no value itself. */
+function isPlainName(name: string, { label }: Match): boolean {
+  const isCustom = label === CUSTOM_PATTERN_LABEL
+  if (FIELD_NAME_PATTERN.test(name)) {
+    return !hasGeneratedPart(name, isCustom)
+  }
+  // The match of a custom pattern can be the value itself.
+  if (isCustom || name.length > MAX_WORDS_NAME_LENGTH) {
+    return false
+  }
+  if (URL_PATTERN.test(name)) {
+    return PLAIN_URL_PATTERN.test(name) && !hasGeneratedPart(name, false)
+  }
+  const words = name.replace(VERSION_SEGMENT_PATTERN, 'v').trim().split(/\s+/u)
+  return words.length <= MAX_NAME_WORDS && words.every((word) => NAME_WORD_PATTERN.test(word))
+}
+
+/** Whether a part of a name looks like a token or an identifier. */
+function hasGeneratedPart(name: string, isCustom: boolean): boolean {
+  if (isCustom && /\d{3}/u.test(name)) {
+    return true
+  }
+  const minLength = isCustom ? 8 : 12
+  return name.split(/[^a-z\d]+/iu).some((part) => part.length >= minLength && /[a-z]/iu.test(part) && /\d.*\d/u.test(part))
+}
+
+/** Whether an array alternates header names and values, as `rawHeaders` does. A list of header names has no other text. */
+function isHeaderList(items: readonly unknown[]): boolean {
+  if (items.length % 2 !== 0 || items.length > MAX_SCRUB_MEMBERS) {
+    return false
+  }
+  let hasCommonHeader = false
+  let hasOtherText = false
+  for (const [index, item] of items.entries()) {
+    if (typeof item !== 'string') {
+      return false
+    }
+    const isHeaderName = HEADER_NAME_PATTERN.test(item)
+    if (index % 2 === 1) {
+      hasOtherText ||= !isHeaderName
+    } else if (isHeaderName) {
+      hasCommonHeader ||= COMMON_HEADERS.has(item.toLowerCase())
+    } else {
+      return false
+    }
+  }
+  return hasCommonHeader && hasOtherText
 }
 
 function isTextOrObject(value: unknown): boolean {
@@ -731,12 +887,21 @@ function parseJsonContainer(text: string): object | undefined {
 
 /** The names that the other members of `record` give to the value of its member `key`. */
 export function namesOfMember(record: Readonly<Record<string, unknown>>, key: string): MemberName[] {
-  const names: Omit<MemberName, 'value'>[] = []
-  if (!NAMED_VALUE_MEMBERS.includes(key)) {
+  const isErrorText = ERROR_TEXT_MEMBERS.includes(key)
+  if (!isErrorText && !NAMED_VALUE_MEMBER_PATTERN.test(key)) {
     return []
   }
+  const value = getOwn(record, key)
+  // `branch` can also be the branch of a repository.
+  if (isErrorText ? !quotesValue(record, value) : key === 'branch' && !Array.isArray(value)) {
+    return []
+  }
+  const names: MemberName[] = []
   for (const member of NAMING_MEMBERS) {
-    const isTitle = TITLE_MEMBERS.has(member) && TITLED_MEMBERS.has(key)
+    if (isErrorText && TITLE_MEMBERS.has(member)) {
+      continue
+    }
+    const isTitle = TITLE_MEMBERS.has(member) && !UNTITLED_MEMBERS.has(key)
     const name = getOwn(record, member)
     for (const part of Array.isArray(name) ? (name as unknown[]).slice(-MAX_NAME_PARTS) : [name]) {
       const text = typeof part === 'object' && part !== null ? getOwn(part as Record<string, unknown>, 'key') : part
@@ -745,16 +910,32 @@ export function namesOfMember(record: Readonly<Record<string, unknown>>, key: st
         const segments = text.split('/').filter((segment) => segment !== '' && !/^\d+$/u.test(segment))
         const field = segments.at(-1) ?? ''
         if (FIELD_NAME_PATTERN.test(field)) {
-          names.push({ isTitle, name: field })
+          names.push({ isTitle, name: field, value })
         }
       }
     }
   }
-  if (names.length === 0) {
-    return []
+  if (!isErrorText && !RESULT_MEMBERS.has(key)) {
+    for (const member of ERROR_TEXT_MEMBERS) {
+      const text = getOwn(record, member)
+      if (typeof text === 'string') {
+        names.push({ isTitle: true, name: text.slice(0, MAX_NAME_LENGTH), value })
+      }
+    }
   }
-  const value = getOwn(record, key)
-  return names.map(({ isTitle, name }) => ({ isTitle, name, value }))
+  return names
+}
+
+/** Whether the text of an error can repeat the value that it is about. */
+function quotesValue(record: Readonly<Record<string, unknown>>, text: unknown): boolean {
+  return (
+    typeof text === 'string' &&
+    (QUOTED_TEXT_PATTERN.test(text) ||
+      Object.keys(record).some((key) => {
+        const value = NAMED_VALUE_MEMBER_PATTERN.test(key) ? getOwn(record, key) : undefined
+        return typeof value === 'string' && value.length >= MIN_REPEATED_VALUE_LENGTH && text.includes(value)
+      }))
+  )
 }
 
 function isEventEmitter(value: object): boolean {

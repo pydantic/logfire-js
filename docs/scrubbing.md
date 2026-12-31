@@ -17,6 +17,10 @@ Exception messages are scrubbed wherever they appear: the `exception.message` at
 
 Scrubbing looks at the name of a value and at its text, and it looks inside objects, arrays, and JSON text. The name can be a key, a neighbour, or a list item: `{ name: 'password', value }`, `['--password', value]`, and `{ loc: ['body', 'password'], input }` all have their value redacted. A sensitive `name` or `label` redacts text in the `data`, `input`, or `values` next to it, also in a list, and an object there is scrubbed by its own names and text. So `{ name: 'password', data: 'abc' }` is redacted, and the tool call `{ name: 'create_session', input: { user: 'ann' } }` is kept. An object written as JSON text counts as an object, except inside a list. Bytes, dates, URLs, errors, and other objects with their own `toString()` count as text. Numbers and booleans are kept.
 
+The text of an error names the value next to it: in `{ error: 'password is too short', value }`, a `value` that is text is redacted. The text itself is redacted when it quotes the value of a sensitive field, as in `{ loc: ['password'], msg: "'abc' is too short" }`. A list that alternates header names and values, such as `rawHeaders` of a Node.js request, is recognized under any name when it has a common header such as `Host`.
+
+The name of a property is exported too, so a name that can hold a sensitive value itself is replaced, for example `{ 'password=abc': 1 }` or `{ 'session:9f8e7d': 1 }`. Field names, routes, URLs without credentials or a query, and names of up to three words, such as `Session count`, are kept, unless a part of them looks like a generated token. An HTTPS agent of Node.js lists its connections under names that contain its TLS options. Such a name is shortened to the host and port, as in `api.example.com:443 [connection options]`.
+
 SQL text in `db.query.text` and `db.statement` is not scrubbed. The same attributes are scrubbed for key-value stores such as Redis, Memcached, and DynamoDB, whose commands contain keys and values. Span names are not scrubbed, so keep them free of user input.
 
 ## Add Patterns
@@ -51,7 +55,7 @@ logfire.configure({
 - `safeKeys` lists exact attribute keys.
 - `safeKeyPrefixes` lists key prefixes. Include the trailing separator, so `app.checkout.` does not also match `app.checkout_token`. An empty prefix is rejected.
 
-Neither the key nor the value of a matching attribute is scrubbed, and `extraPatterns` and `callback` do not apply to it. This covers top-level attributes on every exported span, including spans you create with the OpenTelemetry tracer directly, span event and span link attributes, Node.js log record attributes, and message template fields. Keys nested inside an object or array attribute value, the span status message, and log record bodies are still scrubbed. `@pydantic/logfire-node`, `@pydantic/logfire-browser`, and `@pydantic/logfire-cf-workers` accept these options, and the browser SDK keeps exempting its own session and URL attributes.
+Neither the key nor the value of a matching attribute is scrubbed, and `extraPatterns` and `callback` do not apply to it. This covers top-level attributes on every exported span, including spans you create with the OpenTelemetry tracer directly, span event and span link attributes, Node.js log record attributes, and message template fields. A field such as `{http.url}` that walks into a nested object is scrubbed. Keys nested inside an object or array attribute value, the span status message, and log record bodies are still scrubbed. `@pydantic/logfire-node`, `@pydantic/logfire-browser`, and `@pydantic/logfire-cf-workers` accept these options, and the browser SDK keeps exempting its own session and URL attributes.
 
 Declare only keys whose values your code controls. A declared key is sent as is, even if a value later carries user input.
 
