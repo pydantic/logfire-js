@@ -576,3 +576,35 @@ it('keeps harmless substitutions when a complete URL is independently redacted',
     warn.mockRestore()
   }
 })
+
+it.each([true, false])('handles unsafe console objects without calling getters (controls enabled %s)', async (enabled) => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  const getter = vi.fn<() => string>(() => 'fixture')
+  const cyclic: unknown[] = []
+  cyclic.push(cyclic)
+  try {
+    const { events, body } = await recordUpload(
+      () => {
+        console.warn('Loaded:', cyclic)
+        console.warn('Loaded:', {
+          get x() {
+            return getter()
+          },
+        })
+        console.warn('Loaded:', { big: 'x'.repeat(2048) })
+        console.warn('Handler:', () => 42)
+      },
+      { captureConsole: true, ...(enabled ? {} : { scrubber: NoopScrubber, redactUrlPatterns: [] }) }
+    )
+    expect(getter).not.toHaveBeenCalled()
+    expect(body).not.toContain('fixture')
+    expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual(
+      [
+        ...Array.from({ length: 3 }, () => (enabled ? ['[Scrubbed]', '[Scrubbed]'] : ['Loaded:', '[Omitted]'])),
+        ['Handler:', '[Function]'],
+      ].map((args) => ({ tag: CustomTag.Console, payload: { level: 'warn', args } }))
+    )
+  } finally {
+    warn.mockRestore()
+  }
+})

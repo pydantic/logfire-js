@@ -1,6 +1,6 @@
-import { matchesUrlPatterns, redactUrl, truncateText } from './privacy'
+import { matchesUrlPatterns, redactUrl } from './privacy'
 import type { UrlTransform } from './privacy'
-import { MAX_ARG_LENGTH } from './replayText'
+import { stringifyArg, OMITTED } from './consoleArgument'
 import { CustomTag } from './types'
 import type { ConsoleLevel, ConsolePayload, NavigationPayload, NetworkPayload } from './types'
 
@@ -51,7 +51,9 @@ export function captureConsole(emit: Emit, options: CaptureOptions = {}): Stop {
                   CustomTag.Console,
                   {
                     level,
-                    args: args.slice(0, MAX_ARGS).map(stringifyArg),
+                    args: args
+                      .slice(0, MAX_ARGS)
+                      .map((arg, index) => (index === MAX_ARGS - 1 && args.length > MAX_ARGS ? OMITTED : stringifyArg(arg))),
                   } satisfies ConsolePayload,
                   reportError
                 )
@@ -416,32 +418,6 @@ function stopAll(stops: Stop[]): void {
       // Best-effort rollback must continue through all installed patches.
     }
   }
-}
-
-function stringifyArg(value: unknown): string {
-  if (value === null || value === undefined) {
-    return String(value)
-  }
-  if (typeof value === 'string') {
-    return truncate(value)
-  }
-  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
-    return String(value)
-  }
-  if (value instanceof Error) {
-    return truncate(value.stack ?? `${value.name}: ${value.message}`)
-  }
-  try {
-    // A partial JSON object loses field boundaries before the recorder can scrub it.
-    const json = JSON.stringify(value) as string | undefined
-    return json !== undefined && json.length <= MAX_ARG_LENGTH ? json : '[Omitted]'
-  } catch {
-    return Object.prototype.toString.call(value)
-  }
-}
-
-function truncate(text: string): string {
-  return truncateText(text, MAX_ARG_LENGTH)
 }
 
 function getFetchMethod(input: RequestInfo | URL, init: RequestInit | undefined): string {

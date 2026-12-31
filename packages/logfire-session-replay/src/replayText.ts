@@ -1,11 +1,11 @@
 import { isReplayStackFrame } from '../../logfire-api/src/AttributeScrubber'
+import { MAX_ARG_LENGTH, OMITTED } from './consoleArgument'
 import { cutText, redactUrl, redactUrlsInText, truncationSuffix } from './privacy'
 import { CustomTag } from './types'
 import type { RrwebEvent, SessionReplayConfig } from './types'
 
 const MAX_ERROR_MESSAGE_LENGTH = 1024
 const MAX_ERROR_STACK_LENGTH = 8192
-export const MAX_ARG_LENGTH = 1024
 const SCRUBBED = '[Scrubbed]'
 
 interface TextOptions {
@@ -123,7 +123,7 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
         call.sensitive = true
         return SCRUBBED
       }
-      if (arg.length > MAX_ARG_LENGTH || arg === '[Omitted]') {
+      if (arg.length > MAX_ARG_LENGTH || arg === OMITTED) {
         call.sensitive = true
       }
       return clean('console.args', arg)

@@ -349,10 +349,13 @@ withholds ambiguous stacks for sensitive multiline messages. Relative URLs in
 error and console text resolve against the page origin to avoid adding private
 page paths. Malformed, deeply nested URLs can cause a whole line to be withheld.
 
-If a console call has multiple arguments and one is sensitive,
-truncated, or omitted, replay masks all of them. A label and its value can
-appear in separate arguments. A single console object over 1,024 UTF-16 code
-units when serialized appears as `[Omitted]` to avoid recording partial JSON.
+Replay captures up to ten console arguments. When scrubbing or URL redaction
+is active, a sensitive, truncated, or omitted argument masks the entire
+multi-argument call. A label and its value can appear in separate arguments.
+Replay reads plain data properties without invoking getters or serialization
+hooks. Objects that contain unsupported values or cycles, exceed 32 levels
+of nesting, or serialize to more than 1,024 UTF-16 code units appear as
+`[Omitted]`.
 
 `maskAllImages` defaults to the value of `maskAllText`, so images are masked by
 default. Before upload, the recorder replaces the image sources of `img`

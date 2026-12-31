@@ -5,6 +5,7 @@ import * as fc from 'fast-check'
 import { expect, it } from 'vite-plus/test'
 
 import { LogfireAttributeScrubber } from '../../logfire-api/src/AttributeScrubber'
+import { stringifyArg } from '../../logfire-session-replay/src/consoleArgument'
 import { sanitizeCustomEvent } from '../../logfire-session-replay/src/replayText'
 import { CustomTag, EventType } from '../../logfire-session-replay/src/types'
 
@@ -50,6 +51,16 @@ it('never restores redacted text across stack and message truncation boundaries'
       const data = { tag: CustomTag.Error, payload: { message, stack: prefix + message + '\n    at load (/x.js:1:2)' } }
       const result = sanitizeCustomEvent({ type: EventType.Custom, data, timestamp: 1 }, data, options)
       expect(JSON.stringify(result)).not.toContain('fixture')
+    }),
+    { numRuns: 500 }
+  )
+})
+
+it('emits complete bounded JSON or an omission marker', () => {
+  fc.assert(
+    fc.property(fc.array(fc.jsonValue(), { maxLength: 8 }), (values) => {
+      const expected = JSON.stringify(values)
+      expect(stringifyArg(values)).toBe(expected.length > 1024 ? '[Omitted]' : expected)
     }),
     { numRuns: 500 }
   )

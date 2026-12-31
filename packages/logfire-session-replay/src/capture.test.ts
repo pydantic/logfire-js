@@ -45,7 +45,7 @@ describe('captureConsole', () => {
     try {
       console.log(...Array.from({ length: 15 }, (_value, index) => (index === 0 ? 'x'.repeat(5_000) : index)))
       const payload = emit.mock.calls[0]![1] as ConsolePayload
-      expect(payload.args).toEqual([`${'x'.repeat(1_024)}...(+3976 chars)`, '1', '2', '3', '4', '5', '6', '7', '8', '9'])
+      expect(payload.args).toEqual([`${'x'.repeat(1_024)}...(+3976 chars)`, '1', '2', '3', '4', '5', '6', '7', '8', '[Omitted]'])
       expect(passthroughLog).toHaveBeenCalledTimes(1)
     } finally {
       stop()
