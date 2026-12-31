@@ -37,6 +37,8 @@ describe('BrowserUrlSpanProcessor', () => {
     ['reset?token=secret', '/reset'],
     ['"https://user:password@example.com/reset?token=secret"', 'https://example.com/reset'],
     ['"https://user:password@example.com/reset?token=sec', '[REDACTED]'],
+    ['["https://user:password@example.com/reset?token=secret"]', '[REDACTED]'],
+    ['[REDACTED]', '[REDACTED]'],
     ['https://logfire.invalid/reset?secret', 'https://logfire.invalid/reset'],
   ])('sanitizes URL %s', (input, expected) => {
     const span = { attributes: { 'http.url': input }, events: [], links: [] } as unknown as ReadableSpan
@@ -51,6 +53,8 @@ describe('BrowserUrlSpanProcessor', () => {
       cut: '{"url.full":"https://a.example/?code=K7',
       cutBeforeUrl: ' {"id":1,"name":"a',
       other: '{ "id": 1 }',
+      unchanged: '{ "id": 12345678901234567890, "url.full": "/a" }',
+      'logfire.json_schema': '{"properties":{"url.full":{"type":"string"}}}',
     }
     const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
     new BrowserUrlSpanProcessor().onEnd(span)
@@ -60,6 +64,8 @@ describe('BrowserUrlSpanProcessor', () => {
     expect(attributes.cut).toBe('[REDACTED]')
     expect(attributes.cutBeforeUrl).toBe(' {"id":1,"name":"a')
     expect(attributes.other).toBe('{ "id": 1 }')
+    expect(attributes.unchanged).toBe('{ "id": 12345678901234567890, "url.full": "/a" }')
+    expect(attributes['logfire.json_schema']).toBe('{"properties":{"url.full":{"type":"string"}}}')
   })
 
   it.each([
@@ -81,6 +87,9 @@ describe('BrowserUrlSpanProcessor', () => {
   it.each([
     ['a URL with nothing to remove', 'to {url.full}', { 'url.full': 'https://a.example/a' }],
     ['a URL without a path', 'to {url.full}', { 'url.full': 'https://a.example' }],
+    ['a URL that the policy writes in another form', 'to {url.full}', { 'url.full': 'https://A.example:443/a café' }],
+    ['a relative path', 'to {http.target}', { 'http.target': 'users/1' }],
+    ['an object whose URL has no path', 'sent {request}', { request: '{ "url.full": "https://a.example" }' }],
     ['a URL object with nothing to remove', 'to {url.full}', { 'url.full': '"https://a.example/a"' }],
     ['another field with a longer name', 'to {url.fuller}', { 'url.full': '/a?x=1', 'url.fuller': '/a?x=1' }],
     ['no URL attribute', 'see {link}', { link: 'https://a.example/?page=2' }],

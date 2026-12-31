@@ -120,11 +120,26 @@ function unquoteUrl(recorded: string): string | undefined {
 
 function sanitizeUrlAttribute(recorded: string): string {
   const value = unquoteUrl(recorded)
-  if (value === undefined) {
+  // A list or an object under a URL key is not a URL.
+  if (value === undefined || value === REDACTED || /^\s*[[{]\s*["[{]/u.test(value)) {
     return REDACTED
   }
   // The logfire API scrubs attributes before a span starts, and parsing its marker would encode it.
   return value.startsWith(MARKER_PREFIX) ? sanitizeTextUrl(sanitizeText(value)) : sanitizeUrl(value)
+}
+
+/** Whether a URL has a part that the policy removes. The policy also normalizes a URL, which hides nothing. */
+function hasRemovedPart(recorded: string): boolean {
+  const value = unquoteUrl(recorded)
+  if (value === undefined || /[?#]/u.test(value) || (value !== REDACTED && sanitizeUrlAttribute(recorded) === REDACTED)) {
+    return true
+  }
+  try {
+    const { password, username } = new URL(value, 'https://logfire.invalid')
+    return username !== '' || password !== ''
+  } catch {
+    return true
+  }
 }
 
 const REMOVED_URL_KEYS = new Set(['url.query', 'url.fragment'])
@@ -138,18 +153,17 @@ function sanitizeNestedUrls(value: string): string {
   if (!/^\s*[[{]/u.test(value) || !NESTED_URL_PATTERN.test(value)) {
     return value
   }
+  let changes = 0
   try {
-    return JSON.stringify(
-      JSON.parse(value, (key, item: unknown) => {
-        if (REMOVED_URL_KEYS.has(key)) {
-          return undefined
-        }
-        if (!URL_ATTRIBUTE_KEYS.has(key)) {
-          return item
-        }
-        return typeof item === 'string' ? sanitizeUrlAttribute(item) : undefined
-      })
-    )
+    const parsed: unknown = JSON.parse(value, (key, item: unknown) => {
+      const isRemoved = REMOVED_URL_KEYS.has(key)
+      if (!isRemoved && (!URL_ATTRIBUTE_KEYS.has(key) || (typeof item === 'string' && !hasRemovedPart(item)))) {
+        return item
+      }
+      changes += 1
+      return isRemoved || typeof item !== 'string' ? undefined : sanitizeUrlAttribute(item)
+    })
+    return changes > 0 ? JSON.stringify(parsed) : value
   } catch {
     return REDACTED
   }
@@ -169,13 +183,10 @@ function isChangedByPolicy(key: string, value: unknown): boolean {
   if (REMOVED_URL_KEYS.has(key)) {
     return true
   }
-  if (typeof value !== 'string') {
-    return isUrlAttribute(key)
+  if (isUrlAttribute(key)) {
+    return typeof value !== 'string' || hasRemovedPart(value)
   }
-  const recorded = isUrlAttribute(key) ? unquoteUrl(value) : value
-  const sanitized = urlPolicy(key, value)(value)
-  // The policy also writes the root path that `https://example.com` leaves out.
-  return sanitized !== recorded && sanitized !== `${recorded ?? ''}/`
+  return typeof value === 'string' && urlPolicy(key, value)(value) !== value
 }
 
 /**
@@ -208,7 +219,7 @@ function sanitizeAttributes(attributes: Attributes): void {
     } else if (URL_ATTRIBUTE_KEYS.has(key)) {
       // The URL policy alone governs the standard keys, so a query never redacts their path.
       attributes[key] = sanitizeUrlAttribute(value)
-    } else if (!key.startsWith('logfire.msg')) {
+    } else if (!key.startsWith('logfire.msg') && (key !== 'logfire.json_schema' || containsExceptionJson(key, value))) {
       attributes[key] = rewrite(attributes, key, value, urlPolicy(key, value))
     }
   }
@@ -317,13 +328,24 @@ function maskRemovedMatches(span: ReadableSpan, restored: readonly RestoredValue
   }
 }
 
+function isJson(text: string): boolean {
+  try {
+    JSON.parse(text)
+    return true
+  } catch {
+    return false
+  }
+}
+
 // A scrubbing callback receives the original value and can return anything built from it.
 function sanitizeScrubbedValue(key: string, value: unknown): unknown {
   if (typeof value === 'string') {
     if (isUrlAttribute(key)) {
       return sanitizeTextUrl(sanitizeText(value))
     }
-    return key === STATUS_MESSAGE_KEY ? sanitizeText(value) : urlPolicy(key, value)(value)
+    const policy = urlPolicy(key, value)
+    // A callback can turn JSON text into other text.
+    return key === STATUS_MESSAGE_KEY || (policy === sanitizeNestedUrls && !isJson(value)) ? sanitizeText(value) : policy(value)
   }
   if (Array.isArray(value)) {
     // Attribute arrays hold primitives, so anything deeper is dropped instead of traversed.
