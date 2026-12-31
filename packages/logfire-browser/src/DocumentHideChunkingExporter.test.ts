@@ -81,6 +81,55 @@ describe('DocumentHideChunkingExporter', () => {
     expect(inner.persistence).toEqual([payloadLength === 10_000])
   })
 
+  it('reports a batch that cannot be serialized as failed and still sends the other batches of the flush', async () => {
+    const sent: string[] = []
+    const unhandled: unknown[] = []
+    const onUncaught = (error: unknown) => {
+      unhandled.push(error)
+    }
+    process.on('uncaughtException', onUncaught)
+    const exporter = new DocumentHideChunkingExporter(
+      {
+        export: (spans, callback) => {
+          JsonTraceSerializer.serializeRequest(spans)
+          sent.push(...spans.map((span) => span.name))
+          callback({ code: ExportResultCode.SUCCESS })
+        },
+        shutdown: async () => Promise.resolve(),
+      },
+      3_000,
+      2
+    )
+    const invalid = createSpans(['invalid'])
+    Object.assign(invalid[0] ?? {}, { endTime: [Number.NaN, Number.NaN] })
+    const codes: number[] = []
+    const record = (result: ExportResult) => {
+      codes.push(result.code)
+    }
+    const flush = async (batches: ReadableSpan[][]) =>
+      exporter.withNewestFirstFlush(async () => {
+        for (const batch of batches) {
+          exporter.export(batch, record)
+        }
+        await drainMicrotasks()
+      })
+
+    try {
+      await flush([createSpans(['before']), invalid])
+      await flush([createSpans(['older'], 4_000), createSpans(['newest'])])
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    } finally {
+      process.off('uncaughtException', onUncaught)
+    }
+
+    expect(unhandled).toEqual([])
+    // The second flush is split, so the failed export gave its slot back.
+    expect(sent).toEqual(['before', 'newest', 'older'])
+    expect(codes).toEqual([ExportResultCode.SUCCESS, ExportResultCode.FAILED, ExportResultCode.SUCCESS, ExportResultCode.SUCCESS])
+  })
+
   it('sends the newest spans of the whole flush first and the rest in the same task', async () => {
     const inner = new RecordingExporter()
     inner.deferred = true

@@ -4,6 +4,8 @@ import { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator } 
 import { StackContextManager } from '@opentelemetry/sdk-trace-web'
 import { markSdkInternalError } from 'logfire'
 
+import { resetPageOwnerForTests } from './telemetryOwner'
+
 export const ACTIVE_CONFIGURATION_ERROR = 'logfire-browser: a configuration is already active; await its cleanup before configuring again'
 export const FAILED_CLEANUP_ERROR = 'logfire-browser: the previous cleanup failed; reload the page before configuring again'
 export const FAILED_CONTEXT_ROLLBACK_ERROR =
@@ -20,13 +22,7 @@ type LifecycleTracerProvider = TracerProvider & { forceFlush?: () => Promise<voi
 type GenerationState =
   | { status: 'idle' }
   | { flush: () => Promise<void>; status: 'active'; provider: LifecycleTracerProvider; token: ProviderGenerationToken }
-  | {
-      delegateActive: boolean
-      flush: () => Promise<void>
-      status: 'cleaning'
-      provider: LifecycleTracerProvider
-      token: ProviderGenerationToken
-    }
+  | { flush: () => Promise<void>; status: 'cleaning'; provider: LifecycleTracerProvider; token: ProviderGenerationToken }
   | { error: Error; status: 'failed'; token?: ProviderGenerationToken | undefined }
 
 type TraceOwnership = { status: 'external' | 'logfire' | 'uninitialized' }
@@ -49,6 +45,19 @@ class DelegatingTracerProvider implements TracerProvider {
   }
 }
 
+const configuredSpans = new WeakSet<Span>()
+
+/**
+ * The span of a tracer with no configuration. Like the OpenTelemetry no-op tracer, it keeps the
+ * parent, so the spans of an application's own provider stay in their trace. A parent from a
+ * Logfire configuration that has ended is dropped, because the next configuration would otherwise
+ * continue that trace.
+ */
+function inactiveSpan(options: SpanOptions | undefined, parentContext: Context): Span {
+  const parent = options?.root === true ? undefined : trace.getSpan(parentContext)
+  return trace.wrapSpanContext(parent === undefined || configuredSpans.has(parent) ? INVALID_SPAN_CONTEXT : parent.spanContext())
+}
+
 class DelegatingTracer implements Tracer {
   private readonly getCurrentProvider: () => TracerProvider | undefined
   private readonly name: string
@@ -64,7 +73,12 @@ class DelegatingTracer implements Tracer {
 
   startSpan(name: string, options?: SpanOptions, parentContext?: Context): Span {
     const delegate = this.getDelegate()
-    return delegate?.startSpan(name, options, parentContext) ?? trace.wrapSpanContext(INVALID_SPAN_CONTEXT)
+    if (delegate === undefined) {
+      return inactiveSpan(options, parentContext ?? context.active())
+    }
+    const span = delegate.startSpan(name, options, parentContext)
+    configuredSpans.add(span)
+    return span
   }
 
   startActiveSpan<F extends (span: Span) => unknown>(name: string, fn: F): ReturnType<F>
@@ -76,18 +90,6 @@ class DelegatingTracer implements Tracer {
     contextOrCallback?: Context | F,
     callback?: F
   ): ReturnType<F> {
-    const delegate = this.getDelegate()
-    if (delegate !== undefined) {
-      if (typeof optionsOrCallback === 'function') {
-        return delegate.startActiveSpan(name, optionsOrCallback)
-      }
-      if (typeof contextOrCallback === 'function') {
-        return delegate.startActiveSpan(name, optionsOrCallback, contextOrCallback)
-      }
-      return delegate.startActiveSpan(name, optionsOrCallback, contextOrCallback as Context, callback as F)
-    }
-
-    const inactiveSpan = trace.wrapSpanContext(INVALID_SPAN_CONTEXT)
     const activeCallback =
       typeof optionsOrCallback === 'function'
         ? optionsOrCallback
@@ -98,12 +100,8 @@ class DelegatingTracer implements Tracer {
       typeof optionsOrCallback === 'function' || typeof contextOrCallback === 'function'
         ? context.active()
         : (contextOrCallback ?? context.active())
-    return context.with(
-      trace.setSpan(parentContext, inactiveSpan),
-      activeCallback as (span: Span) => ReturnType<F>,
-      undefined,
-      inactiveSpan
-    )
+    const span = this.startSpan(name, typeof optionsOrCallback === 'function' ? {} : optionsOrCallback, parentContext)
+    return context.with(trace.setSpan(parentContext, span), activeCallback as (span: Span) => ReturnType<F>, undefined, span)
   }
 
   private getDelegate(): Tracer | undefined {
@@ -147,13 +145,7 @@ class BrowserProviderLifecycle {
   beginCleanup(token: ProviderGenerationToken): void {
     if (this.generation.status === 'active' && this.generation.token === token) {
       const { flush, provider } = this.generation
-      this.generation = { delegateActive: true, flush, provider, status: 'cleaning', token }
-    }
-  }
-
-  deactivateDelegate(token: ProviderGenerationToken): void {
-    if (this.generation.status === 'cleaning' && this.generation.token === token) {
-      this.generation.delegateActive = false
+      this.generation = { flush, provider, status: 'cleaning', token }
     }
   }
 
@@ -172,6 +164,7 @@ class BrowserProviderLifecycle {
   }
 
   resetForTests(): void {
+    resetPageOwnerForTests()
     this.generation = { status: 'idle' }
     this.contextOwnership = { status: 'uninitialized' }
     this.traceOwnership = { status: 'uninitialized' }
@@ -192,21 +185,13 @@ class BrowserProviderLifecycle {
   }
 
   async forceFlush(): Promise<void> {
-    await this.getCurrentGeneration()?.flush()
+    if (this.generation.status === 'active' || this.generation.status === 'cleaning') {
+      await this.generation.flush()
+    }
   }
 
   private getCurrentProvider(): LifecycleTracerProvider | undefined {
-    return this.getCurrentGeneration()?.provider
-  }
-
-  private getCurrentGeneration(): Extract<GenerationState, { provider: LifecycleTracerProvider }> | undefined {
-    if (this.generation.status === 'active') {
-      return this.generation
-    }
-    if (this.generation.status === 'cleaning' && this.generation.delegateActive) {
-      return this.generation
-    }
-    return undefined
+    return this.generation.status === 'active' ? this.generation.provider : undefined
   }
 
   private initializeContext(requestedContextManager: ContextManager | undefined): void {
@@ -302,8 +287,18 @@ export function beginProviderCleanup(token: ProviderGenerationToken): void {
   providerLifecycle.beginCleanup(token)
 }
 
-export function deactivateProviderDelegate(token: ProviderGenerationToken): void {
-  providerLifecycle.deactivateDelegate(token)
+/**
+ * The provider that the instrumentations and features of one configuration use. Some of them keep
+ * a timer that their own shutdown does not cancel, so nothing starts a span after `close()`.
+ */
+export function createProviderGate(provider: TracerProvider): { close: () => void; provider: TracerProvider } {
+  let open = true
+  return {
+    close: () => {
+      open = false
+    },
+    provider: new DelegatingTracerProvider(() => (open ? provider : undefined)),
+  }
 }
 
 export function settleProviderCleanup(token: ProviderGenerationToken, error?: Error): void {
@@ -320,6 +315,11 @@ export async function forceFlushActiveProvider(): Promise<void> {
 
 export function getStableBrowserTracer(scope: string, version?: string, options?: TracerOptions): Tracer {
   return providerLifecycle.stableProvider.getTracer(scope, version, options)
+}
+
+/** For spans on a scope that `logfire` chooses. The global provider can belong to the application. */
+export function getStableBrowserTracerProvider(): TracerProvider {
+  return providerLifecycle.stableProvider
 }
 
 export function resetProviderLifecycleForTests(): void {

@@ -77,6 +77,18 @@ describe('createTelemetryUrlPatterns', () => {
     expect(matches(replay, 'https://telemetry.example/v1/replay-xx/session-1')).toBe(false)
   })
 
+  it('can test every URL on a page with a very long user name', () => {
+    setBrowserBases(`https://${'a'.repeat(40_000)}@app.example/shop`, `https://${'a'.repeat(40_000)}@app.example/shop`)
+    const patterns = createTelemetryUrlPatterns([
+      { kind: 'exact', url: '/traces' },
+      { kind: 'replay-base', url: '/replay' },
+    ])
+
+    expect(matches(patterns, 'https://api.example/orders')).toBe(false)
+    expect(matches(patterns, 'https://app.example/traces')).toBe(true)
+    expect(matches(patterns, 'https://app.example/replay/session-1')).toBe(true)
+  })
+
   it('keeps invalid and empty raw exact endpoints matchable', () => {
     setBrowserBases('https://app.example/nested/page/', 'https://cdn.example/assets/')
     const invalid = createTelemetryUrlPatterns([{ kind: 'exact', url: 'http://[invalid' }])
@@ -100,6 +112,21 @@ describe('createTelemetryUrlPatterns', () => {
 })
 
 describe('assertBrowserReplayUrl', () => {
+  it.each([
+    ['a srcdoc frame', 'about:srcdoc', 'https://app.example/page'],
+    ['a blank page', 'about:blank', 'about:blank'],
+    ['a page with an opaque base URL', 'https://app.example/page', 'data:text/html,base'],
+  ])('accepts a relative URL on %s', (_, location, base) => {
+    setBrowserBases(location, base)
+
+    expect(() => {
+      assertBrowserReplayUrl('/client-replay')
+    }).not.toThrow()
+    expect(() => {
+      assertBrowserReplayUrl('/')
+    }).toThrow('non-root path')
+  })
+
   it('accepts an absolute or relative non-root path without query or fragment', () => {
     setBrowserBases('https://app.example/nested/page/', 'https://app.example/nested/page/')
     expect(() => {

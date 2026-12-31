@@ -1,7 +1,7 @@
 /** @vitest-environment jsdom */
 import { afterEach, describe, expect, it } from 'vite-plus/test'
 
-import { generateStableSelector, getSelector, isGeneratedId } from './webVitalSelector'
+import { getSelector, isGeneratedId } from './webVitalSelector'
 
 function render(html: string): void {
   document.body.innerHTML = html
@@ -61,7 +61,7 @@ describe('isGeneratedId', () => {
   })
 })
 
-describe('generateStableSelector', () => {
+describe('getSelector without generated ids', () => {
   afterEach(() => {
     document.body.innerHTML = ''
   })
@@ -69,31 +69,31 @@ describe('generateStableSelector', () => {
   it('skips a generated id on the target and stops at the next id', () => {
     render('<main id="app"><div class="list"><button id=":r1:" class="wide primary" data-test="target"></button></div></main>')
 
-    expect(generateStableSelector(element('target'))).toBe('#app>div.list>button.primary.wide')
+    expect(getSelector(element('target'), true)).toBe('#app>div.list>button.primary.wide')
   })
 
   it('skips each generated id on the way to the document', () => {
     render('<div id="radix-:r1:"><div id="_r_2_" class="card"><p data-test="target"></p></div></div>')
 
-    expect(generateStableSelector(element('target'))).toBe('html>body>div>div.card>p')
+    expect(getSelector(element('target'), true)).toBe('html>body>div>div.card>p')
   })
 
   it('names a text node as web-vitals does', () => {
     render('<div id=":r1:"><p data-test="target">text</p></div>')
 
-    expect(generateStableSelector(element('target').firstChild)).toBe('html>body>div>p>TEXT')
+    expect(getSelector(element('target').firstChild, true)).toBe('html>body>div>p>TEXT')
   })
 
   it('stops before the part that takes the selector to 100 characters', () => {
     render(`<section class="${'s'.repeat(80)}"><div id=":r1:" class="${'c'.repeat(40)}"><p data-test="target"></p></div></section>`)
 
-    expect(generateStableSelector(element('target'))).toBe(`div.${'c'.repeat(40)}>p`)
+    expect(getSelector(element('target'), true)).toBe(`div.${'c'.repeat(40)}>p`)
   })
 
   it('returns a first part that is longer than the limit', () => {
     render(`<div id=":r1:" class="${'c'.repeat(120)}" data-test="target"></div>`)
 
-    expect(generateStableSelector(element('target'))).toBe(`div.${'c'.repeat(120)}`)
+    expect(getSelector(element('target'), true)).toBe(`div.${'c'.repeat(120)}`)
   })
 
   it('returns the selector for an element outside the document', () => {
@@ -101,26 +101,12 @@ describe('generateStableSelector', () => {
     parent.id = ':r1:'
     const child = parent.appendChild(document.createElement('span'))
 
-    expect(generateStableSelector(child)).toBe('div>span')
+    expect(getSelector(child, true)).toBe('div>span')
   })
 
-  it.each([
-    ['no id', '<div class="card"><p data-test="target"></p></div>'],
-    ['a stable id', '<div id="app"><p data-test="target"></p></div>'],
-    ['a generated id above a stable id', '<div id=":r1:"><div id="app"><p data-test="target"></p></div></div>'],
-    [
-      'a generated id above the 100 character limit',
-      `<div id=":r1:"><div class="${'c'.repeat(98)}"><p data-test="target"></p></div></div>`,
-    ],
-  ])('returns undefined for a selector with %s', (_, html) => {
-    render(html)
-
-    expect(generateStableSelector(element('target'))).toBeUndefined()
-  })
-
-  it('returns undefined for a missing node and the document', () => {
-    expect(generateStableSelector(null)).toBeUndefined()
-    expect(generateStableSelector(document)).toBeUndefined()
+  it('returns an empty selector for a missing node and the document', () => {
+    expect(getSelector(null, true)).toBe('')
+    expect(getSelector(document, true)).toBe('')
   })
 })
 
@@ -158,5 +144,32 @@ describe('getSelector', () => {
     render('<main id="app"><div id=":r1:" class="b a"><p class="title" data-test="target"></p></div></main>')
 
     expect(getSelector(element('target'), true)).toBe('#app>div.a.b>p.title')
+  })
+
+  it('ignores page markup that shadows the properties of the document', () => {
+    render('<p class="title" data-test="target"></p>')
+    const frame = document.createElement('div')
+    frame.id = 'other-page'
+    try {
+      for (const [name, value] of [
+        ['nodeType', frame],
+        ['parentNode', frame],
+        ['id', 'https://app.example/?share=abc123'],
+      ] as const) {
+        Object.defineProperty(document, name, { configurable: true, value })
+      }
+
+      expect(getSelector(element('target'))).toBe('html>body>p.title')
+    } finally {
+      for (const name of ['nodeType', 'parentNode', 'id']) {
+        Reflect.deleteProperty(document, name)
+      }
+    }
+  })
+
+  it('leaves out an id or a class list of more than 1,000 characters', () => {
+    render(`<div id="${'i'.repeat(1001)}"><p class="${'c'.repeat(1001)}" data-test="target"></p></div>`)
+
+    expect(getSelector(element('target'))).toBe('html>body>div>p')
   })
 })

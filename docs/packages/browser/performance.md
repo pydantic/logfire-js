@@ -178,7 +178,8 @@ Web Vitals observers live for the page lifetime. The first successful startup
 fixes `reportAllChanges`, `generateTarget`, `stableSelectors`,
 `includeProcessedEventEntries`, and `reportSoftNavs`; later `configure()` calls can update the tracer
 and metric destination but ignore changed observer options with a diagnostic
-warning. If the initial lazy load or observer startup fails, a later
+warning. A new destination gets only the metrics of navigations that start after
+the switch. If the initial lazy load or observer startup fails, a later
 `configure()` call retries it.
 
 ### Metrics
@@ -205,6 +206,11 @@ OpenTelemetry `MeterProvider`; it does not replace the application's global
 meter provider. If that metrics runtime fails to start, the SDK emits an
 explicit diagnostic and continues Web Vitals span reporting without a metric
 recorder. It never retries configured authentication with empty headers.
+
+Each export repeats the totals since `configure()`. When
+`metricExporterHeaders` has to return another account, await `cleanup()` before
+the change and call `configure()` again after it, so that the next account starts
+with new totals.
 
 Web Vitals metrics are histograms named
 `logfire.browser.web_vital.lcp`, `logfire.browser.web_vital.inp`,

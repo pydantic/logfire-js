@@ -530,9 +530,14 @@ but their results are not exported to Logfire.
 - Browser offline runs should keep `maxConcurrency: 1` because there is no
   `AsyncLocalStorage` equivalent for isolating case attributes and metrics.
 - `withOnlineEvaluation()` supports async-returning functions.
-- `logfire.configure()` auto-installs the evals span-tree processor. If you use
-  your own OpenTelemetry `TracerProvider`, add `getEvalsSpanProcessor()` from
-  `logfire/evals`.
+- `logfire.configure()` in `@pydantic/logfire-node` auto-installs the evals
+  span-tree processor. If you use your own OpenTelemetry `TracerProvider`, add
+  `getEvalsSpanProcessor()` from `logfire/evals`.
+- With `@pydantic/logfire-browser`, evals spans go to Logfire, also when the
+  application registered its own global `TracerProvider`. For evaluators that
+  read `spanTree`, pass `spanProcessors: [getEvalsSpanProcessor()]` to
+  `configure()`, and add the processor to the application's provider as well if
+  the task creates spans there.
 
 ## References
 

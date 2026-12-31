@@ -373,3 +373,91 @@ it('still strips URLs when scrubbing is off', async () => {
     'exception.stacktrace': `Error: ${SANITIZED_MESSAGE}\n    at save (https://app.example/app.js:10:5)`,
   })
 })
+
+it('scrubs JSON text as it was recorded before the URL policy changed it', async () => {
+  start()
+  const url = 'https://example.test/?password=x'
+  const span = trace.getTracer('instrumentation').startSpan('request')
+  span.setAttribute('incomplete', `{"http.url":"${url}","body":"correct horse"`)
+  span.setAttribute('incomplete.plain', '{"http.url":"https://example.test/?page=2","body":"correct horse"')
+  span.setAttribute('complete', JSON.stringify({ body: 'kept', 'http.url': url }))
+  span.addEvent('received', { incomplete: `[{"url.full":"${url}","body":"correct horse"` })
+  span.end()
+
+  const [request] = await finish()
+  const marker = "[Scrubbed due to 'password']"
+  expect(request?.attributes).toMatchObject({
+    complete: JSON.stringify({ body: 'kept', 'http.url': marker }),
+    incomplete: marker,
+    'incomplete.plain': '[REDACTED]',
+  })
+  expect(request?.events[0]?.attributes['incomplete']).toBe(marker)
+})
+
+it('applies the URL policy to text that a scrubbing callback makes of incomplete JSON', async () => {
+  const results = ['see https://user:pass@example.test/a?code=K7Q2', '{"url.query":"code=K7Q2","body":"b"']
+  start({ scrubbing: { callback: () => results.shift() } })
+  const span = trace.getTracer('instrumentation').startSpan('request')
+  span.setAttribute('first', '{"http.url":"https://example.test/?password=x"')
+  span.setAttribute('second', '{"http.url":"https://example.test/?password=x"')
+  span.end()
+
+  const [request] = await finish()
+  expect(request?.attributes).toMatchObject({ first: 'see https://example.test/a', second: '[REDACTED]' })
+})
+
+it('scrubs only the matching members of JSON text in a message attribute or a status', async () => {
+  start()
+  const text = JSON.stringify({ body: 'kept', 'http.url': 'https://example.test/?password=x' })
+  const span = trace.getTracer('instrumentation').startSpan('request')
+  span.setAttribute('message', text)
+  span.setStatus({ code: SpanStatusCode.ERROR, message: text })
+  span.end()
+
+  const [request] = await finish()
+  const scrubbed = JSON.stringify({ body: 'kept', 'http.url': "[Scrubbed due to 'password']" })
+  expect(request?.attributes['message']).toBe(scrubbed)
+  expect(request?.status.message).toBe(scrubbed)
+})
+
+it('redacts JSON text that a custom processor edits when the recorded text would be scrubbed', async () => {
+  start({
+    spanProcessors: [
+      onEndProcessor((span) => {
+        for (const key of ['sensitive', 'plain']) {
+          span.attributes[key] = `${String(span.attributes[key])} edited`
+        }
+      }),
+    ],
+  })
+  const span = trace.getTracer('instrumentation').startSpan('request')
+  span.setAttribute('sensitive', JSON.stringify({ body: 'correct horse', 'http.url': 'https://example.test/?password=x' }))
+  span.setAttribute('plain', JSON.stringify({ body: 'kept', 'http.url': 'https://example.test/?page=2' }))
+  span.end()
+
+  const [request] = await finish()
+  expect(request?.attributes).toMatchObject({
+    plain: '{"body":"kept","http.url":"https://example.test/"} edited',
+    sensitive: '[REDACTED]',
+  })
+  expect(request?.attributes).not.toHaveProperty(['logfire.scrubbed'])
+})
+
+it('scrubs an edited database command like the recorded one', async () => {
+  start({
+    spanProcessors: [
+      onEndProcessor((span) => {
+        span.attributes['db.query.text'] = `${String(span.attributes['db.query.text'])} edited`
+      }),
+    ],
+  })
+  const span = trace.getTracer('instrumentation').startSpan('command')
+  span.setAttributes({
+    'db.query.text': JSON.stringify({ body: 'correct horse', 'http.url': 'https://example.test/?password=x' }),
+    'db.system': 'redis',
+  })
+  span.end()
+
+  const [command] = await finish()
+  expect(command?.attributes['db.query.text']).toBe('[REDACTED]')
+})

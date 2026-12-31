@@ -94,6 +94,14 @@ describe('BrowserSessionManager', () => {
     manager.flushPendingStorage()
   })
 
+  it.each([
+    ['data:text/html,<p>Jane, account 1234</p>', { full: 'data:' }],
+    ['blob:https://app.example/550e8400', { full: 'blob:' }],
+    ['https://app.example/a?q=1#top', { full: 'https://app.example/a', path: '/a' }],
+  ])('reports the default page URL attributes of %s', (url, expected) => {
+    expect(new BrowserSessionManager({ storage: null }).getUrlAttributes(new URL(url))).toEqual(expected)
+  })
+
   it('persists session state in storage across manager instances', () => {
     const storage = new MemoryStorage()
     const generateId = createIdGenerator()

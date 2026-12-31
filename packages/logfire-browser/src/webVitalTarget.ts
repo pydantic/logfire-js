@@ -1,4 +1,7 @@
-import { generateStableSelector, getSelector } from './webVitalSelector'
+import { logfireApiConfig } from 'logfire'
+
+import { getNodeType } from './domAccess'
+import { getSelector, MAX_NAME_LENGTH } from './webVitalSelector'
 
 export const WEB_VITAL_COMPONENT_ATTRIBUTE = 'data-logfire-component'
 
@@ -12,17 +15,24 @@ const NAMED_ELEMENT_SELECTOR = `[${WEB_VITAL_COMPONENT_ATTRIBUTE}]:not([${WEB_VI
 /**
  * Names a Web Vital target after the nearest element that carries
  * `data-logfire-component`. It returns `undefined` for an element with no named
- * ancestor, so web-vitals falls back to its own CSS selector.
+ * ancestor, which is then reported by its CSS selector.
  */
 export function generateComponentTarget(node: Node | null): string | undefined {
   try {
     // A layout shift source can be a text node.
-    const element = node?.nodeType === 1 ? (node as Element) : node?.parentElement
+    const element = node !== null && getNodeType(node) === 1 ? (node as Element) : node?.parentElement
     const name = element?.closest(NAMED_ELEMENT_SELECTOR)?.getAttribute(WEB_VITAL_COMPONENT_ATTRIBUTE)?.trim()
-    if (name === undefined || name === '') {
+    if (name === undefined || name === '' || name.length > MAX_NAME_LENGTH) {
       return undefined
     }
-    return `${TARGET_PREFIX}${name}`.slice(0, MAX_TARGET_LENGTH)
+    const target = `${TARGET_PREFIX}${name}`
+    if (target.length <= MAX_TARGET_LENGTH) {
+      return target
+    }
+    // Scrubbed before it is cut, because the patterns match on the whole name.
+    const [scrubbed] = logfireApiConfig.scrubber.scrubValue(['web_vital', 'target'], target)
+    // A redacted target still needs the prefix, which tells it apart from a selector.
+    return `${scrubbed.startsWith(TARGET_PREFIX) ? '' : TARGET_PREFIX}${scrubbed}`.slice(0, MAX_TARGET_LENGTH)
   } catch {
     // A failed lookup must not suppress the selector fallback.
     return undefined
@@ -32,10 +42,10 @@ export function generateComponentTarget(node: Node | null): string | undefined {
 function generateDefaultTargetWith(node: Node | null, stableSelectors: boolean): string | undefined {
   // A line break in a name would be read as the separator.
   const target = generateComponentTarget(node)?.split(SELECTOR_SEPARATOR).join(' ')
-  if (target === undefined) {
-    return stableSelectors ? generateStableSelector(node) : undefined
-  }
   const selector = getSelector(node, stableSelectors)
+  if (target === undefined) {
+    return selector === '' ? undefined : selector
+  }
   return selector === '' ? target : `${target}${SELECTOR_SEPARATOR}${selector}`
 }
 

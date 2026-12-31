@@ -122,6 +122,31 @@ describe('frustration observation lifecycle', () => {
     expect(observe).toHaveBeenCalledTimes(1)
   })
 
+  it('ignores a selection change after a teardown that left its listener attached', () => {
+    const { click } = start()
+    const remove = document.removeEventListener.bind(document)
+    let left: EventListener | undefined
+    vi.spyOn(document, 'removeEventListener').mockImplementation((type: string, listener: unknown, options?: unknown) => {
+      if (type === 'selectionchange') {
+        left = listener as EventListener
+        throw new Error('listener wrapper failed')
+      }
+      remove(type, listener as EventListener, options as boolean)
+    })
+    click()
+    try {
+      stop?.()
+    } catch {
+      // The wrapper failed, as an application one can.
+    }
+    const getSelection = vi.spyOn(document, 'getSelection')
+
+    left?.(new Event('selectionchange'))
+
+    expect(left).toBeTypeOf('function')
+    expect(getSelection).not.toHaveBeenCalled()
+  })
+
   it('disables further observation after an observer teardown failure', async () => {
     const { click, exporter, observe } = start()
     click()

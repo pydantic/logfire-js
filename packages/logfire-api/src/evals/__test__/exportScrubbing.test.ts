@@ -1,9 +1,10 @@
 import { context as ContextAPI, propagation } from '@opentelemetry/api'
 import { logs as LogsAPI } from '@opentelemetry/api-logs'
 import { InMemoryLogRecordExporter, LoggerProvider, SimpleLogRecordProcessor } from '@opentelemetry/sdk-logs'
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { afterEach, describe, expect, it } from 'vite-plus/test'
 
-import { configureLogfireApi } from '../../logfireApiConfig'
+import { configureLogfireApi, logfireApiConfig } from '../../logfireApiConfig'
 import { Case, ConfusionMatrixEvaluator, Contains, Dataset, Evaluator, waitForEvaluations, withOnlineEvaluation } from '../../evals'
 import type { EvaluatorContext, EvaluatorOutput } from '../../evals'
 import { withExportScrubbing } from './withExportScrubbing'
@@ -306,6 +307,20 @@ describe('telemetry destinations', () => {
 
     expect(next.getFinishedLogRecords()).toEqual([])
     expect(delivered).toBe(2)
+  })
+
+  it('starts evals spans on the configured tracer provider instead of the global one', async () => {
+    const exporter = new InMemorySpanExporter()
+    logfireApiConfig.tracerProvider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+    try {
+      const { spans } = await withExportScrubbing(async () =>
+        new Dataset({ cases: [new Case({ inputs: 1 })], name: 'd' }).evaluate(() => 1, { taskName: 'task' })
+      )
+      expect(spans).toEqual([])
+      expect(exporter.getFinishedSpans().map((span) => span.name)).toEqual(['execute {task}', 'case: {case_name}', 'evaluate {name}'])
+    } finally {
+      logfireApiConfig.tracerProvider = undefined
+    }
   })
 
   it('scrubs a recorded return value before any span processor sees it', async () => {

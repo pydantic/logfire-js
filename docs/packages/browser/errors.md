@@ -94,6 +94,8 @@ promise rejections as error-level spans named `Uncaught error` and
 `Unhandled promise rejection`. The application does not need its own `error` or
 `unhandledrejection` listener. Resource load failures, such as a broken image,
 are not reported. Pass `captureGlobalErrors: false` to turn global capture off.
+A page can report a burst of 100 of these errors. After that, the SDK reports one
+each second until the errors slow down. `reportError()` has no such limit.
 
 For a `DOMException`, the exception event uses the name, such as
 `NotFoundError`, for `exception.type` instead of the legacy numeric code.

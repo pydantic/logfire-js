@@ -1,11 +1,23 @@
 import type { Attributes, Histogram } from '@opentelemetry/api'
 import { diag } from '@opentelemetry/api'
-import type { OTLPMetricExporterOptions } from '@opentelemetry/exporter-metrics-otlp-http'
+import type { OTLPMetricExporter, OTLPMetricExporterOptions } from '@opentelemetry/exporter-metrics-otlp-http'
 import type { Resource } from '@opentelemetry/resources'
-import type { MeterProvider, MetricReader, PeriodicExportingMetricReaderOptions } from '@opentelemetry/sdk-metrics'
+import type {
+  AggregationOption,
+  AggregationTemporality,
+  InstrumentType,
+  MeterProvider,
+  MetricReader,
+  PeriodicExportingMetricReaderOptions,
+  PushMetricExporter,
+  ResourceMetrics,
+} from '@opentelemetry/sdk-metrics'
 import type { MetricWithAttribution } from 'web-vitals/attribution'
 
 import { setOwn } from './ownRecord'
+import { DEFAULT_EXPORT_CONCURRENCY_LIMIT } from './DocumentHideChunkingExporter'
+import { callHeaderCallback } from './headerCallbacks'
+import { PerBatchExporter } from './PerBatchExporter'
 
 export interface BrowserMetricsOptions {
   /**
@@ -97,12 +109,17 @@ const WEB_VITAL_METRIC_INSTRUMENTS: Record<WebVitalName, WebVitalMetricInstrumen
 const DISALLOWED_WEB_VITAL_METRIC_ATTRIBUTES = new Set([
   'browser.session.id',
   // The pre-stable name for `url.full`, which fetch and XHR instrumentations before 0.221 emit.
+  'http.referrer',
+  'http.target',
   'http.url',
   'logfire.page.route',
   'logfire.page.url.full',
   'logfire.page.url.path',
   'session.id',
+  'url.fragment',
   'url.full',
+  'url.original',
+  'url.query',
   'web_vital.delta',
   'web_vital.id',
   'web_vital.navigation_id',
@@ -124,6 +141,8 @@ function isWebVitalName(name: string): name is WebVitalName {
 function isDisallowedWebVitalMetricAttribute(key: string): boolean {
   return (
     DISALLOWED_WEB_VITAL_METRIC_ATTRIBUTES.has(key) ||
+    // The spans' URL policy treats every `.url` key as a URL. A metric label has no such cleaning.
+    key.endsWith('.url') ||
     key.startsWith('logfire.session.') ||
     key.startsWith('user.') ||
     key.startsWith('web_vital.cls.') ||
@@ -226,23 +245,33 @@ function createWebVitalsMetricRecorder(
   }
 }
 
+class PerBatchMetricExporter extends PerBatchExporter<ResourceMetrics, OTLPMetricExporter> implements PushMetricExporter {
+  selectAggregation(instrumentType: InstrumentType): AggregationOption {
+    return this.template.selectAggregation(instrumentType)
+  }
+
+  selectAggregationTemporality(instrumentType: InstrumentType): AggregationTemporality {
+    return this.template.selectAggregationTemporality(instrumentType)
+  }
+}
+
 export async function startBrowserMetrics(options: BrowserMetricsOptions, resource: Resource): Promise<BrowserMetricsRuntime> {
-  const [{ MeterProvider, PeriodicExportingMetricReader }, { OTLPMetricExporter }] = await Promise.all([
+  const [{ MeterProvider, PeriodicExportingMetricReader }, { OTLPMetricExporter: Exporter }] = await Promise.all([
     import('@opentelemetry/sdk-metrics'),
     import('@opentelemetry/exporter-metrics-otlp-http'),
   ])
 
   const metricExporterHeaders = options.metricExporterHeaders
-  const exporter = new OTLPMetricExporter({
-    ...options.metricExporterConfig,
-    headers:
-      metricExporterHeaders === undefined
-        ? undefined
-        : async () => {
-            return metricExporterHeaders()
-          },
-    url: options.metricUrl,
-  } as OTLPMetricExporterOptions)
+  const exporter = new PerBatchMetricExporter(
+    (headers) =>
+      new Exporter({
+        ...options.metricExporterConfig,
+        headers: metricExporterHeaders === undefined ? undefined : headers,
+        url: options.metricUrl,
+      } as OTLPMetricExporterOptions),
+    async () => (metricExporterHeaders === undefined ? {} : callHeaderCallback(metricExporterHeaders)),
+    options.metricExporterConfig?.concurrencyLimit ?? DEFAULT_EXPORT_CONCURRENCY_LIMIT
+  )
   const defaultReader = new PeriodicExportingMetricReader({
     ...DEFAULT_METRIC_READER_CONFIG,
     ...options.metricReaderConfig,

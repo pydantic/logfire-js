@@ -3,6 +3,7 @@ import { diag, ROOT_CONTEXT } from '@opentelemetry/api'
 import type { BrowserSessionManager } from './browserSession'
 import type { BrowserSessionReplayState } from './sessionReplay'
 import { snapshotBrowserSpanAttributes } from './BrowserSessionSpanProcessor'
+import { addListener, getSelectionOf, getVisibilityState, removeListener } from './domAccess'
 import { INTERACTION_CONTEXT } from './interactionContext'
 import { observeFrustrationNavigations } from './frustrationNavigation'
 import { InteractionFrustrationDetector } from './interactionFrustration'
@@ -138,7 +139,7 @@ export function startBrowserFrustration(options: StartOptions): BrowserFrustrati
     }, PENDING_REPLAY_RETRY_MS)
   }
   const releaseHeldOnHide = () => {
-    if (document.visibilityState === 'hidden') {
+    if (getVisibilityState(document) === 'hidden') {
       releaseHeld(true)
     }
   }
@@ -162,7 +163,7 @@ export function startBrowserFrustration(options: StartOptions): BrowserFrustrati
     stopObservation()
   }
   const validContext = () => {
-    if (!active || document.visibilityState !== 'visible') {
+    if (!active || getVisibilityState(document) !== 'visible') {
       return false
     }
     const current = options.sessionManager.getSession().id
@@ -288,7 +289,11 @@ export function startBrowserFrustration(options: StartOptions): BrowserFrustrati
   }
   const intentEvents = ['pointerdown', 'keydown', 'wheel'] as const
   const selectionResponse = (event: Event) => {
-    const hasSelection = document.getSelection()?.isCollapsed === false
+    // A failed teardown can leave this listener on the document.
+    if (!active) {
+      return
+    }
+    const hasSelection = getSelectionOf(document)?.isCollapsed === false
     // Chromium can move a collapsed caret on an ordinary button click. That is not feedback.
     if (hadSelection || hasSelection) {
       response(event)
@@ -322,13 +327,13 @@ export function startBrowserFrustration(options: StartOptions): BrowserFrustrati
     for (const root of observedRoots) {
       for (const name of responseEvents) {
         release(() => {
-          root.removeEventListener(name, response, true)
+          removeListener(root, name, response, true)
         })
       }
     }
     observedRoots.clear()
     release(() => {
-      document.removeEventListener('selectionchange', selectionResponse)
+      removeListener(document, 'selectionchange', selectionResponse)
     })
   }
 
@@ -357,15 +362,15 @@ export function startBrowserFrustration(options: StartOptions): BrowserFrustrati
       return false
     }
     if (observedRoots.size === 0) {
-      hadSelection = document.getSelection()?.isCollapsed === false
-      document.addEventListener('selectionchange', selectionResponse)
+      hadSelection = getSelectionOf(document)?.isCollapsed === false
+      addListener(document, 'selectionchange', selectionResponse)
     }
     for (const root of roots) {
       if (!observedRoots.has(root)) {
         observedRoots.add(root)
         // Scroll is not composed: document capture cannot see feedback inside a shadow root.
         for (const name of responseEvents) {
-          root.addEventListener(name, response, true)
+          addListener(root, name, response, true)
         }
         // Must happen in capture phase, before the application mutates the clicked shadow tree.
         observer?.observe(root, { subtree: true, childList: true, attributes: true, characterData: true })
@@ -419,7 +424,7 @@ export function startBrowserFrustration(options: StartOptions): BrowserFrustrati
     reset()
     releaseHeld(true)
     release(() => {
-      document.removeEventListener('visibilitychange', releaseHeldOnHide)
+      removeListener(document, 'visibilitychange', releaseHeldOnHide)
     })
     release(() => {
       window.removeEventListener('pagehide', releaseHeldOnPageHide, true)
@@ -427,16 +432,16 @@ export function startBrowserFrustration(options: StartOptions): BrowserFrustrati
     release(() => unsubscribeSession?.())
     release(() => stopNavigations?.())
     release(() => {
-      document.removeEventListener('click', click, true)
+      removeListener(document, 'click', click, true)
     })
     for (const name of intentEvents) {
       release(() => {
-        document.removeEventListener(name, userIntent, true)
+        removeListener(document, name, userIntent, true)
       })
     }
     for (const [target, name] of resetEvents) {
       release(() => {
-        target.removeEventListener(name, reset)
+        removeListener(target, name, reset)
       })
     }
   }
@@ -449,19 +454,19 @@ export function startBrowserFrustration(options: StartOptions): BrowserFrustrati
         emitted = 0
       }
     })
-    document.addEventListener('click', click, true)
+    addListener(document, 'click', click, true)
     // The hide flush listens on `window` in the bubble phase and registers first. `visibilitychange`
     // reaches `document` before it, and a capture listener on `window` runs before it at the target,
     // so the held spans end before that flush.
-    document.addEventListener('visibilitychange', releaseHeldOnHide)
+    addListener(document, 'visibilitychange', releaseHeldOnHide)
     window.addEventListener('pagehide', releaseHeldOnPageHide, true)
     if (observer !== undefined) {
       for (const name of intentEvents) {
-        document.addEventListener(name, userIntent, { capture: true, passive: true })
+        addListener(document, name, userIntent, { capture: true, passive: true })
       }
     }
     for (const [target, name] of resetEvents) {
-      target.addEventListener(name, reset)
+      addListener(target, name, reset)
     }
   } catch (error) {
     stop()

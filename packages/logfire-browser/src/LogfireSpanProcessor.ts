@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-unnecessary-condition */
-import type { Context } from '@opentelemetry/api'
+import type { Context, SpanContext } from '@opentelemetry/api'
 import type { ExportResult } from '@opentelemetry/core'
 import { ExportResultCode, hrTimeToMicroseconds } from '@opentelemetry/core'
 import type { ReadableSpan, Span, SpanExporter, SpanProcessor } from '@opentelemetry/sdk-trace-web'
@@ -8,6 +8,7 @@ import { ATTR_HTTP_REQUEST_METHOD, ATTR_URL_FULL } from '@opentelemetry/semantic
 import { ATTR_HTTP_METHOD, ATTR_HTTP_URL, ATTR_URL_TEMPLATE } from '@opentelemetry/semantic-conventions/incubating'
 import { scrubSpanForExport } from 'logfire'
 
+import { isSdkIdentityAttribute } from './BrowserSessionSpanProcessor'
 import { scrubOriginalValues } from './BrowserUrlSpanProcessor'
 
 /**
@@ -40,12 +41,12 @@ const MAIN_THREAD_WINDOW_SCRIPT_URL_PATTERN = /^browser\.main_thread_window\.scr
 
 /**
  * BrowserSessionSpanProcessor sets the session keys from the SDK's own session state; their names
- * contain `session`, which the default patterns would otherwise redact on every span.
+ * contain `session`, which the default patterns would otherwise redact on every span. A value that
+ * the application set under such a key is scrubbed like any other.
  */
-function isBrowserSafeAttribute(key: string): boolean {
+function isBrowserSafeAttribute(span: ReadableSpan, key: string): boolean {
   return (
-    key === 'session.id' ||
-    key.startsWith('logfire.session_replay.') ||
+    ((key === 'session.id' || key.startsWith('logfire.session_replay.')) && isSdkIdentityAttribute(span, key)) ||
     BROWSER_URL_ATTRIBUTES.has(key) ||
     MAIN_THREAD_WINDOW_SCRIPT_URL_PATTERN.test(key)
   )
@@ -61,7 +62,7 @@ function getCurrentHref(): string | undefined {
  * as a core safe key. When the scrubber redacts `target_xpath`, the message gets the same redacted
  * value, so the XPath is never exported in one place and redacted in the other.
  */
-function scrubInteractionMessage(span: ReadableSpan, recordedXPath: unknown): void {
+function scrubInteractionMessage(span: ReadableSpan, recordedXPath: unknown, recordedEventType: unknown): void {
   const { attributes } = span
   const eventType = attributes[ATTR_EVENT_TYPE]
   const scrubbedXPath = attributes[ATTR_TARGET_XPATH]
@@ -70,15 +71,16 @@ function scrubInteractionMessage(span: ReadableSpan, recordedXPath: unknown): vo
     typeof recordedXPath !== 'string' ||
     recordedXPath === '' ||
     scrubbedXPath === recordedXPath ||
-    typeof eventType !== 'string' ||
+    typeof recordedEventType !== 'string' ||
     typeof message !== 'string' ||
     'logfire.msg_template' in attributes
   ) {
     return
   }
-  const prefix = `${eventType} ${recordedXPath}`
+  // A pattern can redact the event type as well, so the message is matched on the text it was built from.
+  const prefix = `${recordedEventType} ${recordedXPath}`
   if (message.startsWith(prefix)) {
-    attributes['logfire.msg'] = `${eventType} ${String(scrubbedXPath)}${message.slice(prefix.length)}`
+    attributes['logfire.msg'] = `${String(eventType)} ${String(scrubbedXPath)}${message.slice(prefix.length)}`
   }
 }
 
@@ -113,6 +115,11 @@ const Colors = {
   warning: '#EFB77A',
 } as const
 
+// Trace state holds opaque values of other tracing vendors, repeated for every span of a trace.
+function withoutTraceState({ isRemote, spanId, traceFlags, traceId }: SpanContext): SpanContext {
+  return { spanId, traceFlags, traceId, ...(isRemote === undefined ? {} : { isRemote }) }
+}
+
 class LogfireConsoleSpanExporter implements SpanExporter {
   export(spans: ReadableSpan[], resultCallback: (result: ExportResult) => void): void {
     this.sendSpans(spans, resultCallback)
@@ -137,16 +144,15 @@ class LogfireConsoleSpanExporter implements SpanExporter {
       id: span.spanContext().spanId,
       instrumentationScope: span.instrumentationScope,
       kind: span.kind,
-      links: span.links,
+      links: span.links.map((link) => ({ ...link, context: withoutTraceState(link.context) })),
       name: span.name,
-      parentSpanContext: span.parentSpanContext,
+      parentSpanContext: span.parentSpanContext === undefined ? undefined : withoutTraceState(span.parentSpanContext),
       resource: {
         attributes: span.resource.attributes,
       },
       status: span.status,
       timestamp: hrTimeToMicroseconds(span.startTime),
       traceId: span.spanContext().traceId,
-      traceState: span.spanContext().traceState?.serialize(),
     }
   }
 
@@ -196,6 +202,7 @@ function parseUrl(value: unknown): URL | undefined {
  */
 export class HttpSpanNameProcessor implements SpanProcessor {
   private readonly getUrlTemplate: GetUrlTemplate | undefined
+  private readonly messages = new WeakMap<object, { message: string; path: string; prefix: string }>()
 
   constructor(getUrlTemplate?: GetUrlTemplate) {
     this.getUrlTemplate = getUrlTemplate
@@ -205,8 +212,23 @@ export class HttpSpanNameProcessor implements SpanProcessor {
     return Promise.resolve()
   }
 
-  onEnd(_span: ReadableSpan): void {
-    // Naming happens at start only.
+  /**
+   * An application can rewrite the URL after the span started, for example in a `requestHook`. The
+   * message then follows the URL that the span exports. A message the application set itself stays.
+   */
+  onEnd(span: ReadableSpan): void {
+    const recorded = this.messages.get(span)
+    const { attributes } = span
+    if (recorded === undefined || attributes['logfire.msg'] !== recorded.message) {
+      return
+    }
+    // Under both HTTP conventions the span carries the URL twice, and a hook can rewrite only one.
+    const paths = [ATTR_URL_FULL, ATTR_HTTP_URL].filter((key) => key in attributes).map((key) => parseUrl(attributes[key])?.pathname)
+    if (paths.length > 0 && paths.every((path) => path === recorded.path)) {
+      return
+    }
+    const path = paths.find((candidate) => candidate !== undefined && candidate !== recorded.path)
+    attributes['logfire.msg'] = path === undefined ? recorded.prefix : `${recorded.prefix} ${path}`
   }
 
   onStart(span: Span, _parentContext: Context): void {
@@ -222,7 +244,9 @@ export class HttpSpanNameProcessor implements SpanProcessor {
       return
     }
 
-    span.setAttribute('logfire.msg', `${span.name} ${url.pathname}`)
+    const message = `${span.name} ${url.pathname}`
+    span.setAttribute('logfire.msg', message)
+    this.messages.set(span, { message, path: url.pathname, prefix: span.name })
 
     let template: unknown
     try {
@@ -241,6 +265,10 @@ export class HttpSpanNameProcessor implements SpanProcessor {
   }
 }
 
+function interactionMessage(eventType: string, targetXPath: unknown): string {
+  return typeof targetXPath === 'string' && targetXPath !== '' ? `${eventType} ${targetXPath}` : eventType
+}
+
 /**
  * The user interaction instrumentation records the target element's XPath. In the span name it makes
  * one name per element, so the name stays the event type and the XPath goes to the message.
@@ -249,13 +277,14 @@ export class HttpSpanNameProcessor implements SpanProcessor {
  */
 export class InteractionSpanNameProcessor implements SpanProcessor {
   private readonly getDestinationPath: (url: URL) => string | undefined
+  private readonly messages = new WeakMap<object, { eventType: string; message: string; suffix: string; targetXPath: string }>()
 
   /**
    * @param getDestinationPath Returns the navigation destination path for the message, or `undefined`
    * to leave it out. The browser SDK passes the session `urlAttributes` path, so the application's URL
    * policy also covers the message.
    */
-  constructor(getDestinationPath: (url: URL) => string | undefined = (url) => url.pathname) {
+  constructor(getDestinationPath: (url: URL) => string | undefined = (url) => (url.pathname.startsWith('/') ? url.pathname : undefined)) {
     this.getDestinationPath = getDestinationPath
   }
 
@@ -263,8 +292,15 @@ export class InteractionSpanNameProcessor implements SpanProcessor {
     return Promise.resolve()
   }
 
-  onEnd(_span: ReadableSpan): void {
-    // Naming happens at start only.
+  /** As for requests, the message follows an XPath that the application rewrote after the start. */
+  onEnd(span: ReadableSpan): void {
+    const recorded = this.messages.get(span)
+    const { attributes } = span
+    const targetXPath = attributes[ATTR_TARGET_XPATH]
+    if (recorded === undefined || attributes['logfire.msg'] !== recorded.message || targetXPath === recorded.targetXPath) {
+      return
+    }
+    attributes['logfire.msg'] = interactionMessage(recorded.eventType, targetXPath) + recorded.suffix
   }
 
   onStart(span: Span, _parentContext: Context): void {
@@ -277,8 +313,12 @@ export class InteractionSpanNameProcessor implements SpanProcessor {
       return
     }
     span.updateName(eventType)
-    const message = targetXPath === '' ? eventType : `${eventType} ${targetXPath}`
-    span.setAttribute('logfire.msg', message)
+    const setMessage = (suffix: string) => {
+      const message = interactionMessage(eventType, targetXPath) + suffix
+      span.setAttribute('logfire.msg', message)
+      this.messages.set(span, { eventType, message, suffix, targetXPath })
+    }
+    setMessage('')
 
     // When a listener changes the history, the instrumentation renames the active span to
     // `Navigation: <path><hash><search>`, which puts the path back in the name. The destination path
@@ -291,7 +331,7 @@ export class InteractionSpanNameProcessor implements SpanProcessor {
       const [rawPath = ''] = name.slice(NAVIGATION_NAME_PREFIX.length).split(/[?#]/u)
       const path = this.destinationPath(rawPath)
       // A listener can navigate more than once, so a destination left out replaces an earlier one.
-      span.setAttribute('logfire.msg', path === undefined || path === '' ? message : `${message} → ${path}`)
+      setMessage(path === undefined || path === '' ? '' : ` → ${path}`)
       return span
     }
   }
@@ -339,10 +379,14 @@ export class LogfireSpanProcessor implements SpanProcessor {
     // OpenTelemetry API rejects non-primitive attribute values. Scrubbing primitives here also covers
     // instrumentation spans, attributes set after creation, events, and links.
     const recordedXPath = span.attributes[ATTR_TARGET_XPATH]
-    scrubOriginalValues(span, () => {
-      scrubSpanForExport(span, { isSafeKey: isBrowserSafeAttribute, namespacePrefixes: BROWSER_SESSION_ATTRIBUTE_PREFIXES })
+    const recordedEventType = span.attributes[ATTR_EVENT_TYPE]
+    scrubOriginalValues(span, (target) => {
+      scrubSpanForExport(target, {
+        isSafeKey: (key) => isBrowserSafeAttribute(span, key),
+        namespacePrefixes: BROWSER_SESSION_ATTRIBUTE_PREFIXES,
+      })
     })
-    scrubInteractionMessage(span, recordedXPath)
+    scrubInteractionMessage(span, recordedXPath, recordedEventType)
     this.console?.onEnd(span)
     this.wrapped.onEnd(span)
   }

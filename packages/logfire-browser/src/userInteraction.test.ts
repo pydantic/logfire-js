@@ -32,6 +32,22 @@ afterEach(() => {
 })
 
 describe('collapseUserInteractionSpans', () => {
+  it('renames the first span directly, however many listeners the event reaches', () => {
+    const instrumentation = fakeInstrumentation()
+    collapseUserInteractionSpans([instrumentation as unknown as Instrumentation])
+    const first = instrumentation._createSpan?.({}, 'click')
+    const updateName = vi.fn<(name: string) => Span>()
+    Object.assign(first ?? {}, { updateName })
+    let last = first
+    for (let listener = 0; listener < 20_000; listener += 1) {
+      last = instrumentation._createSpan?.({}, 'click', last)
+    }
+
+    last?.updateName('Navigation: /projects')
+
+    expect(updateName.mock.calls).toEqual([['Navigation: /projects']])
+  })
+
   it('reuses the span context of the first listener for later listeners of the same event', () => {
     const instrumentation = fakeInstrumentation()
     const createSpan = instrumentation._createSpan

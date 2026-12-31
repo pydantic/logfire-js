@@ -1,6 +1,6 @@
 /* eslint-disable no-underscore-dangle -- The fix overrides private members of the upstream user interaction instrumentation. */
 import type { Span } from '@opentelemetry/api'
-import { diag, trace } from '@opentelemetry/api'
+import { context, diag, trace } from '@opentelemetry/api'
 
 import type { Instrumentation } from '@opentelemetry/instrumentation'
 import { UserInteractionInstrumentation } from '@opentelemetry/instrumentation-user-interaction'
@@ -24,6 +24,8 @@ interface UserInteractionInternals {
   _patchRemoveEventListener?: () => ListenerPatch
   _createSpan?: CreateSpan
   _isEnabled?: boolean
+  _spansData?: WeakMap<Span, unknown>
+  _updateInteractionName?: (url: string) => void
   _patchHistoryApi?: () => void
 }
 
@@ -87,6 +89,9 @@ function separateListenerPhases(instrumentation: UserInteractionInternals): void
   instrumentation._patchRemoveEventListener = byPhase(_patchRemoveEventListener)
 }
 
+// The first span of an interaction, by each listener span that stands in for it.
+const recordingSpans = new WeakMap<Span, Span>()
+
 /**
  * Without Zone.js, the user interaction instrumentation creates one span for each listener that an
  * event reaches, and it parents each span to the span of the previous listener for that event. One
@@ -124,9 +129,11 @@ export function collapseUserInteractionSpans(instrumentations: readonly Instrume
           listenerEnds.set(listenerSpan, recordListenerEnd)
         }
         // The instrumentation renames the active span when a listener changes the history. Each
-        // listener span forwards the rename to the previous one, so it reaches the recording span.
+        // listener span keeps the recording span, so that a rename takes one step.
+        const recordingSpan = recordingSpans.get(parentSpan) ?? parentSpan
+        recordingSpans.set(listenerSpan, recordingSpan)
         listenerSpan.updateName = (name) => {
-          parentSpan.updateName(name)
+          recordingSpan.updateName(name)
           return listenerSpan
         }
         return listenerSpan
@@ -153,16 +160,53 @@ export function collapseUserInteractionSpans(instrumentations: readonly Instrume
   }
 }
 
+/**
+ * The instrumentation renames the active span after a route change. Only its own spans take the
+ * destination, and an application span keeps the name that the application gave it.
+ */
+export function keepApplicationSpanNames(instrumentations: readonly Instrumentation[]): void {
+  for (const instrumentation of instrumentations) {
+    if (instrumentation.instrumentationName !== USER_INTERACTION_INSTRUMENTATION) {
+      continue
+    }
+    const internals = instrumentation as unknown as UserInteractionInternals
+    const updateInteractionName = internals._updateInteractionName
+    if (typeof updateInteractionName !== 'function') {
+      diag.warn('logfire-browser: the user interaction instrumentation has no _updateInteractionName; route changes can rename spans')
+      continue
+    }
+    internals._updateInteractionName = (url) => {
+      const span = trace.getSpan(context.active())
+      if (span !== undefined && (recordingSpans.has(span) || internals._spansData?.has(span) === true)) {
+        updateInteractionName.call(instrumentation, url)
+      }
+    }
+  }
+}
+
+const pendingEnds = new Set<() => void>()
+
+/** Ends the interaction spans whose event is still being dispatched, so a flush carries them. */
+export function endPendingInteractionSpans(): void {
+  for (const end of pendingEnds) {
+    end()
+  }
+}
+
 function endAfterDispatch(span: Span): () => void {
   const end = span.end.bind(span)
   let lastListenerEnd: number | undefined
+  const endOnce = () => {
+    if (pendingEnds.delete(endOnce)) {
+      end(lastListenerEnd)
+    }
+  }
+  pendingEnds.add(endOnce)
   const recordListenerEnd = () => {
     lastListenerEnd = performance.now()
   }
   span.end = recordListenerEnd
-  setTimeout(() => {
-    end(lastListenerEnd)
-  }, 0)
+  setTimeout(endOnce, 0)
   return recordListenerEnd
 }
 

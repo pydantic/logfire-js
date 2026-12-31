@@ -32,6 +32,8 @@ const REDACTED = '[REDACTED]'
 const MARKER_PREFIX = '[Scrubbed due to '
 const ATTR_SCRUBBED = 'logfire.scrubbed'
 const ATTR_EXCEPTION_STACKTRACE = 'exception.stacktrace'
+// JSON with the message and stack of each report evaluator that threw.
+const ATTR_EVALUATOR_FAILURES = 'logfire.experiment.report_evaluator_failures'
 const URL_TEXT_ATTRIBUTES = new Set(['exception.message', 'http.status_text', ATTR_EXCEPTION_STACKTRACE])
 
 // A suffix rule rather than a fixed list, so a new URL attribute such as `web_vital.lcp.url` cannot
@@ -61,7 +63,7 @@ function sanitizeExceptionJson(value: string): string {
       if (sanitizeText(key) !== key) {
         return undefined
       }
-      return typeof item === 'string' ? sanitizeText(item, key === 'stacktrace') : item
+      return typeof item === 'string' ? sanitizeText(item, key === 'stacktrace' || key === 'error_stacktrace') : item
     })
     return JSON.stringify(sanitized)
   } catch {
@@ -71,7 +73,7 @@ function sanitizeExceptionJson(value: string): string {
 }
 
 function containsExceptionJson(key: string, value: string): boolean {
-  if (key === 'exception.cause') {
+  if (key === 'exception.cause' || key === ATTR_EVALUATOR_FAILURES) {
     return true
   }
   return (key === 'logfire.json_schema' || key === ATTR_SCRUBBED) && value.includes('exception.cause')
@@ -87,6 +89,7 @@ interface Rewrite {
 // sanitized URLs while the export pass can still scrub the text as it was recorded.
 const rewrites = new WeakMap<object, Map<string, Rewrite>>()
 const STATUS_MESSAGE_KEY = 'message'
+const STATUS_MESSAGE_PATH = ['otel_status_message']
 
 function rewrite(target: object, key: string, original: string, sanitize: (value: string) => string): string {
   const known = rewrites.get(target)
@@ -104,25 +107,164 @@ function sanitizeTextAttribute(key: string, value: string): string {
   return containsExceptionJson(key, value) ? sanitizeExceptionJson(value) : sanitizeText(value, key === ATTR_EXCEPTION_STACKTRACE)
 }
 
-function sanitizeUrlAttribute(value: string): string {
+// `logfire` records a `URL` object as JSON text, and its quotes would make the URL look relative.
+function unquoteUrl(recorded: string): string | undefined {
+  if (!recorded.startsWith('"')) {
+    return recorded
+  }
+  try {
+    return String(JSON.parse(recorded))
+  } catch {
+    return undefined
+  }
+}
+
+function sanitizeUrlAttribute(recorded: string): string {
+  const value = unquoteUrl(recorded)
   // The logfire API scrubs attributes before a span starts, and parsing its marker would encode it.
-  return value.startsWith(MARKER_PREFIX) ? sanitizeTextUrl(sanitizeText(value)) : sanitizeUrl(value)
+  if (value?.startsWith(MARKER_PREFIX) === true) {
+    return sanitizeTextUrl(sanitizeText(value))
+  }
+  // A list or an object under a URL key is not a URL.
+  return value === undefined || /^\s*[[{]/u.test(value) ? REDACTED : sanitizeUrl(value)
+}
+
+/** Whether a URL has a part that the policy removes. The policy also normalizes a URL, which hides nothing. */
+function hasRemovedPart(recorded: string): boolean {
+  const value = unquoteUrl(recorded)
+  const sanitized = sanitizeUrlAttribute(recorded)
+  if (value === undefined || value === sanitized) {
+    return value === undefined
+  }
+  // The policy keeps an `@` in the path and removes the one after credentials.
+  return sanitized === REDACTED || /[?#]/u.test(value) || value.split('@').length !== sanitized.split('@').length
+}
+
+/**
+ * A list or an object under a URL name can hold other data next to its URLs. Text with spaces is not
+ * a URL, and the text policy leaves out URLs that have the scheme of an application.
+ */
+function sanitizeTextUnderUrlName(value: string): string {
+  // The text policy also normalizes a URL, which hides nothing.
+  if (!/[?#@]|data:/iu.test(value)) {
+    return value
+  }
+  const text = sanitizeText(value)
+  const scheme = text.indexOf(':')
+  const canHoldRemovedPart = scheme !== -1 && (/[?#]/u.test(text) || text.includes('@', scheme))
+  return canHoldRemovedPart && !/\s/u.test(text) ? sanitizeUrlAttribute(value) : text
+}
+
+const REMOVED_URL_KEYS = new Set(['url.query', 'url.fragment'])
+const NESTED_URL_PATTERN = /"(?:[^"]*\.url|url\.full|http\.target|http\.referrer|url\.query|url\.fragment)"\s*:/gu
+
+interface NestedUrls {
+  isChanged: boolean
+  names: number
+}
+
+function sanitizeMember(key: string, value: unknown, isUnderUrlName: boolean, found: NestedUrls): unknown {
+  const isUrl = isUrlAttribute(key)
+  if (isUrl) {
+    found.names += 1
+  }
+  if (typeof value === 'string') {
+    let sanitized = value
+    if (isUrl) {
+      sanitized = hasRemovedPart(value) ? sanitizeUrlAttribute(value) : value
+    } else if (isUnderUrlName) {
+      sanitized = sanitizeTextUnderUrlName(value)
+    }
+    found.isChanged ||= sanitized !== value
+    return sanitized
+  }
+  if (Array.isArray(value)) {
+    return value.map((item: unknown) => sanitizeMember('', item, isUnderUrlName || isUrl, found))
+  }
+  if (typeof value !== 'object' || value === null) {
+    return value
+  }
+  const kept = Object.entries(value).filter(([name]) => !REMOVED_URL_KEYS.has(name))
+  return Object.fromEntries(kept.map(([name, item]) => [name, sanitizeMember(name, item, isUnderUrlName || isUrl, found)]))
+}
+
+/**
+ * `logfire` serializes objects before a span starts, so the policy reads the URL keys inside
+ * JSON text. Where a URL ends in incomplete JSON is not certain, so the whole value is redacted.
+ */
+function sanitizeNestedUrls(value: string): string {
+  if (!/^\s*[[{]/u.test(value) || value.search(NESTED_URL_PATTERN) === -1) {
+    return value
+  }
+  try {
+    const found: NestedUrls = { isChanged: false, names: 0 }
+    const sanitized = sanitizeMember('', JSON.parse(value), false, found)
+    // Fewer names than in the text means that a member was removed, by the policy or as a duplicate.
+    const isComplete = found.names === value.match(NESTED_URL_PATTERN)?.length
+    return isComplete && !found.isChanged ? value : JSON.stringify(sanitized)
+  } catch {
+    return REDACTED
+  }
+}
+
+function urlPolicy(key: string, value: string): (value: string) => string {
+  if (isUrlAttribute(key)) {
+    return sanitizeUrlAttribute
+  }
+  return URL_TEXT_ATTRIBUTES.has(key) || containsExceptionJson(key, value) ? (text) => sanitizeTextAttribute(key, text) : sanitizeNestedUrls
+}
+
+function isChangedByPolicy(key: string, value: unknown): boolean {
+  if (value === undefined || value === '') {
+    return false
+  }
+  if (REMOVED_URL_KEYS.has(key)) {
+    return true
+  }
+  if (isUrlAttribute(key)) {
+    return typeof value === 'string' ? hasRemovedPart(value) : typeof value === 'object'
+  }
+  return typeof value === 'string' && urlPolicy(key, value)(value) !== value
+}
+
+/**
+ * The message repeats the value of each field in its template. The text around a value can make it
+ * ambiguous where the value ends, so a message with a value that the policy changes becomes its template.
+ */
+function sanitizeMessage(attributes: Attributes): void {
+  const template = attributes['logfire.msg_template']
+  if (typeof attributes['logfire.msg'] !== 'string' || typeof template !== 'string') {
+    return
+  }
+  // As in the formatter, `{{` is a literal brace.
+  for (const [, field = ''] of template.matchAll(/\{\{|\{([^{}:]*)/gu)) {
+    const name = field.replace(/=$/u, '')
+    const key = Object.hasOwn(attributes, name) ? name : (name.split('.', 1)[0] ?? '')
+    if (Object.hasOwn(attributes, key) && isChangedByPolicy(key, attributes[key])) {
+      attributes['logfire.msg'] = template
+      return
+    }
+  }
+}
+
+// `sanitizeMessage` covers the message, and a schema names URL attributes without holding a URL.
+function isExemptFromPolicy(key: string, value: string): boolean {
+  return key === 'logfire.msg' || key === 'logfire.msg_template' || (key === 'logfire.json_schema' && !containsExceptionJson(key, value))
 }
 
 function sanitizeAttributes(attributes: Attributes): void {
+  sanitizeMessage(attributes)
   for (const key of Object.keys(attributes)) {
     const value = attributes[key]
-    if (isUrlAttribute(key)) {
-      if (typeof value !== 'string') {
+    if (typeof value !== 'string') {
+      if (isUrlAttribute(key)) {
         Reflect.deleteProperty(attributes, key)
-      } else if (URL_ATTRIBUTE_KEYS.has(key)) {
-        // The URL policy alone governs the standard keys, so a query never redacts their path.
-        attributes[key] = sanitizeUrlAttribute(value)
-      } else {
-        attributes[key] = rewrite(attributes, key, value, sanitizeUrlAttribute)
       }
-    } else if (typeof value === 'string' && (URL_TEXT_ATTRIBUTES.has(key) || containsExceptionJson(key, value))) {
-      attributes[key] = rewrite(attributes, key, value, (text) => sanitizeTextAttribute(key, text))
+    } else if (URL_ATTRIBUTE_KEYS.has(key)) {
+      // The URL policy alone governs the standard keys, so a query never redacts their path.
+      attributes[key] = sanitizeUrlAttribute(value)
+    } else if (!isExemptFromPolicy(key, value)) {
+      attributes[key] = rewrite(attributes, key, value, urlPolicy(key, value))
     }
   }
   Reflect.deleteProperty(attributes, 'url.query')
@@ -136,7 +278,20 @@ interface RestoredValue extends Rewrite {
   target: Record<string, unknown>
 }
 
-function restoreOriginals(target: object | undefined, path: readonly unknown[], isStatus = false): RestoredValue[] {
+type Scrub = (span: ReadableSpan) => void
+
+function isScrubbed(record: Record<string, unknown>, key: string, original: string, scrub: Scrub): boolean {
+  // The database decides whether a command is scrubbed.
+  const attributes: Record<string, unknown> = {
+    'db.system': record['db.system'],
+    'db.system.name': record['db.system.name'],
+    [key]: original,
+  }
+  scrub({ attributes, events: [], links: [], status: {} } as unknown as ReadableSpan)
+  return attributes[key] !== original
+}
+
+function restoreOriginals(target: object | undefined, path: readonly unknown[], scrub: Scrub, isStatus = false): RestoredValue[] {
   const known = target === undefined ? undefined : rewrites.get(target)
   if (known === undefined) {
     return []
@@ -150,6 +305,14 @@ function restoreOriginals(target: object | undefined, path: readonly unknown[], 
     if (record[key] === sanitized) {
       record[key] = original
       restored.push({ key, original, path: isStatus ? path : [...path, key], sanitized, target: record })
+    } else if (
+      !isStatus &&
+      record[key] !== undefined &&
+      urlPolicy(key, original) === sanitizeNestedUrls &&
+      isScrubbed(record, key, original, scrub)
+    ) {
+      // The edited JSON text no longer has the query that marked its other members as sensitive.
+      record[key] = REDACTED
     }
   }
   return restored
@@ -230,27 +393,46 @@ function maskRemovedMatches(span: ReadableSpan, restored: readonly RestoredValue
   }
 }
 
+function isJson(text: string): boolean {
+  try {
+    JSON.parse(text)
+    return true
+  } catch {
+    return false
+  }
+}
+
 // A scrubbing callback receives the original value and can return anything built from it.
-function sanitizeScrubbedValue(key: string, value: unknown): unknown {
+function sanitizeScrubbedValue(key: string, value: unknown, isStatus: boolean): unknown {
   if (typeof value === 'string') {
-    const text = sanitizeTextAttribute(key, value)
-    return isUrlAttribute(key) ? sanitizeTextUrl(text) : text
+    if (isStatus) {
+      return sanitizeText(value)
+    }
+    if (isUrlAttribute(key)) {
+      return sanitizeTextUrl(sanitizeText(value))
+    }
+    const policy = urlPolicy(key, value)
+    if (policy !== sanitizeNestedUrls || isJson(value)) {
+      return policy(value)
+    }
+    // A callback can turn JSON text into other text, where a query has no URL around it.
+    return value.search(NESTED_URL_PATTERN) === -1 ? sanitizeText(value) : REDACTED
   }
   if (Array.isArray(value)) {
     // Attribute arrays hold primitives, so anything deeper is dropped instead of traversed.
-    return value.map((item: unknown) => (Array.isArray(item) ? REDACTED : sanitizeScrubbedValue(key, item)))
+    return value.map((item: unknown) => (Array.isArray(item) ? REDACTED : sanitizeScrubbedValue(key, item, isStatus)))
   }
   return typeof value === 'object' && value !== null ? REDACTED : value
 }
 
-function reapplyUrlPolicy({ key, original, sanitized, target }: RestoredValue): void {
+function reapplyUrlPolicy({ key, original, path, sanitized, target }: RestoredValue): void {
   const value = target[key]
   if (value === original) {
     target[key] = sanitized
   } else if (isUrlAttribute(key) && typeof value !== 'string') {
     Reflect.deleteProperty(target, key)
   } else {
-    target[key] = sanitizeScrubbedValue(key, value)
+    target[key] = sanitizeScrubbedValue(key, value, path === STATUS_MESSAGE_PATH)
   }
 }
 
@@ -258,15 +440,15 @@ function reapplyUrlPolicy({ key, original, sanitized, target }: RestoredValue): 
  * Run the export scrubbing on the values as they were before `BrowserUrlSpanProcessor` changed them,
  * then apply the URL policy again to whatever the scrubbing kept.
  */
-export function scrubOriginalValues(span: ReadableSpan, scrub: () => void): void {
+export function scrubOriginalValues(span: ReadableSpan, scrub: Scrub): void {
   const restored = [
-    ...restoreOriginals(span.attributes, ['attributes']),
-    ...restoreOriginals(span.status, ['otel_status_message'], true),
-    ...span.events.flatMap(({ attributes }, index) => restoreOriginals(attributes, ['otel_events', index, 'attributes'])),
-    ...span.links.flatMap(({ attributes }, index) => restoreOriginals(attributes, ['links', index, 'attributes'])),
+    ...restoreOriginals(span.attributes, ['attributes'], scrub),
+    ...restoreOriginals(span.status, STATUS_MESSAGE_PATH, scrub, true),
+    ...span.events.flatMap(({ attributes }, index) => restoreOriginals(attributes, ['otel_events', index, 'attributes'], scrub)),
+    ...span.links.flatMap(({ attributes }, index) => restoreOriginals(attributes, ['links', index, 'attributes'], scrub)),
   ]
   try {
-    scrub()
+    scrub(span)
   } finally {
     if (restored.length > 0) {
       maskRemovedMatches(span, restored)

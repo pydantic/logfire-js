@@ -114,6 +114,7 @@ vi.mock('@opentelemetry/sdk-metrics', () => ({
 import type { MetricWithAttribution } from 'web-vitals/attribution'
 
 import { startBrowserMetrics } from './browserMetrics'
+import { PerBatchExporter } from './PerBatchExporter'
 
 const expectedInstruments: Record<WebVitalName, { boundaries: number[]; name: string; unit: string }> = {
   CLS: {
@@ -199,7 +200,7 @@ describe('browser metrics runtime', () => {
       exportIntervalMillis: 5_000,
       exportTimeoutMillis: 10_000,
     })
-    expect(mocks.readers[0]?.options['exporter']).toBe(mocks.exporters[0])
+    expect(mocks.readers[0]?.options['exporter']).toBeInstanceOf(PerBatchExporter)
     expect(mocks.providers[0]?.options).toMatchObject({
       resource: { attributes: { 'service.name': 'browser-test' } },
     })
@@ -290,13 +291,19 @@ describe('browser metrics runtime', () => {
 
     recorder.record(createMetric('LCP', 2400, 'needs-improvement'), {
       'browser.session.id': 'browser-session-1',
+      'app.link.url': 'https://example.com/products/123?token=secret',
+      'http.referrer': 'https://example.com/products/123?token=secret',
+      'http.target': '/products/123?token=secret',
       'http.url': 'https://example.com/products/123?token=secret',
       'logfire.page.route': '/products/:id',
       'logfire.page.url.full': 'https://example.com/products/123?token=secret',
       'logfire.page.url.path': '/products/123',
       'logfire.session.account_tier': 'pro',
       'session.id': 'session-1',
+      'url.fragment': 'members',
       'url.full': 'https://example.com/products/123?token=secret',
+      'url.original': '/products/123?token=secret',
+      'url.query': 'token=secret',
       'url.path': '/products/:id',
       'user.email': 'alice@example.com',
       'user.id': 'user-1',

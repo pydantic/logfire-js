@@ -1,3 +1,5 @@
+import { addListener, getVisibilityState, removeListener } from './domAccess'
+
 /**
  * The flush that runs when the document hides, with the listeners placed where the browser
  * dispatches the events.
@@ -18,7 +20,7 @@ export function installDocumentHideFlush(flush: () => void): () => void {
   }
   const hasWindow = typeof window !== 'undefined'
   const flushIfHidden = () => {
-    if (document.visibilityState === 'hidden') {
+    if (getVisibilityState(document) === 'hidden') {
       flush()
     }
   }
@@ -32,12 +34,12 @@ export function installDocumentHideFlush(flush: () => void): () => void {
     window.addEventListener('visibilitychange', flushIfHidden)
     window.addEventListener('pagehide', flush)
   }
-  document.addEventListener('visibilitychange', onDocumentVisibilityChange)
+  addListener(document, 'visibilitychange', onDocumentVisibilityChange)
   return () => {
     if (hasWindow) {
       window.removeEventListener('visibilitychange', flushIfHidden)
       window.removeEventListener('pagehide', flush)
     }
-    document.removeEventListener('visibilitychange', onDocumentVisibilityChange)
+    removeListener(document, 'visibilitychange', onDocumentVisibilityChange)
   }
 }

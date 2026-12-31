@@ -6,6 +6,7 @@ import { JsonTraceSerializer } from '@opentelemetry/otlp-transformer'
 import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-web'
 
 import { DEFAULT_EXPORT_CONCURRENCY_LIMIT } from './DocumentHideChunkingExporter'
+import { PerBatchExporter } from './PerBatchExporter'
 import { recoverTraceRequest } from './recoverTraceRequest'
 import { TraceExportStorage } from './TraceExportStorage'
 import type { StoredTraceRequest } from './TraceExportStorage'
@@ -76,7 +77,7 @@ export class RecoveringSpanExporter implements SpanExporter {
       this.locks = undefined
     }
     // The same absolute URL is used by every live request, even after SPA navigation.
-    this.inner = createExporter(resolveHeaders, this.url)
+    this.inner = new PerBatchExporter((headers) => createExporter(headers, this.url), resolveHeaders, this.limit)
   }
 
   /** Called only after configure succeeds. Does not hold up public forceFlush(). */
