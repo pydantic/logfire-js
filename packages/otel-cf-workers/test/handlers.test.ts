@@ -235,6 +235,29 @@ describe('configuration object written as a class', () => {
   })
 })
 
+describe('a post-processor that throws', () => {
+  it('does not fail the request, and the trace is not sent', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const failure = new Error('post-processor failed')
+    const handler = instrument(
+      { fetch: ok },
+      {
+        ...config,
+        postProcessor: () => {
+          throw failure
+        },
+      }
+    )
+
+    const response = await sendRequest(handler)
+
+    expect(response.status).toBe(200)
+    expect(network.uploads()).toEqual([])
+    expect(log.mock.calls).toEqual([['Error sending spans to exporter:', failure]])
+    log.mockRestore()
+  })
+})
+
 describe('propagation with a carrier the propagator cannot read', () => {
   const carrier = {
     traceparent: '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01',

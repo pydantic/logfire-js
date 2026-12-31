@@ -19,7 +19,7 @@ afterEach(() => {
 })
 
 describe('a scrubbing callback that throws', () => {
-  it.each([false, true])('does not fail the request, and the spans are not sent unscrubbed (console: %s)', async (printToConsole) => {
+  it.each([false, true])('does not fail the request, and the span is sent without the value (console: %s)', async (printToConsole) => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     const callback = vi.fn<() => never>(() => {
       throw new Error('callback failed')
@@ -46,8 +46,10 @@ describe('a scrubbing callback that throws', () => {
 
     expect(response.status).toBe(200)
     expect(callback).toHaveBeenCalled()
-    expect(fetchMock).not.toHaveBeenCalled()
-    expect(log.mock.calls).toContainEqual(['Error sending spans to exporter:', new Error('callback failed')])
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const body = fetchMock.mock.calls[0]?.[1]?.body as string
+    expect(body).toContain('{"key":"http.request.header.cookie","value":{"stringValue":"[Scrubbing failed]"}}')
+    expect(body).not.toContain('id=1')
     expect(JSON.stringify(log.mock.calls)).not.toContain('id=1')
   })
 })
