@@ -1,4 +1,4 @@
-import type { Context, Tracer } from '@opentelemetry/api'
+import type { Context, Tracer, TracerProvider } from '@opentelemetry/api'
 import { context as ContextAPI, trace as TraceAPI } from '@opentelemetry/api'
 
 import type { BaseScrubber, ScrubCallback } from './AttributeScrubber'
@@ -98,6 +98,11 @@ export interface LogfireApiConfig {
   otelScope: string
   scrubber: BaseScrubber
   tracer: Tracer
+  /**
+   * The provider behind `tracer`, for spans on another scope, such as evals. Runtime packages set it
+   * when the global provider can belong to the application. Unset means the global provider.
+   */
+  tracerProvider?: TracerProvider | undefined
 }
 
 // A process can load this module more than once, for example as ESM and as CommonJS. The copies share the

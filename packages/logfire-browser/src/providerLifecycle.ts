@@ -317,6 +317,11 @@ export function getStableBrowserTracer(scope: string, version?: string, options?
   return providerLifecycle.stableProvider.getTracer(scope, version, options)
 }
 
+/** For spans on a scope that `logfire` chooses. The global provider can belong to the application. */
+export function getStableBrowserTracerProvider(): TracerProvider {
+  return providerLifecycle.stableProvider
+}
+
 export function resetProviderLifecycleForTests(): void {
   providerLifecycle.resetForTests()
 }

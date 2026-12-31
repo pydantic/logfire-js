@@ -533,6 +533,9 @@ but their results are not exported to Logfire.
 - `logfire.configure()` auto-installs the evals span-tree processor. If you use
   your own OpenTelemetry `TracerProvider`, add `getEvalsSpanProcessor()` from
   `logfire/evals`.
+- With `@pydantic/logfire-browser`, evals spans go to Logfire, also when the
+  application registered its own global `TracerProvider`. An evals span processor
+  on that provider records only the spans that the application creates there.
 
 ## References
 

@@ -42,7 +42,7 @@ const LEVEL_INFO = 9
 // current global provider. Caching would break if the provider is swapped
 // (e.g. between tests).
 function getEvalsTracer(): Tracer {
-  return TraceAPI.getTracer(EVALS_OTEL_SCOPE)
+  return (logfireApiConfig.tracerProvider ?? TraceAPI).getTracer(EVALS_OTEL_SCOPE)
 }
 
 // The cause of an error is an attribute too, and the schema that describes it covers the whole span.

@@ -85,6 +85,7 @@ import {
   createProviderGate,
   forceFlushActiveProvider,
   getStableBrowserTracer,
+  getStableBrowserTracerProvider,
   initializeProviderLifecycleGlobals,
   settleProviderCleanup,
 } from './providerLifecycle'
@@ -817,6 +818,7 @@ function snapshotSharedLogfireApiConfig() {
     minLevel: logfireApiConfig.minLevel,
     scrubber: logfireApiConfig.scrubber,
     tracer: logfireApiConfig.tracer,
+    tracerProvider: logfireApiConfig.tracerProvider,
   }
 }
 
@@ -837,6 +839,7 @@ function restoreUnchangedLogfireApiConfig(
     scrubber: current.scrubber === configured.scrubber ? snapshot.scrubber : current.scrubber,
     // Retained tracers follow the active configuration by themselves.
     tracer: current.tracer,
+    tracerProvider: current.tracerProvider,
   })
 }
 
@@ -847,6 +850,7 @@ function restoreSharedLogfireApiConfig(snapshot: ReturnType<typeof snapshotShare
   logfireApiConfig.minLevel = snapshot.minLevel
   logfireApiConfig.scrubber = snapshot.scrubber
   logfireApiConfig.tracer = snapshot.tracer
+  logfireApiConfig.tracerProvider = snapshot.tracerProvider
 }
 
 export function configure(options: LogfireConfigOptions): BrowserConfigureHandle {
@@ -1004,6 +1008,7 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
       diag.setLogger(new DiagConsoleLogger(), options.diagLogLevel)
     }
     logfireApiConfig.tracer = getStableBrowserTracer(logfireApiConfig.otelScope)
+    logfireApiConfig.tracerProvider = getStableBrowserTracerProvider()
     if (batchSpanProcessorConfig.disableAutoFlushOnDocumentHide !== true) {
       removeDocumentHideFlush = installDocumentHideFlush(() => {
         flushNewestFirst().catch((error: unknown) => {
