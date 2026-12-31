@@ -26,6 +26,7 @@ import { stringifyValue } from './formatter'
 import { isDomException, isErrorObject } from './isErrorObject'
 import { Level } from './levels'
 import { logfireApiConfig } from './logfireApiConfig'
+import { setOwn } from './ownRecord'
 import { isSdkInternalError } from './sdkInternalError'
 import { serializeAttributes } from './serializeAttributes'
 
@@ -297,7 +298,7 @@ function normalizeExceptionCause(cause: unknown, seen: WeakSet<Error> = new Weak
     if (['cause', 'code', 'message', 'name', 'stack'].includes(key)) {
       continue
     }
-    normalized[key] = value
+    setOwn(normalized, key, value)
   }
 
   if (cause.cause !== undefined) {

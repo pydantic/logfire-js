@@ -354,6 +354,20 @@ describe('text in a stack', () => {
     expect(canonicalizeError(withStack('x', 'GET /users@https://h/app.js:1:2'))).toBe('Error\n----\nhttps://h/app:GET /users')
   })
 
+  test('keeps the first frame of a stack without a message, whatever its name', () => {
+    const frame = 'GET /users@https://h/app.js:1:2'
+    const long = `${frame}\n${'f@https://h/b.js:1:2\n'.repeat(20_000)}`
+    expect(canonicalizeError(withStack('', frame))).toBe('Error\n----\nhttps://h/app:GET /users')
+    expect(canonicalizeError(withStack('', long)).split('\n')[2]).toBe('https://h/app:GET /users')
+    expect(canonicalizeError(withStack('', `Error: old ${frame}\n    at f (/app/a.js:1:2)`))).toBe('Error\n----\n/app/a:f')
+  })
+
+  test('treats a script URL with a fragment like the URL without it', () => {
+    const at = (url: string) => canonicalizeError(withStack('x', `Error: x\n    at a (${url}:1:2)`))
+    expect(at('https://h/app.js#part')).toBe(at('https://h/app.js'))
+    expect(at('https://h/app.js#part?x')).toBe(at('https://h/app.js'))
+  })
+
   test('leaves out the query and the fragment of a page URL', () => {
     const stack = 'Error: x\n    at a (https://h/p?code=/src/abc:1:2)\n    at b (https://h/app.js?v=1:1:2)\n    at c (https://h/p#abc:1:2)'
     expect(canonicalizeError(withStack('x', stack))).toBe('Error\n----\nhttps://h/p:a\nhttps://h/app.js:b\nhttps://h/p:c')

@@ -4,7 +4,7 @@ import { expect, test } from 'vite-plus/test'
 
 import { ATTRIBUTES_EXCEPTION_FINGERPRINT_KEY } from './constants'
 import { nameArguments } from './functionParameters'
-import { recordSpanException } from './spanException'
+import { normalizeReportError, recordSpanException } from './spanException'
 
 function recorded(options?: { fingerprint?: boolean }) {
   const span = new BasicTracerProvider().getTracer('test').startSpan('work')
@@ -26,4 +26,12 @@ test('names the arguments of a call', () => {
   const add = (first: number, second: number) => first + second
   expect(nameArguments(add, [1, 2], ['a'])).toEqual({ a: 1 })
   expect(nameArguments(add, [1, 2, 3], true)).toEqual({ first: 1, second: 2 })
+})
+
+test('keeps every own property of a cause', () => {
+  const cause = new Error('inner')
+  Object.defineProperty(cause, '__proto__', { enumerable: true, value: 'kept' })
+  const { attributes } = normalizeReportError(new Error('outer', { cause }))
+
+  expect(Object.entries(attributes['exception.cause'] as object)).toContainEqual(['__proto__', 'kept'])
 })

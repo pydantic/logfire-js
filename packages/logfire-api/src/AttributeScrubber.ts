@@ -460,16 +460,26 @@ export class LogfireAttributeScrubber implements BaseScrubber {
     }
     state.seen.add(value)
     try {
-      const container = Array.isArray(value) ? compactSparseArray(value) : value
-      return Array.isArray(container)
-        ? this.scrubArray(path, container, state, depth)
-        : this.scrubRecord(path, container as Record<string, unknown>, state, depth)
+      return Array.isArray(value)
+        ? this.scrubArray(path, value, state, depth)
+        : this.scrubRecord(path, value as Record<string, unknown>, state, depth)
     } finally {
       state.seen.delete(value)
     }
   }
 
-  private scrubArray(path: JsonPath, items: readonly unknown[], state: ScrubState, depth: number): unknown {
+  private scrubArray(path: JsonPath, items: unknown[], state: ScrubState, depth: number): unknown {
+    const container = compactSparseArray(items)
+    if (Array.isArray(container)) {
+      return this.scrubItems(path, container, state, depth)
+    }
+    const keys = Object.keys(container)
+    const scrubbed = this.scrubItems(path, Object.values(container), state, depth, keys)
+    return Array.isArray(scrubbed) ? recordFromEntries(new Map(keys.map((key, index) => [key, scrubbed[index]]))) : scrubbed
+  }
+
+  /** `keys` are the positions of the members of a sparse array. */
+  private scrubItems(path: JsonPath, items: readonly unknown[], state: ScrubState, depth: number, keys?: readonly string[]): unknown {
     state.members += items.length
     if (state.members > MAX_SCRUB_MEMBERS) {
       return MAX_SIZE_REPLACEMENT
@@ -477,7 +487,7 @@ export class LogfireAttributeScrubber implements BaseScrubber {
     const result: unknown[] = []
     let flag: Match | null = null
     for (const [index, item] of items.entries()) {
-      const itemPath = [...path, index]
+      const itemPath = [...path, keys?.[index] ?? index]
       const pair = this.scrubNamedPair(itemPath, item, state)
       if (pair !== undefined) {
         result.push(pair)

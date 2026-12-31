@@ -367,6 +367,10 @@ describe('message templates', () => {
     const sparse: unknown[] = []
     sparse[3_000_000] = 1
     expect(format('{a} {b} {c}', { a: nested, b: sparse, c: [1, [2, 3]] })).toBe('[array] [array] 1,2,3')
+
+    const repeated: unknown[] = []
+    repeated.push(...Array.from({ length: 2000 }, () => repeated))
+    expect(format('{a} {b}', { a: repeated, b: [sparse] })).toBe('[array] [array]')
   })
 })
 
@@ -391,6 +395,20 @@ describe('limits', () => {
     const sparse: unknown[] = []
     sparse[4_000_000] = 'last'
     expect(serializeAttributes({ sparse })['sparse']).toBe('{"4000000":"last"}')
+  })
+
+  test('scrubs the members of a sparse array like those of a list', () => {
+    const sparse: unknown[] = ['--password', 'abc', ['password', 'abc'], 'x']
+    sparse[20_000] = '--password'
+    sparse[30_000] = 'abc'
+    expect(scrub(sparse)).toEqual({
+      0: '--password',
+      1: PASSWORD,
+      2: ['password', PASSWORD],
+      3: 'x',
+      20000: '--password',
+      30000: PASSWORD,
+    })
   })
 
   test('replaces a value with too many members', () => {

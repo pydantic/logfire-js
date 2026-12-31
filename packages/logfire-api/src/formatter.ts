@@ -20,18 +20,28 @@ interface ArgChunk {
 }
 
 const MAX_ARRAY_STRING_DEPTH = 20
-const MAX_ARRAYS_PER_LEVEL = 100_000
+const MAX_ARRAY_STRING_MEMBERS = 1_000_000
 
-function isArrayNestedDeeperThan(items: readonly unknown[], depth: number): boolean {
+function isArrayTooLargeToPrint(items: readonly unknown[]): boolean {
   let level: unknown[][] = [items as unknown[]]
-  for (let current = 0; current <= depth; current++) {
-    level = level.flatMap((entries) => entries.filter((item) => Array.isArray(item)))
+  let members = 0
+  for (let depth = 0; depth <= MAX_ARRAY_STRING_DEPTH; depth++) {
+    const nextLevel: unknown[][] = []
+    for (const entries of level) {
+      // The same array can be a member many times, and an array can be longer than its members.
+      members += entries.length
+      if (members > MAX_ARRAY_STRING_MEMBERS) {
+        return true
+      }
+      for (const item of entries) {
+        if (Array.isArray(item)) {
+          nextLevel.push(item)
+        }
+      }
+    }
+    level = nextLevel
     if (level.length === 0) {
       return false
-    }
-    // The same array can be a member many times, which multiplies at every level.
-    if (level.length > MAX_ARRAYS_PER_LEVEL) {
-      return true
     }
   }
   return true
@@ -54,13 +64,13 @@ function namesOfField(fieldName: string, record: Record<string, unknown>): Membe
   return names
 }
 
-/** `String()` joins a nested array once per level, so arrays below a fixed depth are not printed. */
+/** `String()` joins a nested array once per level, so deep or very large arrays are not printed. */
 export function stringifyValue(value: unknown): string {
   if (!Array.isArray(value)) {
     return String(value)
   }
   const items = compactSparseArray(value)
-  return !Array.isArray(items) || isArrayNestedDeeperThan(items, MAX_ARRAY_STRING_DEPTH) ? '[array]' : String(items)
+  return !Array.isArray(items) || isArrayTooLargeToPrint(items) ? '[array]' : String(items)
 }
 
 class KnownFormattingError extends Error {

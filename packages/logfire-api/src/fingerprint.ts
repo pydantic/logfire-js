@@ -38,8 +38,7 @@ function parseStackFrames(stack: string | undefined, error?: Error): StackFrame[
     const noParensMatch = V8_PATTERN_NO_PARENS.exec(line)
     const evalMatch = V8_PATTERN_EVAL.exec(line)
     const bareMatch = V8_PATTERN_BARE.exec(line)
-    // The pattern tries every `@` of a line as the end of a name.
-    const firefoxMatch = line.length > MAX_FRAME_LINE_LENGTH && line.split('@').length > MAX_NAME_ENDS ? null : FIREFOX_PATTERN.exec(line)
+    const firefoxMatch = hasTooManyNameEnds(line) ? null : FIREFOX_PATTERN.exec(line)
 
     if (withParensMatch?.[1] !== undefined && withParensMatch[2] !== undefined) {
       frames.push({
@@ -81,9 +80,7 @@ function linesAfterHeader(stack: string, error: Error | undefined): string[] {
     return linesAfterLongHeader(stack, message)
   }
   if (message === '') {
-    const [first = '', ...rest] = stack.split('\n')
-    // Firefox and Safari start at the top frame.
-    return isStackFrameLine(first) ? [first, ...rest] : rest
+    return linesFromFirstFrame(stack.split('\n'))
   }
   const start = stack.startsWith(message) ? 0 : stack.indexOf(`: ${message}`)
   const end = start <= 0 ? message.length : start + 2 + message.length
@@ -92,9 +89,27 @@ function linesAfterHeader(stack: string, error: Error | undefined): string[] {
   }
   // The message is not in the stack, or it changed after the stack was captured.
   const lines = stack.split('\n')
-  // Only V8 puts the message in the stack. Elsewhere a line can start with any name before its location.
-  const isV8 = lines.some((line) => /^\s*at /u.test(line))
-  return lines.filter((line) => isStackFrameLine(line) || isSpacedNameFrameLine(line) || (!isV8 && URL_FRAME_PATTERN.test(line)))
+  const isV8 = isV8Stack(lines)
+  return lines.filter((line) => isFrameLine(line, isV8))
+}
+
+/** Firefox and Safari start a stack at the top frame, and V8 starts it with the name of the error. */
+function linesFromFirstFrame(lines: string[]): string[] {
+  return isFrameLine(lines[0] ?? '', isV8Stack(lines)) ? lines : lines.slice(1)
+}
+
+function isV8Stack(lines: readonly string[]): boolean {
+  return lines.some((line) => /^\s*at /u.test(line))
+}
+
+/** Only V8 puts the message in the stack. Elsewhere a line can start with any name before its location. */
+function isFrameLine(line: string, isV8: boolean): boolean {
+  return isStackFrameLine(line) || isSpacedNameFrameLine(line) || (!isV8 && !hasTooManyNameEnds(line) && URL_FRAME_PATTERN.test(line))
+}
+
+/** The patterns for Firefox and Safari try every `@` of a line as the end of a name. */
+function hasTooManyNameEnds(line: string): boolean {
+  return line.length > MAX_FRAME_LINE_LENGTH && line.split('@').length > MAX_NAME_ENDS
 }
 
 /** Compare only the ends of a long message, and read only the end of a stack that does not start with it. */
@@ -113,7 +128,7 @@ function linesAfterLongHeader(stack: string, message: string): string[] {
     .split('\n')
   const isComplete = message !== '' && stack.length - end - 1 <= MAX_SCANNED_EXCEPTION_TEXT_LENGTH
   const complete = isComplete ? lines : [...lines.slice(0, -1), ...lastFrames(stack)]
-  return message === '' && !isStackFrameLine(complete[0] ?? '') ? complete.slice(1) : complete
+  return message === '' ? linesFromFirstFrame(complete) : complete
 }
 
 /**
@@ -123,7 +138,8 @@ function linesAfterLongHeader(stack: string, message: string): string[] {
  */
 function extractModuleName(filePath: string): string {
   // The query and the fragment of a page URL change with the visit, and can contain anything.
-  const path = filePath.replace(/\?.*$/u, '').replace(/^(https?:[^#]*)#.*$/iu, '$1')
+  const withoutFragment = filePath.replace(/^(https?:[^#]*)#.*$/iu, '$1')
+  const path = withoutFragment.replace(/\?.*$/u, '')
   // Windows paths use backslashes, which the prefix rules below would never match.
   const moduleName = path
     .replaceAll('\\', '/')
@@ -131,7 +147,7 @@ function extractModuleName(filePath: string): string {
     .replace(/^.*?\/node_modules\//u, '')
     .replace(/^.*?\/(src\/)/u, '$1')
   // The extension before a query has always been part of the fingerprint, so it stays.
-  return path === filePath ? moduleName.replace(/\.[jt]sx?$/u, '') : moduleName
+  return path === withoutFragment ? moduleName.replace(/\.[jt]sx?$/u, '') : moduleName
 }
 
 // The errors at the start of a cause chain or a list already tell two failures apart.
