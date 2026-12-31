@@ -1,7 +1,7 @@
 import type { Attributes, AttributeValue, Exception, HrTime, Link, Span, SpanContext, SpanStatus, TimeInput } from '@opentelemetry/api'
-import { diag, SpanKind, SpanStatusCode } from '@opentelemetry/api'
+import { context, diag, SpanKind, SpanStatusCode } from '@opentelemetry/api'
 import type { InstrumentationScope } from '@opentelemetry/core'
-import { hrTimeDuration, isAttributeValue, isTimeInput, sanitizeAttributes } from '@opentelemetry/core'
+import { hrTimeDuration, isAttributeValue, isTimeInput, isTracingSuppressed, sanitizeAttributes } from '@opentelemetry/core'
 import type { Resource } from '@opentelemetry/resources'
 import type { ReadableSpan, TimedEvent } from '@opentelemetry/sdk-trace-base'
 import { ATTR_EXCEPTION_MESSAGE, ATTR_EXCEPTION_STACKTRACE, ATTR_EXCEPTION_TYPE } from '@opentelemetry/semantic-conventions'
@@ -194,13 +194,14 @@ export class SpanImpl implements Span, ReadableSpan {
     }
   }
 
-  // Span processors may still change a span in `onEnd`. After them the span is final, so that the export
-  // does not depend on when it starts.
+  // The application cannot change a span that has ended, so that the export does not depend on when it starts.
+  // Span processors, samplers, post-processors and exporters still can. They run with tracing suppressed.
   private isWritable(): boolean {
-    if (this._final) {
+    const writable = !this._final || isTracingSuppressed(context.active())
+    if (!writable) {
       diag.warn('A change to a span was ignored because the span has ended.')
     }
-    return !this._final
+    return writable
   }
 
   isRecording(): boolean {

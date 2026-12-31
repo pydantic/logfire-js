@@ -440,6 +440,59 @@ describe('text that is not a URL with credentials', () => {
 })
 
 describe('span changes after end()', () => {
+  const edit = (spans: ReadableSpan[]) => {
+    for (const span of spans as unknown as Span[]) {
+      span.setAttribute('url.full', 'edited').updateName('edited')
+    }
+    return spans
+  }
+  const exporterThatEdits: SpanExporter = {
+    export: (spans, report) => {
+      edited.push(...edit(spans))
+      report({ code: ExportResultCode.SUCCESS })
+    },
+    shutdown: async () => Promise.resolve(),
+  }
+  const buffer: ReadableSpan[] = []
+  const processorThatEditsLater: SpanProcessor = {
+    forceFlush: async () => {
+      await Promise.resolve()
+      edited.push(...edit(buffer.splice(0)))
+    },
+    onEnd: (span) => {
+      buffer.push(span)
+    },
+    onStart: () => undefined,
+    shutdown: async () => Promise.resolve(),
+  }
+  const edited: ReadableSpan[] = []
+
+  it.each<[string, TraceConfig]>([
+    ['a post-processor', { ...config, postProcessor: edit }],
+    ['a tail sampler', { ...config, sampling: { tailSampler: ({ spans }) => edit(spans).length > 0 } }],
+    ['an exporter', { ...baseConfig, exporter: exporterThatEdits }],
+    ['a span processor in forceFlush()', { ...baseConfig, spanProcessors: [processorThatEditsLater] }],
+  ])('are kept when %s makes them', async (_name, options) => {
+    edited.length = 0
+    const handler = instrument(
+      {
+        fetch: () => {
+          trace.getTracer('app').startSpan('work').end()
+          return new Response('ok')
+        },
+      },
+      options
+    )
+
+    await sendRequest(handler)
+
+    const spans = [...network.uploadedSpans(), ...edited]
+    expect(spans.map((span) => [span.name, span.attributes['url.full']])).toEqual([
+      ['edited', 'edited'],
+      ['edited', 'edited'],
+    ])
+  })
+
   it('do not reach the export, while changes that processors make in onEnd do', async () => {
     const processor: SpanProcessor = {
       forceFlush: async () => Promise.resolve(),
