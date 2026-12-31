@@ -120,8 +120,16 @@ function scrubUnsafeAttributes(scrubber: BaseScrubber, attributes: RawAttributes
     return keepRecord(scrubber.scrubValue([], attributes))
   }
   const [scrubbed, notes] = keepRecord(scrubber.scrubValue<RawAttributes>([], Object.fromEntries(entries.filter(([key]) => !isSafe(key)))))
-  // The scrubber can replace a name too, so its names are used and not the original ones.
-  return [{ ...scrubbed, ...Object.fromEntries(entries.filter(([key]) => isSafe(key))) }, notes]
+  // The scrubber can replace a name too, also with the name of an attribute that it did not get.
+  const result = new Map(entries.filter(([key]) => isSafe(key)))
+  for (const [key, value] of Object.entries(scrubbed)) {
+    let name = key
+    for (let count = 2; result.has(name); count++) {
+      name = `${key} ${count.toString()}`
+    }
+    result.set(name, value)
+  }
+  return [Object.fromEntries(result), notes]
 }
 
 // The scrubber replaces a value that is too large, and the attributes as a whole can be one.

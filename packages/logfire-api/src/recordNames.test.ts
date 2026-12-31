@@ -5,7 +5,7 @@ import { describe, expect, test } from 'vite-plus/test'
 
 import { LogfireAttributeScrubber, nestedName } from './AttributeScrubber'
 import type { ScrubCallback } from './AttributeScrubber'
-import { computeFingerprint } from './fingerprint'
+import { canonicalizeError, computeFingerprint } from './fingerprint'
 import { logfireFormatWithExtras } from './formatter'
 import { serializeAttributes } from './serializeAttributes'
 import { normalizeReportError } from './spanException'
@@ -62,6 +62,20 @@ describe('the connections of an HTTPS agent', () => {
       'a.test:443 [connection options] 2': 1,
       'b.test:443 [connection options]': 2,
     })
+    // In JSON text, the key as text already redacts all sockets.
+    const encoded = Object.fromEntries(Object.entries(sockets).filter(([name]) => !name.includes('PRIVATE KEY')))
+    expect(scrub(JSON.stringify({ encoded }))).toBe(JSON.stringify({ encoded: scrub(encoded) }))
+  })
+
+  test.each([
+    ['2001:db8::1', 443, '2001:db8::1:443'],
+    ['::1', 8443, '::1:8443'],
+    ['fe80::1%en0', 443, 'fe80::1%en0:443'],
+    ['[2001:db8::1]', 443, '[2001:db8::1]:443'],
+    ['h.test', 'https', 'h.test:https:'],
+  ])('shortens the name of a connection to %s', (host, port, address) => {
+    const options = `::::::v241:${Buffer.from(String(key)).toString('base64')}::::::::::::::::::`
+    expect(scrub({ [`${host}:${String(port)}${options}`]: 1 })).toEqual({ [`${address} [connection options]`]: 1 })
   })
 
   test('keeps the names of connections without a key', () => {
@@ -75,6 +89,9 @@ describe('property names', () => {
     { 'Credit card payments': 3, 'Session count': 5 },
     { 'auth:login': 2, oauth2_client: 1 },
     { 'POST /api/v2/auth/login': 12, '/session/:id': 4, '@auth/core': 1 },
+    { '/oauth2/token': 1, 'POST /auth/2fa': 2, 'GET /auth/login 200': 3, 'session/2026-01-01': 4 },
+    { 'auth.example.com:443': 1, 'next-auth@4.24.5': 2, '@auth/core@0.34.2': 3, 'src/auth/oauth2.ts': 4 },
+    { 'Forgot password?': 1, 'Session 1': 2, 'Sessions (7d)': 3, 'session #1': 4 },
     { ':authority': 1, 'x-auth-token-v2': 1, 'https://example.com/ns#credentials': 1, session_2026: 1 },
     { 'first\nsecond line': 'x', 'a\u0000b': 'x', 'https://u:pw@h.test/': 'x' },
   ])('keeps the names in %j', (value) => {
@@ -117,6 +134,11 @@ describe('property names', () => {
     })
   })
 
+  test('keeps every member when a replacement is the name of another one', () => {
+    const scrubber = new LogfireAttributeScrubber([], ({ value }) => (value === 'password=abc' ? 'id' : undefined))
+    expect(scrub({ 'password=abc': 1, id: 2 }, scrubber)).toEqual({ id: 2, 'id 2': 1 })
+  })
+
   test('a callback decides about the name', () => {
     const callback: ScrubCallback = ({ value }) => value
     expect(scrub({ 'password=abc': 1 }, new LogfireAttributeScrubber([], callback))).toEqual({ 'password=abc': 1 })
@@ -129,7 +151,7 @@ describe('header lists under any name', () => {
     const expected = [
       'Host',
       'h.test:80',
-      'Authorization',
+      "[Scrubbed due to 'Auth']",
       "[Scrubbed due to 'Auth']",
       'Cookie',
       "[Scrubbed due to 'Cookie']",
@@ -140,11 +162,28 @@ describe('header lists under any name', () => {
     expect(JSON.parse(scrub(JSON.stringify(headers)) as string)).toEqual(expected)
   })
 
-  test.each([[['cookie', 'content-type', 'password', 'accept']], [['read the docs', 'a.b', 'password', 'x y']]])(
-    'keeps the list %j',
-    (value) => {
-      expect(scrub(value)).toEqual(value)
-    }
+  test.each([
+    [['cookie', 'content-type', 'password', 'accept']],
+    [['read the docs', 'a.b', 'password', 'x y']],
+    [['host', '--quiet', 'password', 'x y']],
+  ])('keeps the list %j', (value) => {
+    expect(scrub(value)).toEqual(value)
+  })
+})
+
+test('redacts the value of a flag in a list that starts like headers', () => {
+  expect(scrub(['connection', '--password', 'abc', '--verbose'])).toEqual(['connection', '--password', PASSWORD, '--verbose'])
+  expect(scrub(['Host', 'a b', 'mysecretpass', 'x y'])).toEqual(['Host', 'a b', "[Scrubbed due to 'secret']", "[Scrubbed due to 'secret']"])
+})
+
+test.each([
+  ['{args.1}', { args: ['--password', 'abc'] }],
+  ['{req.rawHeaders.1}', { req: { rawHeaders: ['Password', 'abc'] } }],
+  ['{h.3}', { h: ['Host', 'h.test:80', 'Password', 'abc'] }],
+  ['{e.0.1}', { e: [['password', 'abc']] }],
+])('scrubs the message field %s of a list', (template, record) => {
+  expect(logfireFormatWithExtras(template, record, new LogfireAttributeScrubber()).formattedMessage).toMatch(
+    /^\[Scrubbed due to '-*password'\]$/iu
   )
 })
 
@@ -156,6 +195,7 @@ describe('a value next to the text of an error', () => {
     [{ attribute: 'password', value: 'abc' }, 'value'],
     [{ field: 'password', rejected: 'abc' }, 'rejected'],
     [{ field: 'password', new_value: 'abc' }, 'new_value'],
+    [{ field: 'password', message: 'got «abc»' }, 'message'],
     [{ branch: [{ id: 1 }, 'abc'], path: ['password'] }, 'branch'],
     [{ loc: ['body', 'password'], msg: "'abc' is too short" }, 'msg'],
     [{ path: [{ key: 'password' }], input: 'abc', message: 'got abc' }, 'message'],
@@ -170,14 +210,31 @@ describe('a value next to the text of an error', () => {
     { name: 'AuthError', message: 'Unexpected "x"' },
     { branch: 'main', key: 'session' },
     { message: 'ok', value: 'abc' },
+    { data: [12, 15], column: 'password' },
+    { field: 'session', old: '30m', new: '1h' },
+    { label: 'xsrf', xValues: ['Mon', 'Tue'] },
     { defaultValue: '30m', key: 'session', max_value: '1h' },
   ])('keeps the text in %j', (value) => {
     expect(scrub(value)).toEqual({ ...value, ...('name' in value ? { name: "[Scrubbed due to 'Auth']" } : {}) })
   })
 
+  test('keeps the value next to the text of a log record', () => {
+    for (const record of [
+      { message: 'Authorization ok', value: '42ms' },
+      { newValue: 'logged out', reason: 'session expired' },
+    ]) {
+      expect(Object.values(scrub(record) as object)).toEqual(expect.arrayContaining([expect.stringMatching(/^(?:42ms|logged out)$/u)]))
+    }
+  })
+
+  test('keeps a quoted text next to a route', () => {
+    const message = 'Route "GET" not found'
+    expect(scrub({ message, path: '/api/session' })).toEqual({ message, path: "[Scrubbed due to 'session']" })
+  })
+
   test('scrubs an object by its own names', () => {
     const value = { id: 1, password: 'abc' }
-    expect(scrub({ input: value, message: 'session refreshed' })).toEqual({
+    expect(scrub({ input: value, message: 'invalid session' })).toEqual({
       input: { id: 1, password: PASSWORD },
       message: "[Scrubbed due to 'session']",
     })
@@ -228,6 +285,28 @@ describe('fingerprints without message lines', () => {
   ])('ignores the lines of a message that was %s', (_title, compute) => {
     expect(compute('first')).toBe(compute('second'))
   })
+})
+
+test('keeps the frames that a library or another engine writes', () => {
+  const canonical = (stack: string, message: string) => {
+    const error = new Error(message)
+    error.stack = stack
+    return canonicalizeError(error)
+  }
+  const angular = 'Error: a\n    at load (http://h.test/a.js:1:2) [angular]\n    at http://h.test/b.js:1:2 [<root> => angular]'
+  expect(canonical(angular, 'a')).toBe('Error\n----\nhttp://h.test/a:load\nhttp://h.test/b:<anonymous>')
+  expect(canonical('f@http://h.test/a.js:1:2\nvalue@main.jsbundle:5:6', '')).toBe('Error\n----\nhttp://h.test/a:f\nmain.jsbundle:value')
+  expect(canonical('Error: a\n   at eval code (eval code:1:1)\n   at f (http://h.test/a.js:1:2)', 'a')).toBe(
+    'Error\n----\neval code:eval code\nhttp://h.test/a:f'
+  )
+})
+
+test('reads long texts in linear time', () => {
+  // Each of these took minutes with a pattern that starts again at every character.
+  const texts = [`body: ${'“'.repeat(1_000_000)}`, `\\u0070${'\\'.repeat(1_000_000)}`, ':1'.repeat(500_000)]
+  for (const text of texts) {
+    expect(scrub({ error: text, [text]: 1 })).toBeDefined()
+  }
 })
 
 test('does not convert a deeply nested array that was copied to an error', () => {

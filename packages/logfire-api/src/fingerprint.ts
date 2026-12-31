@@ -17,7 +17,7 @@ const V8_PATTERN_NO_PARENS = /^\s*at\s+(.+?):\d+:\d+/u
 const V8_PATTERN_EVAL = /^\s*at\s+(.+?)\s+\((.+?)\)/u
 const V8_PATTERN_BARE = /^\s*at\s+(.+)/u
 const URL_FRAME_PATTERN = /@[a-z][\w+.-]*:\S*:\d+:\d+$/iu
-const INDENTED_V8_LINE_PATTERN = /^(?:\s{4}|\t)\s*at /u
+const INDENTED_V8_LINE_PATTERN = /^(?:\s{3}|\t)\s*at /u
 const FIREFOX_PATTERN = /^(.+?)@(.+?):\d+:\d+/u
 
 /**
@@ -33,7 +33,7 @@ function parseStackFrames(stack: string | undefined, error?: Error): StackFrame[
   }
 
   const frames: StackFrame[] = []
-  const lines = withoutMessageLines(linesAfterHeader(stack, error))
+  const lines = withoutMessageLines(linesAfterHeader(stack, error), error)
 
   for (const line of lines) {
     const withParensMatch = V8_PATTERN_WITH_PARENS.exec(line)
@@ -99,18 +99,22 @@ function linesAfterHeader(stack: string, error: Error | undefined): string[] {
  * The header can have more lines than the current message, and a stack can contain the stack of another error with
  * its own message. The lines of an unchanged stack all have the indentation of V8, so they are kept.
  */
-function withoutMessageLines(lines: string[]): string[] {
+function withoutMessageLines(lines: string[], error: Error | undefined): string[] {
   const isV8 = isV8Stack(lines)
   if (!isV8) {
-    return lines.filter((line) => isFrameLine(line, false))
+    // Only V8 adds the message, and some engines have frames without a full location.
+    return (error?.message ?? '') === '' ? lines : lines.filter((line) => isFrameLine(line, false))
   }
   const isIndented = lines.some((line) => INDENTED_V8_LINE_PATTERN.test(line) && isFrameLine(line, true))
   return lines.filter((line) => isUsualV8Line(line) || (!isIndented && isFrameLine(line, true)))
 }
 
-/** Whether a line has the indentation of V8, and ends like a frame or is only a name. */
+/** Whether a line has the indentation of V8, and, apart from a note that zone.js or `inspect` adds, ends like a frame or is only a name. */
 function isUsualV8Line(line: string): boolean {
-  return INDENTED_V8_LINE_PATTERN.test(line) && /(?:\)(?: \{)?|:\d+|:0x[\da-f]+|<anonymous>)\r?$|^\s*at (?:async |new )?\S+$/iu.test(line)
+  return (
+    INDENTED_V8_LINE_PATTERN.test(line) &&
+    /(?:\)|:\d+|:0x[\da-f]+|<anonymous>)(?: \{| \[[^\]]*\])?\r?$|^\s*at (?:async |new )?\S+$/iu.test(line)
+  )
 }
 
 /** An application can copy any value to an error, and a nested array takes long to convert. */
@@ -211,7 +215,7 @@ function canonicalize(error: Error, state: CanonicalizationState, depth: number)
 
   const lines: string[] = []
 
-  lines.push(errorText(error.constructor.name) || 'Error')
+  lines.push(errorText(error.constructor.name || 'Error'))
   lines.push('----')
 
   const frames = parseStackFrames(error.stack, error)

@@ -1,5 +1,13 @@
 import type { BaseScrubber, MemberName, ScrubbedNote } from './AttributeScrubber'
-import { findSensitiveName, isDatabaseTextKey, isNameOfValue, namesOfMember, nestedName, usesKeyValueStore } from './AttributeScrubber'
+import {
+  findSensitiveName,
+  isDatabaseTextKey,
+  isNameOfValue,
+  nameOfItem,
+  namesOfMember,
+  nestedName,
+  usesKeyValueStore,
+} from './AttributeScrubber'
 import { ATTRIBUTES_SCRUBBED_KEY, MESSAGE_FORMATTED_VALUE_LENGTH_LIMIT } from './constants'
 import { compactSparseArray } from './ownRecord'
 import { scrubbedText } from './scrubbedNotes'
@@ -54,10 +62,16 @@ function namesOfField(fieldName: string, record: Record<string, unknown>): Membe
   }
   const names: MemberName[] = []
   let container: unknown = record
+  let previousKey: string | undefined
   for (const key of fieldName.split('.')) {
     if (typeof container !== 'object' || container === null) {
       break
     }
+    const itemName = Array.isArray(container) ? nameOfItem(container, Number(key), previousKey) : undefined
+    if (itemName !== undefined) {
+      names.push({ isTitle: false, name: itemName, value: container })
+    }
+    previousKey = key
     names.push(...namesOfMember(container as Record<string, unknown>, key))
     container = (container as Record<string, unknown>)[key]
   }

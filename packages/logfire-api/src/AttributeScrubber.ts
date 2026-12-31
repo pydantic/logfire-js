@@ -165,7 +165,6 @@ const HEADER_PAIR_KEYS = new Set(['rawHeaders', 'rawTrailers'])
 // Validation errors, header lists, and key-value lists keep a name and its value in separate members.
 const NAMING_MEMBERS = [
   'attribute',
-  'column',
   'field',
   'fieldName',
   'header',
@@ -181,28 +180,36 @@ const NAMING_MEMBERS = [
   'propertyName',
 ]
 const NAMED_VALUE_MEMBER_PATTERN =
-  /^(?:actual|attempted|branch|data|given|got|input|new|old|original|previous|received|rejected)$|(?<!(?:allowed|default|enum|max|min|possible)_?)values?$/iu
+  /^(?:actual|attempted|branch|data|given|got|input|received|rejected|values)$|(?<!(?:allowed|default|enum|max|min|possible)_?)value$/iu
 // The name or label of a tool, an event, or a chart says what it does. The members next to it can then hold an
 // object, except for these, which hold what was named.
 const TITLE_MEMBERS = new Set(['label', 'name'])
 const UNTITLED_MEMBERS = new Set(['actual', 'received', 'rejectedValue', 'value'])
 // The text of an error can name the value next to it, and it can quote that value.
 const ERROR_TEXT_MEMBERS = ['detail', 'error', 'errorMessage', 'message', 'msg', 'problem', 'reason']
+// The text of a log record can be in these members too, so it has to read like an error.
+const LOG_TEXT_MEMBERS = new Set(['detail', 'message', 'msg', 'reason'])
+const ERROR_WORDING_PATTERN =
+  /\b(?:bad|cannot|denied|error|expected|fail(?:ed|s|ure)?|illegal|incorrect|invalid|malformed|mismatch|missing|must|not|rejected|required|should|too|unexpected|unsupported|weak|wrong)\b|n['’]t\b/iu
 // These hold the result of a call or a change more often than the value that an error is about.
-const RESULT_MEMBERS = new Set(['branch', 'data', 'new', 'old', 'previous', 'values'])
-const QUOTED_TEXT_PATTERN = /"[^"]+"|`[^`]+`|“[^”]+”|(?<!\w)'[^']+'(?!\w)/u
+const RESULT_MEMBERS = new Set(['branch', 'data', 'values'])
+const QUOTED_TEXT_PATTERN = /"[^"]+"|`[^`]+`|“[^“”]+”|‘[^‘’]+’|«[^«»]+»|(?<!\w)'[^']+'(?!\w)/u
 const MIN_REPEATED_VALUE_LENGTH = 3
 const MAX_NAME_PARTS = 20
 const MAX_NAME_LENGTH = 1000
 const FRAME_QUERY_PATTERN = /^([^?]*\?)(.+?)((?::\d+:\d+)?\)?\r?)$/u
 const JSON_CONTAINER_PATTERN = /^\s*[[{]/u
 const JSON_ESCAPED_LETTER_PATTERN = /\\u00[2-7]/u
-const JSON_ESCAPED_LETTERS_PATTERN = /\\+u00([2-7][\da-f])/giu
+const JSON_ESCAPED_LETTERS_PATTERN = /(?<!\\)\\+u00([2-7][\da-f])/giu
 
 // A property name can hold data too: an HTTPS agent lists its connections under names that contain its private key.
 const PLAIN_URL_PATTERN = /^[a-z][\w+.-]*:\/\/[^\s/?#@\\]*(?:\/[^\s?#\\]*)?(?:#[\w.-]*)?$/iu
-const NAME_WORD_PATTERN = /^@?[\p{L}\p{M}_./:${}*[\]()<>&,'’-]+$/u
-const VERSION_SEGMENT_PATTERN = /(?<=[/._-]|^)v\d{1,2}(?=[/._-]|$)/giu
+// Routes, files, hosts, and packages, such as `/auth/:id`, `auth.example.com:443`, and `@auth/core@0.34.2`.
+const NAME_WORD_PATTERN = /^@?(?:[\p{L}\p{M}\d_./:${}*[\]()<>&,'’#+|-]|(?<=\/)@|@(?=\d))+\??$/u
+// Any other text with digits can be a value.
+const PLAIN_NUMBER_PATTERN =
+  /^(?:\d{1,3}|20\d\d|\d{1,2}[a-z]{1,3}|v\d{1,2}|auth0|ec2|http2|i18n|ipv[46]|k8s|oauth[12]|s3|sha\d{1,3}|x509)$/iu
+const PORT_PATTERN = /:\d{2,5}(?=\/|$)/gu
 const MAX_WORDS_NAME_LENGTH = 200
 const MAX_NAME_WORDS = 3
 // oxlint-disable-next-line no-control-regex -- Binary data that was converted to text contains control characters.
@@ -211,9 +218,10 @@ const MIN_BINARY_NAME_LENGTH = 200
 const BINARY_NAME = '[binary name]'
 // Node.js names a connection after its host and port and all TLS options, with a key or a passphrase as text or as
 // base64, depending on the version. Only options that cannot be a secret are kept.
-const CONNECTION_NAME_PATTERN = /^([^:]*:\d*):((?:[^:]*:){12}[\s\S]*)$/u
+const CONNECTION_NAME_PATTERN = /^((?:[^:]*|\[?[\da-f:.]*?(?:%\w+)?\]?):\d{2,5}|[\s\S]*?:\d*):((?:[^:]*:){12}[\s\S]*)$/iu
+const CONNECTION_OPTIONS = '[connection options]'
 const PLAIN_CONNECTION_OPTION_PATTERN = /^(?:true|false|TLSv1(?:\.\d)?|[a-z]?\d{1,3})?$/u
-const MARKER_NAME_PATTERN = /^\[Scrubbed due to '([^']*)'\](?: \d+)?$/u
+const MARKER_NAME_PATTERN = /^\[Scrubbed due to '([^']*)'\](?: \d{1,6})?$/u
 
 // Header names that are part of nearly every request or response.
 const COMMON_HEADERS = new Set([
@@ -282,10 +290,10 @@ interface Match {
   wordOnly: boolean
 }
 
-/** Several names can get the same replacement, and each of them keeps its value. */
-function uniqueName(used: ReadonlyMap<string, unknown>, counts: Map<string, number>, name: string): string {
+/** Several names can get the same replacement, or the name of another member, and each of them keeps its value. */
+function uniqueName(isUsed: (name: string) => boolean, counts: Map<string, number>, name: string): string {
   let unique = name
-  while (used.has(unique)) {
+  while (isUsed(unique)) {
     const count = (counts.get(name) ?? 1) + 1
     counts.set(name, count)
     unique = `${name} ${count.toString()}`
@@ -496,7 +504,10 @@ export class LogfireAttributeScrubber implements BaseScrubber {
   private scrubString(path: JsonPath, value: string, state: ScrubState, depth: number): unknown {
     const match = this.findMatch(value)
     if (match === null) {
-      return value
+      // No word tells that JSON text lists connections, whose names can hold a key as base64.
+      const hasConnection = JSON_CONTAINER_PATTERN.test(value) && value.includes(':::')
+      const scrubbed = hasConnection ? this.scrubJsonText(path, value, state, depth) : undefined
+      return scrubbed?.includes(CONNECTION_OPTIONS) === true ? scrubbed : value
     }
     // A value that is only the matched word names something, such as `password` in a list of fields.
     if (match.wordOnly) {
@@ -563,7 +574,9 @@ export class LogfireAttributeScrubber implements BaseScrubber {
   private scrubArray(path: JsonPath, items: unknown[], state: ScrubState, depth: number): unknown {
     const container = compactSparseArray(items)
     if (Array.isArray(container)) {
-      return isHeaderList(container) ? this.scrubHeaderPairs(path, container, state, depth) : this.scrubItems(path, container, state, depth)
+      return isHeaderList(container)
+        ? this.scrubHeaderPairs(path, container, state, depth, false)
+        : this.scrubItems(path, container, state, depth)
     }
     const keys = Object.keys(container)
     const scrubbed = this.scrubItems(path, Object.values(container), state, depth, keys)
@@ -626,20 +639,20 @@ export class LogfireAttributeScrubber implements BaseScrubber {
   }
 
   /** The match in the member that names the value of the member `key`, as in `{ loc: ['body', 'password'], input }`. */
-  private findNameOfMember(record: Record<string, unknown>, key: string): Match | null {
-    const memberName = findSensitiveName(namesOfMember(record, key), (name) => this.findName(name) !== null)
+  private findNameOfMember(record: Record<string, unknown>, key: string, sensitiveNames: () => Naming[]): Match | null {
+    const memberName = findSensitiveName(namesOfMember(record, key, sensitiveNames), () => true)
     return memberName === undefined ? null : this.findName(memberName.name)
   }
 
   /** Node.js lists the headers of a request as one array of alternating names and values. */
-  private scrubHeaderPairs(path: JsonPath, items: readonly unknown[], state: ScrubState, depth: number): unknown[] {
+  private scrubHeaderPairs(path: JsonPath, items: readonly unknown[], state: ScrubState, depth: number, keepsNames = true): unknown[] {
     return items.map((item, index) => {
       const name = index % 2 === 1 ? items[index - 1] : undefined
       const match = typeof name === 'string' ? this.findMatch(name) : null
       if (match !== null) {
         return this.redact([...path, index], item, match, state)
       }
-      return index % 2 === 0 && typeof item === 'string'
+      return keepsNames && index % 2 === 0 && typeof item === 'string'
         ? this.scrubLabel([...path, index], item, state, depth + 1)
         : this.scrub([...path, index], item, state, depth + 1)
     })
@@ -659,6 +672,10 @@ export class LogfireAttributeScrubber implements BaseScrubber {
     // scrubbed and kept instead of running the inherited setter.
     const result = new Map<string, unknown>()
     const nameCounts = new Map<string, number>()
+    const isUsed = (name: string) => result.has(name) || Object.hasOwn(record, name)
+    let names: Naming[] | undefined
+    // Read once, because every member of the record can have a value that they name.
+    const sensitiveNames = () => (names ??= namesIn(record).filter(({ name }) => this.findName(name) !== null))
     try {
       for (const key of keys) {
         // Requests, sockets, and agents keep internal state, such as raw header text, in these fields.
@@ -671,8 +688,9 @@ export class LogfireAttributeScrubber implements BaseScrubber {
           return this.mark(path, undefined, keyMatch, state)
         }
         // The notes repeat the path, so it must not contain a name that is redacted.
-        const name = uniqueName(result, nameCounts, this.scrubName(path, key, keyMatch, state, depth))
-        result.set(name, this.scrubMember([...path, name], key, keyMatch, record, state, depth))
+        const replacement = this.scrubName(path, key, keyMatch, state, depth)
+        const name = replacement === key ? key : uniqueName(isUsed, nameCounts, replacement)
+        result.set(name, this.scrubMember([...path, name], key, keyMatch, record, sensitiveNames, state, depth))
       }
       return recordFromEntries(result)
     } finally {
@@ -683,8 +701,9 @@ export class LogfireAttributeScrubber implements BaseScrubber {
   /** The name of a member, or a replacement when the name can hold a value itself. */
   private scrubName(path: JsonPath, key: string, match: Match | null, state: ScrubState, depth: number): string {
     const [, address, options] = CONNECTION_NAME_PATTERN.exec(key) ?? []
-    if (options?.split(':').every((option) => PLAIN_CONNECTION_OPTION_PATTERN.test(option)) === false) {
-      return `${address ?? ''} [connection options]`
+    // Most options are not set, which tells such a name from other names with many colons.
+    if (options?.includes(':::') === true && !options.split(':').every((option) => PLAIN_CONNECTION_OPTION_PATTERN.test(option))) {
+      return `${address ?? ''} ${CONNECTION_OPTIONS}`
     }
     if (key.length >= MIN_BINARY_NAME_LENGTH && BINARY_TEXT_PATTERN.test(key)) {
       return BINARY_NAME
@@ -707,6 +726,7 @@ export class LogfireAttributeScrubber implements BaseScrubber {
     key: string,
     keyMatch: Match | null,
     record: Record<string, unknown>,
+    sensitiveNames: () => Naming[],
     state: ScrubState,
     depth: number
   ): unknown {
@@ -722,7 +742,7 @@ export class LogfireAttributeScrubber implements BaseScrubber {
     if (value === null || ['boolean', 'number', 'undefined'].includes(typeof value)) {
       return value
     }
-    const nameMatch = keyMatch ?? this.findNameOfMember(record, key)
+    const nameMatch = keyMatch ?? this.findNameOfMember(record, key, sensitiveNames)
     if (nameMatch !== null) {
       return this.redact(path, value, nameMatch, state)
     }
@@ -759,8 +779,13 @@ function isPlainName(name: string, { label }: Match): boolean {
   if (URL_PATTERN.test(name)) {
     return PLAIN_URL_PATTERN.test(name) && !hasGeneratedPart(name, false)
   }
-  const words = name.replace(VERSION_SEGMENT_PATTERN, 'v').trim().split(/\s+/u)
-  return words.length <= MAX_NAME_WORDS && words.every((word) => NAME_WORD_PATTERN.test(word))
+  const words = name.trim().split(/\s+/u)
+  const parts = name.replace(PORT_PATTERN, '').split(/[^\p{L}\d]+/u)
+  return (
+    words.length <= MAX_NAME_WORDS &&
+    words.every((word) => NAME_WORD_PATTERN.test(word)) &&
+    parts.every((part) => !/\d/u.test(part) || PLAIN_NUMBER_PATTERN.test(part))
+  )
 }
 
 /** Whether a part of a name looks like a token or an identifier. */
@@ -780,7 +805,8 @@ function isHeaderList(items: readonly unknown[]): boolean {
   let hasCommonHeader = false
   let hasOtherText = false
   for (const [index, item] of items.entries()) {
-    if (typeof item !== 'string') {
+    // The value of a command line flag is not always at an odd position.
+    if (typeof item !== 'string' || COMMAND_LINE_FLAG_PATTERN.test(item)) {
       return false
     }
     const isHeaderName = HEADER_NAME_PATTERN.test(item)
@@ -885,23 +911,15 @@ function parseJsonContainer(text: string): object | undefined {
   }
 }
 
-/** The names that the other members of `record` give to the value of its member `key`. */
-export function namesOfMember(record: Readonly<Record<string, unknown>>, key: string): MemberName[] {
-  const isErrorText = ERROR_TEXT_MEMBERS.includes(key)
-  if (!isErrorText && !NAMED_VALUE_MEMBER_PATTERN.test(key)) {
-    return []
-  }
-  const value = getOwn(record, key)
-  // `branch` can also be the branch of a repository.
-  if (isErrorText ? !quotesValue(record, value) : key === 'branch' && !Array.isArray(value)) {
-    return []
-  }
-  const names: MemberName[] = []
+interface Naming {
+  member: string
+  name: string
+}
+
+/** The names of fields and the texts of errors in a record. */
+function namesIn(record: Readonly<Record<string, unknown>>): Naming[] {
+  const names: Naming[] = []
   for (const member of NAMING_MEMBERS) {
-    if (isErrorText && TITLE_MEMBERS.has(member)) {
-      continue
-    }
-    const isTitle = TITLE_MEMBERS.has(member) && !UNTITLED_MEMBERS.has(key)
     const name = getOwn(record, member)
     for (const part of Array.isArray(name) ? (name as unknown[]).slice(-MAX_NAME_PARTS) : [name]) {
       const text = typeof part === 'object' && part !== null ? getOwn(part as Record<string, unknown>, 'key') : part
@@ -910,31 +928,76 @@ export function namesOfMember(record: Readonly<Record<string, unknown>>, key: st
         const segments = text.split('/').filter((segment) => segment !== '' && !/^\d+$/u.test(segment))
         const field = segments.at(-1) ?? ''
         if (FIELD_NAME_PATTERN.test(field)) {
-          names.push({ isTitle, name: field, value })
+          names.push({ member, name: field })
         }
       }
     }
   }
-  if (!isErrorText && !RESULT_MEMBERS.has(key)) {
-    for (const member of ERROR_TEXT_MEMBERS) {
-      const text = getOwn(record, member)
-      if (typeof text === 'string') {
-        names.push({ isTitle: true, name: text.slice(0, MAX_NAME_LENGTH), value })
+  for (const member of ERROR_TEXT_MEMBERS) {
+    const text = getOwn(record, member)
+    if (typeof text === 'string') {
+      const name = text.slice(0, MAX_NAME_LENGTH)
+      if (!LOG_TEXT_MEMBERS.has(member) || ERROR_WORDING_PATTERN.test(name)) {
+        names.push({ member, name })
       }
     }
   }
   return names
 }
 
-/** Whether the text of an error can repeat the value that it is about. */
-function quotesValue(record: Readonly<Record<string, unknown>>, text: unknown): boolean {
+/** The names that the other members of `record` give to the value of its member `key`. */
+export function namesOfMember(
+  record: Readonly<Record<string, unknown>>,
+  key: string,
+  names: () => readonly Naming[] = () => namesIn(record)
+): MemberName[] {
+  if (ERROR_TEXT_MEMBERS.includes(key)) {
+    const text = getOwn(record, key)
+    const isRepeated = repeatsValue(record, text)
+    if (!isRepeated && !(typeof text === 'string' && QUOTED_TEXT_PATTERN.test(text))) {
+      return []
+    }
+    // The path next to a text that quotes something can be the route of a request.
+    const isRoute = (member: string) => member === 'path' && !isRepeated && String(getOwn(record, member)).includes('/')
+    return names()
+      .filter(({ member }) => !TITLE_MEMBERS.has(member) && !ERROR_TEXT_MEMBERS.includes(member) && !isRoute(member))
+      .map(({ name }) => ({ isTitle: false, name, value: text }))
+  }
+  // `branch` can also be the branch of a repository.
+  if (!NAMED_VALUE_MEMBER_PATTERN.test(key) || (key === 'branch' && !Array.isArray(getOwn(record, key)))) {
+    return []
+  }
+  const members = names().filter(({ member }) => !ERROR_TEXT_MEMBERS.includes(member) || !RESULT_MEMBERS.has(key))
+  if (members.length === 0) {
+    return []
+  }
+  const value = getOwn(record, key)
+  return members.map(({ member, name }) => ({
+    isTitle: ERROR_TEXT_MEMBERS.includes(member) || (TITLE_MEMBERS.has(member) && !UNTITLED_MEMBERS.has(key)),
+    name,
+    value,
+  }))
+}
+
+/** The name that a list gives to one of its items: a header, a command line flag, or the first item of a pair. */
+export function nameOfItem(items: readonly unknown[], index: number, listName: string | undefined): string | undefined {
+  const name = index > 0 ? items[index - 1] : undefined
+  if (typeof name !== 'string' || name.length > MAX_NAME_LENGTH) {
+    return undefined
+  }
+  const isHeaders = index % 2 === 1 && ((listName !== undefined && HEADER_PAIR_KEYS.has(listName)) || isHeaderList(items))
+  const isPair = items.length === 2 && FIELD_NAME_PATTERN.test(name)
+  return isHeaders || isPair || COMMAND_LINE_FLAG_PATTERN.test(name) ? name : undefined
+}
+
+/** Whether the text of an error contains the value that it is about. */
+function repeatsValue(record: Readonly<Record<string, unknown>>, text: unknown): boolean {
   return (
     typeof text === 'string' &&
-    (QUOTED_TEXT_PATTERN.test(text) ||
-      Object.keys(record).some((key) => {
-        const value = NAMED_VALUE_MEMBER_PATTERN.test(key) ? getOwn(record, key) : undefined
-        return typeof value === 'string' && value.length >= MIN_REPEATED_VALUE_LENGTH && text.includes(value)
-      }))
+    Object.keys(record).some((key) => {
+      const value = NAMED_VALUE_MEMBER_PATTERN.test(key) ? getOwn(record, key) : undefined
+      return typeof value === 'string' && value.length >= MIN_REPEATED_VALUE_LENGTH && text.includes(value)
+    })
   )
 }
 
