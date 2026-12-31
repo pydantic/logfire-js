@@ -374,14 +374,22 @@ it('still strips URLs when scrubbing is off', async () => {
   })
 })
 
-it('scrubs incomplete JSON as it was recorded before the URL policy changed it', async () => {
+it('scrubs JSON text as it was recorded before the URL policy changed it', async () => {
   start()
+  const url = 'https://example.test/?password=x'
   const span = trace.getTracer('instrumentation').startSpan('request')
-  span.setAttribute('sensitive', '{"http.url":"https://example.test/?password=x","body":"correct horse"')
-  span.setAttribute('plain', '{"http.url":"https://example.test/?page=2","body":"correct horse"')
+  span.setAttribute('incomplete', `{"http.url":"${url}","body":"correct horse"`)
+  span.setAttribute('incomplete.plain', '{"http.url":"https://example.test/?page=2","body":"correct horse"')
+  span.setAttribute('complete', JSON.stringify({ body: 'kept', 'http.url': url }))
+  span.addEvent('received', { incomplete: `[{"url.full":"${url}","body":"correct horse"` })
   span.end()
 
   const [request] = await finish()
-  expect(request?.attributes['sensitive']).toBe("[Scrubbed due to 'password']")
-  expect(request?.attributes['plain']).toBe('{"http.url":"https://example.test/","body":"correct horse"')
+  const marker = "[Scrubbed due to 'password']"
+  expect(request?.attributes).toMatchObject({
+    complete: JSON.stringify({ body: 'kept', 'http.url': marker }),
+    incomplete: marker,
+    'incomplete.plain': '[REDACTED]',
+  })
+  expect(request?.events[0]?.attributes['incomplete']).toBe(marker)
 })

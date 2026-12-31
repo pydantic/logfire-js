@@ -195,9 +195,9 @@ it('applies the URL policy of configureFrontend() to every copy of a recorded UR
   await cleanup()
 
   expect(exporters.sent.map(({ attributes }) => attributes['logfire.msg'])).toEqual([
-    'landed on https://shop.example/callback',
-    'landed on https://shop.example/callback',
-    'request {"url.full":"https://shop.example/callback"}',
+    'landed on {url.full}',
+    'landed on {url.full}',
+    'request {request}',
     'nested',
   ])
   expect(JSON.stringify(exporters.sent)).not.toMatch(/K7Q2|T9|user:pass/u)

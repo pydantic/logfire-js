@@ -36,8 +36,7 @@ describe('BrowserUrlSpanProcessor', () => {
     ['/reset?token=secret#fragment', '/reset'],
     ['reset?token=secret', '/reset'],
     ['"https://user:password@example.com/reset?token=secret"', 'https://example.com/reset'],
-    ['"https://user:password@example.com/reset?token=sec', 'https://example.com/reset'],
-    ['"https://user:password@example.com/a\\q?token=secret"', 'https://example.com/a/q'],
+    ['"https://user:password@example.com/reset?token=sec', '[REDACTED]'],
     ['https://logfire.invalid/reset?secret', 'https://logfire.invalid/reset'],
   ])('sanitizes URL %s', (input, expected) => {
     const span = { attributes: { 'http.url': input }, events: [], links: [] } as unknown as ReadableSpan
@@ -45,34 +44,12 @@ describe('BrowserUrlSpanProcessor', () => {
     expect(span.attributes).toEqual({ 'http.url': expected })
   })
 
-  it('applies the policy to a URL that the message repeats', () => {
-    const url = 'https://user:pass@shop.example/callback?code=K7Q2#token=T9'
-    const attributes = {
-      'logfire.msg': `landed on ${url} with code=K7Q2 from /start?code=K7Q2`,
-      'logfire.msg_template': 'landed on {url.full} with {url.query} from {http.target}',
-      'http.target': '/start?code=K7Q2',
-      'url.full': url,
-      'url.query': 'code=K7Q2',
-    }
-    const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
-    new BrowserUrlSpanProcessor().onEnd(span)
-    expect(span.attributes['logfire.msg']).toBe('landed on https://shop.example/callback with [REDACTED] from /start')
-  })
-
-  it('keeps a message whose template names no URL attribute', () => {
-    const attributes = { 'logfire.msg': 'see https://shop.example/?page=2', 'logfire.msg_template': 'see {link}' }
-    const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
-    new BrowserUrlSpanProcessor().onEnd(span)
-    expect(span.attributes['logfire.msg']).toBe('see https://shop.example/?page=2')
-  })
-
   it('applies the policy to URL attributes inside serialized objects', () => {
     const request = { headers: [{ 'http.referrer': 'https://a.example/?q=1' }], link: 'https://a.example/?q=1', 'url.full': '/a?code=K7Q2' }
     const attributes = {
       request: JSON.stringify({ request, 'url.query': 'code=K7Q2' }),
       cut: '{"url.full":"https://a.example/?code=K7',
-      cutInEscape: '{"url.full":"https://a.example/\\u00',
-      escaped: '{"url.full":"https://a.example/p\\u003fcode=K7',
+      cutBeforeUrl: ' {"id":1,"name":"a',
       other: '{ "id": 1 }',
     }
     const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
@@ -80,56 +57,39 @@ describe('BrowserUrlSpanProcessor', () => {
     expect(JSON.parse(attributes.request)).toEqual({
       request: { headers: [{ 'http.referrer': 'https://a.example/' }], link: 'https://a.example/?q=1', 'url.full': '/a' },
     })
-    expect(attributes.cut).toBe('{"url.full":"https://a.example/')
-    expect(attributes.cutInEscape).toBe('{"url.full":"[REDACTED]')
-    expect(attributes.escaped).toBe('{"url.full":"https://a.example/p')
+    expect(attributes.cut).toBe('[REDACTED]')
+    expect(attributes.cutBeforeUrl).toBe(' {"id":1,"name":"a')
     expect(attributes.other).toBe('{ "id": 1 }')
   })
 
   it.each([
-    [
-      'any .url attribute',
-      'Page {page.url}',
-      { 'page.url': 'https://h.example/p?ref=z#f' },
-      'Page https://h.example/p?ref=z#f',
-      'Page https://h.example/p',
-    ],
-    ['a URL object', 'go {url.full}', { 'url.full': '"myapp://callback?code=K7Q2"' }, 'go myapp://callback?code=K7Q2', 'go [REDACTED]'],
-    [
-      'a URL object with a backslash',
-      'go {url.full}',
-      { 'url.full': JSON.stringify('myapp:a\\b?code=K7Q2') },
-      'go myapp:a\\b?code=K7Q2',
-      'go [REDACTED]',
-    ],
-    [
-      'a quoted string with a backslash',
-      'go {url.full}',
-      { 'url.full': JSON.stringify('myapp:a\\b?code=K7Q2') },
-      `go ${JSON.stringify('myapp:a\\b?code=K7Q2')}`,
-      'go "[REDACTED]"',
-    ],
-    ['a field that names itself', 'go {url.full=}', { 'url.full': '/a?x=1' }, 'go url.full=/a?x=1', 'go url.full=/a'],
-    ['another field with a longer name', 'go {url.fuller}', { 'url.full': '/a?x=1', 'url.fuller': '/a?x=1' }, 'go /a?x=1', 'go /a?x=1'],
-    ['an empty quoted value', 'go {url.full} now', { 'url.full': '""' }, 'go  now', 'go  now'],
-    ['a one-letter query', 'Q {url.query} items in queue', { 'url.query': 'e' }, 'Q e items in queue', 'Q [REDACTED] items in queue'],
-    ['a short query', 'Q {url.query}, max=10 x=1', { 'url.query': 'x=1' }, 'Q x=1, max=10 x=1', 'Q [REDACTED], max=10 [REDACTED]'],
-    ['a short part of a word', 'Q {url.query} box=1 x=12', { 'url.query': 'x=1' }, 'Q x=1 box=1 x=12', 'Q [REDACTED] box=1 x=12'],
-    ['a short query with special characters', 'Q {url.query}', { 'url.query': '?.*' }, 'Q ?.*', 'Q [REDACTED]'],
-    ['a shortened value', 'Q {url.query}', { 'url.query': 'a'.repeat(3_000) }, `Q ${'a'.repeat(900)}...`, 'Q {url.query}'],
-    [
-      'quoted JSON',
-      '[fetcher] got {body}',
-      {},
-      '[fetcher] got {"url.full":"/p?q=1"} status 500',
-      '[fetcher] got {"url.full":"/p"} status 500',
-    ],
-  ])('keeps the rest of a message that repeats %s', (_name, template, values, message, expected) => {
-    const attributes = { ...values, 'logfire.msg': message, 'logfire.msg_template': template }
+    ['a URL with a query', 'to {url.full}', { 'url.full': '/a?code=K7Q2' }],
+    ['any .url attribute', 'to {page.url}', { 'page.url': 'https://a.example/#top' }],
+    ['a URL object', 'to {url.full}', { 'url.full': '"myapp://callback?code=K7Q2"' }],
+    ['a field that names itself', 'to {url.full=}', { 'url.full': '/a?x=1' }],
+    ['a query', 'to {id} with {url.query}', { id: 1, 'url.query': 'e' }],
+    ['a list under a URL key', 'to {url.full}', { 'url.full': ['/a?code=K7Q2'] }],
+    ['an object with a URL', 'sent {request}', { request: '{"url.full":"/a?code=K7Q2"}' }],
+    ['incomplete JSON with a URL', 'sent {request}', { request: '{"url.full":"/a' }],
+  ])('uses the template as the message when the policy changes %s', (_name, template, values) => {
+    const attributes = { ...values, 'logfire.msg': 'rendered', 'logfire.msg_template': template }
     const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
     new BrowserUrlSpanProcessor().onEnd(span)
-    expect(attributes['logfire.msg']).toBe(expected)
-    expect(attributes['logfire.msg_template']).toBe(template)
+    expect(attributes['logfire.msg']).toBe(template)
+  })
+
+  it.each([
+    ['a URL with nothing to remove', 'to {url.full}', { 'url.full': 'https://a.example/a' }],
+    ['a URL without a path', 'to {url.full}', { 'url.full': 'https://a.example' }],
+    ['a URL object with nothing to remove', 'to {url.full}', { 'url.full': '"https://a.example/a"' }],
+    ['another field with a longer name', 'to {url.fuller}', { 'url.full': '/a?x=1', 'url.fuller': '/a?x=1' }],
+    ['no URL attribute', 'see {link}', { link: 'https://a.example/?page=2' }],
+    ['an object with nothing to remove', 'sent {request}', { request: '{"url.full":"/a","id":1}' }],
+  ])('keeps the message of %s', (_name, template, values) => {
+    const attributes = { ...values, 'logfire.msg': 'rendered', 'logfire.msg_template': template }
+    const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(attributes['logfire.msg']).toBe('rendered')
   })
 
   it('removes queries from the stacks of failed report evaluators', () => {

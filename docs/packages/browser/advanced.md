@@ -80,8 +80,10 @@ queries. Logfire removes those URL parts from the callback's result, but does no
 detect a query value that the callback copies out on its own. If a custom span
 processor edits one of these values, scrubbing checks the edited text instead.
 
-The policy also covers the standard URL attributes inside a recorded object, and
-a message whose template names a URL attribute, such as `{url.full}`.
+The policy also covers the standard URL attributes inside a recorded object.
+Incomplete JSON text that contains one is redacted as a whole. When the policy
+changes a value that a message repeats, the message is replaced by its template,
+such as `opened {url.full}`; the sanitized URL stays in the attribute.
 
 This policy preserves URL paths. Keep personal data and tokens out of paths
 and arbitrary log messages. Set
