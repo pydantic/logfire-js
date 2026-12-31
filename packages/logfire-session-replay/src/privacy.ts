@@ -15,13 +15,10 @@ export function matchesUrlPatterns(url: string, patterns: readonly RegExp[]): bo
 export type UrlTransform = (url: string) => string
 
 // Keeps the work for one URL small. Servers do not accept addresses near this length.
-const MAX_URL_LENGTH = 4_096
+export const MAX_URL_LENGTH = 4_096
 const SCHEME_PATTERN = /^[a-z][\d+.a-z-]*:/iu
 
 export function redactUrl(url: string, patterns: readonly RegExp[], baseUrl: string, transformUrl?: UrlTransform): string {
-  if (patterns.length === 0 && transformUrl === undefined) {
-    return url
-  }
   const redacted = isTooLong(url) ? withoutAddress(url) : matchesUrlPatterns(url, patterns) ? stripQueryAndFragment(url, baseUrl) : url
   return transformUrl === undefined ? redacted : applyUrlTransform(redacted, transformUrl)
 }
@@ -112,11 +109,26 @@ export function redactPageReference(
 }
 
 /**
+ * How a recording shows an address on the origin of the page, without a query. A stylesheet URL is only
+ * compared with the page in this form. Otherwise the recorded stylesheet would tell whether a URL in it
+ * matches a part of the page address that the recording hides.
+ */
+function recordedPath(pathname: string, page: URL, patterns: readonly RegExp[], transformUrl: UrlTransform | undefined): string {
+  return redactUrl(`${page.protocol}//${page.host}${pathname}`, patterns, page.href, transformUrl)
+}
+
+/**
  * The `#id` form of a stylesheet URL that names an element of the page at `pageUrl`. rrweb resolves
  * `url(#blur)` in a `<style>` element as it resolves a relative path. So on the page
  * `/app/live?tab=1` it records `/app/#blur`, without the page name and query.
  */
-export function cssElementReference(url: string, pageUrl: string): string | undefined {
+export function cssElementReference(
+  url: string,
+  patterns: readonly RegExp[],
+  pageUrl: string,
+  transformUrl: UrlTransform | undefined,
+  recordsElementId: (elementId: string) => boolean
+): string | undefined {
   if (isElementIdReference(url)) {
     return url
   }
@@ -126,9 +138,20 @@ export function cssElementReference(url: string, pageUrl: string): string | unde
   try {
     const page = parsePageUrl(pageUrl)
     const target = new URL(url, page)
-    const pageDirectory = page.pathname.slice(0, page.pathname.lastIndexOf('/') + 1)
-    const samePage = target.origin === page.origin && (target.pathname === page.pathname || target.pathname === pageDirectory)
-    return samePage && target.hash !== '' && isElementIdReference(target.hash) ? target.hash : undefined
+    if (target.protocol !== page.protocol || target.host !== page.host || target.hash === '' || !isElementIdReference(target.hash)) {
+      return undefined
+    }
+    const pageName = page.pathname.slice(page.pathname.lastIndexOf('/') + 1)
+    const isDirectory = pageName !== '' && target.pathname.endsWith('/')
+    const pathname = isDirectory ? `${target.pathname}${pageName}` : target.pathname
+    if (recordedPath(pathname, page, patterns, transformUrl) !== recordedPath(page.pathname, page, patterns, transformUrl)) {
+      return undefined
+    }
+    // An address on the page path can hold the page's own fragment, which can be private. rrweb leaves
+    // that fragment out when it resolves a URL against the directory.
+    const pageFragment = pageUrl.includes('#') ? pageUrl.slice(pageUrl.indexOf('#')) : ''
+    const canHoldPageFragment = !isDirectory && pageFragment.length > 1 && isElementIdReference(pageFragment)
+    return canHoldPageFragment && !recordsElementId(target.hash.slice(1)) ? undefined : target.hash
   } catch {
     return undefined
   }
@@ -137,14 +160,16 @@ export function cssElementReference(url: string, pageUrl: string): string | unde
 /**
  * Removes from a stylesheet URL what can come from the page address. rrweb resolves a relative URL
  * against everything before the last `/` of that address, which keeps userinfo, and keeps the query
- * when it holds a `/`. A query of the URL's own, such as `?v=4` or a font family, stays, because the
- * stylesheet or font can depend on it.
+ * when it holds a `/`. The part before that `/` can stay on the page's own path, as in `url(.)`. A query
+ * of the URL's own, such as `?v=4` or a font family, stays, because the stylesheet or font can depend
+ * on it. `baseUrls` are the addresses that rrweb resolves against, one for each recorded document.
  */
 export function cleanStylesheetUrl(
   url: string,
   patterns: readonly RegExp[],
   pageUrl: string,
-  transformUrl: UrlTransform | undefined
+  transformUrl: UrlTransform | undefined,
+  baseUrls: () => readonly string[] = () => [pageUrl]
 ): string {
   let cleaned = url
   if (isTooLong(url)) {
@@ -153,8 +178,17 @@ export function cleanStylesheetUrl(
     try {
       const page = parsePageUrl(pageUrl)
       const parsed = new URL(url, page)
-      const inheritsQuery = parsed.search.includes('/') || (parsed.origin === page.origin && page.search.startsWith(parsed.search))
-      const hasQuery = parsed.search !== '' && inheritsQuery
+      const isOnBasePath = () =>
+        baseUrls().some((baseUrl) => {
+          const base = new URL(baseUrl)
+          return (
+            base.search.includes('/') &&
+            parsed.protocol === base.protocol &&
+            parsed.host === base.host &&
+            recordedPath(parsed.pathname, base, patterns, transformUrl) === recordedPath(base.pathname, base, patterns, transformUrl)
+          )
+        })
+      const hasQuery = parsed.search !== '' && (parsed.search.includes('/') || isOnBasePath())
       const hasFragment = parsed.hash !== '' && !isElementIdReference(parsed.hash)
       if (hasQuery || hasFragment || parsed.username !== '' || parsed.password !== '') {
         parsed.username = ''

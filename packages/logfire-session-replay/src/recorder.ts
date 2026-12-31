@@ -6,9 +6,9 @@ import type { CssUrlRules } from './cssImageUrls'
 import { FORM_VALUE_ATTRIBUTES, isChoiceControl, maskFormValue, omitChoiceState } from './formPrivacy'
 import type { FormElement } from './formPrivacy'
 import {
+  MAX_URL_LENGTH,
   cleanStylesheetUrl,
   cssElementReference,
-  isElementIdReference,
   mayReferenceCssUrl,
   redactPageReference,
   redactSrcset,
@@ -112,6 +112,7 @@ function imagePlaceholder(image: HTMLImageElement): string {
 }
 const SVG_NAMESPACE = 'http://www.w3.org/2000/svg'
 // rrweb's serialized node types for an element and a text node.
+const SERIALIZED_DOCUMENT_NODE_TYPE = 0
 const SERIALIZED_ELEMENT_NODE_TYPE = 2
 const SERIALIZED_TEXT_NODE_TYPE = 3
 const DOCUMENT_NODE_TYPE = 9
@@ -189,8 +190,8 @@ interface SanitizeOptions {
   masksTextIn: (element: Element) => boolean
   /** The page address, read once per event, because the browser builds it again for every read. */
   pageUrl: string
-  /** Undefined when stylesheet URLs are recorded as written. */
-  stylesheetRules: CssUrlRules | undefined
+  baseUrls: BaseUrls
+  stylesheetRules: CssUrlRules
   /** The rules that find an inline style holding a URL, which is then removed whole. */
   inlineStyleRules: CssUrlRules
   /** The rewritten text nodes of each `<style>` that the current event records, read once per event. */
@@ -207,22 +208,19 @@ export function startRecording(options: RecorderOptions): RecorderHandle {
   const beforeUserActivity = () => {
     options.beforeUserActivity?.()
   }
-  const pageReference = (url: string): string | undefined => {
-    const reference = cssElementReference(url, sanitizeOptions.pageUrl)
-    // rrweb resolves an image address against the page, so an address on the page path can hold the
-    // page's own fragment, which can be private. It is a reference only when it names an element.
-    return reference === undefined ||
-      isElementIdReference(url) ||
-      !sanitizeOptions.pageUrl.endsWith(reference) ||
-      sanitizeOptions.recordsElementId(reference.slice(1))
-      ? reference
-      : undefined
-  }
+  const pageReference = (url: string): string | undefined =>
+    cssElementReference(url, options.redactUrlPatterns, sanitizeOptions.pageUrl, options.transformUrl, sanitizeOptions.recordsElementId)
   const maskRules: CssUrlRules = { elementReference: pageReference, placeholder: MASKED_IMAGE_SOURCE }
   const redactsUrls = options.redactUrlPatterns.length > 0 || options.transformUrl !== undefined
   const cleanUrl = (url: string): string =>
-    cleanStylesheetUrl(url, options.redactUrlPatterns, sanitizeOptions.pageUrl, options.transformUrl)
-  const stylesheetRules = options.maskAllImages === true ? maskRules : { elementReference: pageReference, placeholder: undefined }
+    cleanStylesheetUrl(url, options.redactUrlPatterns, sanitizeOptions.pageUrl, options.transformUrl, () => sanitizeOptions.baseUrls.read())
+  const stylesheetRules: CssUrlRules = {
+    ...maskRules,
+    ...(options.maskAllImages === true ? {} : { placeholder: undefined }),
+    // Without this, a few short URLs in a stylesheet of a page with a long address make a large event.
+    ...(redactsUrls || options.maskAllImages === true ? {} : { onlyLongerThan: MAX_URL_LENGTH }),
+    cleanUrl,
+  }
   const sanitizeOptions: SanitizeOptions = {
     scrubber: options.scrubber ?? new LogfireAttributeScrubber(),
     maskInputs: options.maskAllInputs,
@@ -272,7 +270,8 @@ export function startRecording(options: RecorderOptions): RecorderHandle {
       }
     },
     pageUrl: '',
-    stylesheetRules: redactsUrls ? { ...stylesheetRules, cleanUrl } : options.maskAllImages === true ? stylesheetRules : undefined,
+    baseUrls: new BaseUrls(),
+    stylesheetRules,
     inlineStyleRules: maskRules,
     styleTexts: new Map(),
   }
@@ -527,12 +526,47 @@ function errorMessage(error: unknown): string {
   }
 }
 
+/**
+ * The addresses, without fragment, that rrweb resolves stylesheet URLs against: those of the page and
+ * of each frame document that it recorded. A blocked or cross-origin frame has no recorded document.
+ */
+class BaseUrls {
+  private readonly frames = new Set<Document>()
+  private urls: string[] | undefined
+
+  /** Read the addresses again, because a page can change them between events. */
+  refresh(): void {
+    this.urls = undefined
+    for (const frame of this.frames) {
+      if (frame.defaultView === null) {
+        this.frames.delete(frame)
+      }
+    }
+  }
+
+  addFrame(node: Node | undefined): void {
+    if (node?.nodeType === DOCUMENT_NODE_TYPE && node !== document) {
+      this.frames.add(node as Document)
+      this.urls = undefined
+    }
+  }
+
+  read(): readonly string[] {
+    this.urls ??= Array.from(
+      new Set([window.location.href, document.baseURI, ...Array.from(this.frames, ({ baseURI }) => baseURI)]),
+      (url) => url.split('#', 1).join('')
+    )
+    return this.urls
+  }
+}
+
 function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): RrwebEvent | undefined {
   if (typeof event.data !== 'object' || event.data === null) {
     return event
   }
   options.styleTexts.clear()
   options.pageUrl = window.location.href
+  options.baseUrls.refresh()
 
   const data = event.data as Record<string, unknown>
   if (event.type === EventType.Custom) {
@@ -580,7 +614,7 @@ function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): Rrw
     }
   }
 
-  if (event.type === EventType.IncrementalSnapshot && options.stylesheetRules !== undefined && STYLESHEET_SOURCES.has(data['source'])) {
+  if (event.type === EventType.IncrementalSnapshot && STYLESHEET_SOURCES.has(data['source'])) {
     const sanitizedData = sanitizeStylesheetData(data, options.stylesheetRules)
     return sanitizedData === data ? event : { ...event, data: sanitizedData }
   }
@@ -620,6 +654,9 @@ function sanitizeSnapshotValue(value: unknown, options: SnapshotOptions): unknow
   }
 
   const node = value as Record<string, unknown>
+  if (node['type'] === SERIALIZED_DOCUMENT_NODE_TYPE && typeof node['id'] === 'number') {
+    options.baseUrls.addFrame(options.findNode(node['id']))
+  }
   let changed = false
   const sanitized: Record<string, unknown> = {}
   for (const [key, item] of Object.entries(node)) {
@@ -706,13 +743,13 @@ function sanitizeAttribute(name: string, value: unknown, options: SanitizeOption
   if (name === 'style') {
     // `redactUrlPatterns: []` without a transform keeps raw URLs, so styles are kept too, unless
     // images are masked: a style URL can load a background image.
-    return options.maskImages || options.patterns.length > 0 || options.transformUrl !== undefined
+    return options.stylesheetRules.onlyLongerThan === undefined || options.baseUrls.read().some((url) => url.length > MAX_URL_LENGTH)
       ? sanitizeStyle(value, options.inlineStyleRules)
       : value
   }
   // rrweb inlines the rules of a `<style>` element and of a readable linked stylesheet here.
   if (name === '_csstext') {
-    return options.stylesheetRules === undefined ? value : rewriteStylesheet(value, options.stylesheetRules)
+    return rewriteStylesheet(value, options.stylesheetRules)
   }
   if (typeof value !== 'string') {
     return value
@@ -912,7 +949,7 @@ function sanitizeText(value: unknown, id: unknown, options: SanitizeOptions): un
   const parent = live?.parentNode ?? undefined
   // rrweb's serialized text does not say that its parent is a `<style>`, so the live node decides.
   if (live !== undefined && parent?.nodeType === 1 && (parent as Element).localName.toLowerCase() === 'style') {
-    return options.stylesheetRules === undefined ? value : rewriteStyleText(value, live, parent, options.stylesheetRules, options)
+    return rewriteStyleText(value, live, parent, options.stylesheetRules, options)
   }
   // rrweb looks for the elements that mask a text among its parent elements. It finds none for a text
   // that has left the page or that is directly in a shadow root, and does not look past the root.
@@ -920,7 +957,7 @@ function sanitizeText(value: unknown, id: unknown, options: SanitizeOptions): un
     return maskText(value)
   }
   // A text node that rrweb no longer maps may be stylesheet text.
-  return live === undefined && options.stylesheetRules !== undefined && mayReferenceCssUrl(value)
+  return live === undefined && options.stylesheetRules.onlyLongerThan === undefined && mayReferenceCssUrl(value)
     ? rewriteStylesheet(value, options.stylesheetRules)
     : value
 }
