@@ -31,10 +31,12 @@ export function maskFormValue(element: FormElement, maskInputs: boolean, maskTex
   if (tagName === '') {
     return maskInputs || maskText
   }
-  if (tagName === 'input' && LABEL_TYPES.has(element.getAttribute('type')?.toLowerCase() ?? '')) {
+  const isField = tagName === 'textarea' || tagName === 'select' || tagName === 'option'
+  // The value of a button is its label, also on a custom element that declares a button type.
+  if (!isField && (tagName === 'button' || LABEL_TYPES.has(element.getAttribute('type')?.toLowerCase() ?? ''))) {
     return maskText
   }
-  return maskInputs && (tagName === 'input' || tagName === 'textarea' || tagName === 'select' || tagName === 'option')
+  return maskInputs && (tagName === 'input' || isField)
 }
 
 export function omitChoiceState(name: string, value: unknown, element: FormElement, parents?: WeakMap<Element, boolean>): boolean {

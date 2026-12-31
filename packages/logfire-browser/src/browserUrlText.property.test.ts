@@ -311,3 +311,9 @@ it('starts the query at a separator inside a quoted path key', () => {
     "GET '/items(id='a' failed"
   )
 })
+
+it('ends an angle-bracketed URL where another tag follows', () => {
+  expect(replaceUrlsInText('See <https://api.test/x?a=1><done> text', (url) => url.split(/[?#]/u, 1)[0] ?? '', false)).toBe(
+    'See <https://api.test/x><done> text'
+  )
+})

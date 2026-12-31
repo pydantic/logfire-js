@@ -3,8 +3,8 @@
 // The colon of another scheme does not start a protocol-relative URL, so frames such as
 // webpack://app/a.js stay intact. data?.item in an expression reads the same as page.html?.item, so both lose their tail.
 const URL_START =
-  /\bdata:[^\s,:]*,|(?:https?|wss?):\/\/|(^|[[\s("'@=<`,]|:(?!\/\/))(?:[\w.+%~-]*\/|[\w.+%~-]+(?=[?#][^\s?#"'<>`=]+=|#\/)|[\w.-]+\.[\w-]+(?=[?#])|(?=[?#][^\s?#"'<>`=]+=|#\/))/iu
-const EMBEDDED_URL_BOUNDARY = /(?=https?:\/\/)/iu
+  /\bdata:[^\s,:]*,|(?:https?|\bwss?):\/\/|(^|[[\s("'@=<`,]|:(?!\/\/))(?:[\w.+%~-]*\/|[\w.+%~-]+(?=[?#][^\s?#"'<>`=]+=|#\/)|[\w.-]+\.[\w-]+(?=[?#])|(?=[?#][^\s?#"'<>`=]+=|#\/))/iu
+const EMBEDDED_URL_BOUNDARY = /(?=https?:\/\/|\bwss?:\/\/)/iu
 // Adjacent URLs that no policy selects are each scanned to the end of the run. This is
 // fast on short lines, so only long ones need a limit relative to their length.
 const MIN_SCAN_BUDGET = 200_000
@@ -104,7 +104,7 @@ function queryEnd(line: string, start: number, position: number): number {
         if (endsSingleQuotedUrl(line, i)) {
           return i
         }
-      } else if (next === '' || next === ',' || /[\s)}\]>:;]/u.test(next) || (/[.!?]/u.test(next) && !/\w/u.test(line.charAt(i + 2)))) {
+      } else if (next === '' || next === ',' || /[\s)}\]<>:;]/u.test(next) || (/[.!?]/u.test(next) && !/\w/u.test(line.charAt(i + 2)))) {
         return i
       }
     }
@@ -137,7 +137,7 @@ function redactPath(url: string, redact: (url: string) => string): string {
   // protocol-relative authorities. Punctuation plus a single slash is path data.
   const parts: string[] = []
   let offset = 0
-  for (const match of path.matchAll(/https?:\/\/|[,=('](?=\/\/)/giu)) {
+  for (const match of path.matchAll(/https?:\/\/|\bwss?:\/\/|[,=('](?=\/\/)/giu)) {
     const next = match.index + (match[0].length === 1 ? 1 : 0)
     if (next > offset) {
       parts.push(path.slice(offset, next))
@@ -151,7 +151,7 @@ function redactPath(url: string, redact: (url: string) => string): string {
   const last = parts.length - 1
   return parts
     .map((part, index) => {
-      if (index === 0 && !/^(?:https?:)?\/\//iu.test(part)) {
+      if (index === 0 && !/^(?:(?:https?|wss?):)?\/\//iu.test(part)) {
         return part
       }
       return redact(index === last && boundary !== -1 ? part + url.slice(boundary) : part)
@@ -211,7 +211,7 @@ function recognize(line: string, start: number, cursor: number, frame: boolean):
   if (query) {
     end = queryEnd(line, start, end)
   }
-  const eligible = query || data || line.startsWith('//', start) || /https?:\/\//iu.test(line.slice(start, end))
+  const eligible = query || data || line.startsWith('//', start) || /https?:\/\/|\bwss?:\/\//iu.test(line.slice(start, end))
   const location = frame ? LOCATION_SUFFIX_PATTERN.exec(line.slice(start, end))?.[0] : undefined
   if (location !== undefined) {
     end -= location.length

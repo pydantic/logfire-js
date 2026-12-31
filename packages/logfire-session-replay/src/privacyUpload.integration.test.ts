@@ -762,3 +762,17 @@ it('masks the copied choice of a customizable select when text is visible', asyn
   expect(body).toContain('visible')
   expect(body).not.toContain('sampleChoice')
 })
+
+it('masks button values with visible text settings on every element that has a button type', async () => {
+  document.body.innerHTML = `
+    <button type="submit" value="sampleA">Go</button><button value="sampleB">Go</button>
+    <x-button type="button" value="sampleC"></x-button><textarea type="submit">sampleD</textarea>`
+  const act = () => {
+    document.querySelector('button')?.setAttribute('value', 'sampleE')
+  }
+  const { body } = await recordUpload(act)
+  expect(body).not.toContain('sample')
+  const visible = await recordUpload(act, { maskAllText: false })
+  expect(visible.body).toContain('sampleB')
+  expect(visible.body).not.toContain('sampleD')
+})

@@ -214,16 +214,17 @@ it('removes queries following quoted path keys and list items', () => {
   expect(span.attributes['exception.message']).toBe("GET '/items('123')' and 'https://a.com/x'")
 })
 
-it('keeps the host and path of WebSocket URLs', () => {
-  const url = 'wss://alice:fixture@api.example.test/live?ticket=fixture'
+it('keeps the host and path of WebSocket URLs in text and withholds them in URL attributes', () => {
+  const url = 'wss://alice:fixture@api.example.test/live'
+  const text = (first: string, second: string) => `WebSocket connection to '${first}' failed, then ${second} and news://group/a`
   const span = {
-    attributes: { 'url.full': url, 'exception.message': `WebSocket connection to '${url}' failed` },
+    attributes: { 'url.full': url, 'exception.message': text(url, `https://a.test/x/${url}?ticket=fixture`) },
     events: [],
     links: [],
   } as unknown as ReadableSpan
   new BrowserUrlSpanProcessor().onEnd(span)
   expect(span.attributes).toEqual({
-    'url.full': 'wss://api.example.test/live',
-    'exception.message': "WebSocket connection to 'wss://api.example.test/live' failed",
+    'url.full': '[REDACTED]',
+    'exception.message': text('wss://api.example.test/live', 'https://a.test/x/wss://api.example.test/live'),
   })
 })
