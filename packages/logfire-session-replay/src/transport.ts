@@ -1446,13 +1446,14 @@ export class ReplayTransport {
       const url = `${this.config.replayUrl.replace(/\/+$/u, '')}/${encodeURIComponent(upload.sessionId)}?seq=${String(upload.seq)}`
       // A stalled header or token callback would otherwise hold the queue head forever.
       const headers = await raceAbort(this.getUploadHeaders(), controller.signal)
-      // Consent can be withdrawn while the headers or token resolve, and then no request may start.
+      // The callbacks return the current credentials, and the user can change while they resolve.
+      const resolvesCredentials = this.config.headers !== undefined || typeof this.config.token === 'function'
+      const userChanged = resolvesCredentials && isOtherOwner(upload.owner, this.currentOwner())
+      // Consent can be withdrawn while the callbacks above run, and then no request may start.
       if (this.withdrawn) {
         throw markSdkInternalError(new Error('replay upload withdrawn before it started'))
       }
-      // The callbacks return the current credentials, and the user can change while they resolve.
-      const resolvesCredentials = this.config.headers !== undefined || typeof this.config.token === 'function'
-      if (resolvesCredentials && isOtherOwner(upload.owner, this.currentOwner())) {
+      if (userChanged) {
         throw markSdkInternalError(new UserChangedError('the user changed before replay sent this chunk'))
       }
       onRequestStarted()

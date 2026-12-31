@@ -813,6 +813,34 @@ describe('ReplayTransport full mode', () => {
       expect(onError).not.toHaveBeenCalled()
     })
 
+    it('starts no request when the last read of the user withdraws the recording', async () => {
+      const { calls, fetchImpl } = recordingFetch()
+      let headersResolved = false
+      const transport: ReplayTransport = new ReplayTransport(
+        {
+          ...makeConfig(fetchImpl),
+          getUser: () => {
+            if (headersResolved) {
+              transport.withdraw()
+            }
+            return { id: 'user-a' }
+          },
+          headers: () => {
+            headersResolved = true
+            return {}
+          },
+        },
+        'sess-withdraw-in-callback',
+        'full',
+        null,
+        immediateCompression()
+      )
+      transport.add(fullSnapshot)
+      await transport.flush()
+      expect(headersResolved).toBe(true)
+      expect(calls).toEqual([])
+    })
+
     it('sends nothing when reading the user discards the recording', async () => {
       const { calls, fetchImpl } = recordingFetch()
       const transport: ReplayTransport = new ReplayTransport(
