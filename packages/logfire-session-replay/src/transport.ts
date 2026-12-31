@@ -706,10 +706,19 @@ export class ReplayTransport {
       this.takeResyncSnapshot(false)
       return
     }
+    if (this.takeFullSnapshot === undefined) {
+      return
+    }
+    let failed = false
     try {
-      this.takeFullSnapshot?.()
+      this.takeFullSnapshot()
     } catch (error) {
+      failed = true
       safeReportError(this.config.onError, error)
+    }
+    // The events of the new user need an anchor, also when an error starts the upload before one exists.
+    if (failed || (this.mode === 'buffer' && !this.bufferHasFullSnapshot)) {
+      this.scheduleUserSnapshot()
     }
   }
 

@@ -735,6 +735,48 @@ describe('ReplayTransport full mode', () => {
       transport.discard()
     })
 
+    it.each(['throws', 'records nothing'])('uploads no events before a snapshot when the first one for a new user %s', async (failure) => {
+      vi.useFakeTimers()
+      try {
+        const { calls, fetchImpl } = recordingFetch()
+        let user = { id: 'user-a' }
+        let attempts = 0
+        const transport: ReplayTransport = new ReplayTransport(
+          { ...makeConfig(fetchImpl), getUser: () => user, now: () => Date.now() },
+          'sess-failed-user-snapshot',
+          'buffer',
+          null,
+          immediateCompression(),
+          {},
+          {
+            takeFullSnapshot: () => {
+              attempts++
+              if (attempts > 1) {
+                transport.add(meta)
+                transport.add(fullSnapshot)
+              } else if (failure === 'throws') {
+                throw new Error('snapshot failed')
+              }
+            },
+          }
+        )
+        transport.add(fullSnapshot)
+        user = { id: 'user-b' }
+        transport.discardOtherUser(true)
+        await transport.triggerFlush()
+        transport.add(click)
+        await transport.flush()
+        expect(calls).toEqual([])
+        await vi.advanceTimersByTimeAsync(5_000)
+        transport.add(click)
+        await transport.flush()
+        expect(calls.flatMap((call) => decodeBody(call.init.body).events)).toEqual([meta, fullSnapshot, click])
+        transport.discard()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
     it('takes no user snapshot that is due after another snapshot arrived', async () => {
       vi.useFakeTimers()
       try {
