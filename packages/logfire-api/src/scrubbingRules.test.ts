@@ -1,6 +1,7 @@
 import { IncomingMessage } from 'node:http'
 import { Socket } from 'node:net'
 
+import { diag } from '@opentelemetry/api'
 import { describe, expect, test, vi } from 'vite-plus/test'
 
 import { LogfireAttributeScrubber } from './AttributeScrubber'
@@ -451,4 +452,33 @@ describe('limits', () => {
     expect(typeof result).toBe('string')
     expect((result as string).length).toBeLessThan(100_000_000)
   })
+})
+
+test('replaces only the value whose callback throws', () => {
+  const scrubber = new LogfireAttributeScrubber([], ({ path }) => {
+    if (path[0] === 'password') {
+      throw new Error('callback failed')
+    }
+    return undefined
+  })
+  expect(scrubber.scrubValue([], { id: 'a', password: 'abc', secret: 'abc' })[0]).toEqual({
+    id: 'a',
+    password: '[Scrubbing failed]',
+    secret: "[Scrubbed due to 'secret']",
+  })
+  expect(scrubber.scrubText(['password'], 'my password is abc')).toBe('[Scrubbed]')
+})
+
+test('reports a failing callback once per scrubbed record', () => {
+  const report = vi.spyOn(diag, 'error').mockImplementation(() => undefined)
+  try {
+    const scrubber = new LogfireAttributeScrubber([], () => {
+      throw new Error('callback failed')
+    })
+    const rows = Array.from({ length: 100 }, () => ({ password: 'abc' }))
+    expect(JSON.stringify(scrubber.scrubValue([], { rows })[0])).not.toContain('abc')
+    expect(report).toHaveBeenCalledTimes(1)
+  } finally {
+    report.mockRestore()
+  }
 })

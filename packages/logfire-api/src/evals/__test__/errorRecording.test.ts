@@ -2,6 +2,7 @@ import { SpanStatusCode } from '@opentelemetry/api'
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base'
 import { afterEach, describe, expect, it } from 'vite-plus/test'
 
+import { info, instrument } from '../../index'
 import { configureLogfireApi } from '../../logfireApiConfig'
 import { Case, CaseLifecycle, Dataset, Evaluator, ReportEvaluator, waitForEvaluations, withOnlineEvaluation } from '../../evals'
 import type { EvaluatorOutput, SinkPayload } from '../../evals'
@@ -127,6 +128,37 @@ describe('errors on evals spans', () => {
     })
 
     expect(named(spans, 'Calling t').events[0]?.attributes?.['exception.message']).toBe('[Scrubbing failed]')
+  })
+
+  it.each<[string, (fn: (password: string, id: string) => Promise<string>) => (password: string, id: string) => Promise<string>]>([
+    ['instrument', (fn) => instrument(fn, { extractArgs: true, message: 'Calling {password}', spanName: 'Calling t' })],
+    [
+      'info',
+      (fn) => async (password, id) => {
+        info('Calling t', { id, password })
+        return fn(password, id)
+      },
+    ],
+    ['withOnlineEvaluation', (fn) => withOnlineEvaluation(fn, { evaluators: [new Passes()], extractArgs: true, target: 't' })],
+  ])('runs the function with %s when the scrubbing callback throws', async (_name, wrap) => {
+    configureLogfireApi({
+      scrubbing: {
+        callback: () => {
+          throw new Error('callback failed')
+        },
+      },
+    })
+    const run = wrap(async (password, id) => Promise.resolve(`${id} ${password.length.toString()}`))
+
+    const { result, spans } = await withMemoryExporter(async () => {
+      // `instrument()` keeps a tracer, which belongs to the provider of an earlier test.
+      configureLogfireApi({ otelScope: 'logfire' })
+      return run('hunter2', 'ada')
+    })
+
+    expect(result).toBe('ada 7')
+    expect(named(spans, 'Calling t').attributes).toMatchObject({ id: 'ada', password: '[Scrubbing failed]' })
+    expect(JSON.stringify(named(spans, 'Calling t').attributes)).not.toContain('hunter2')
   })
 
   it('keeps the error of a failed case when teardown fails too', async () => {
