@@ -131,6 +131,7 @@ export class ReplayTransport {
   // The user whose events the buffer holds, as an opaque key. Undefined while nobody is known.
   private bufferOwner: string | undefined
   private samplingOwner = false
+  private capturingIdentity = false
   private mode: 'full' | 'buffer'
   private readonly queue: QueuedUpload[] = []
   private retainedBytes = 0
@@ -417,7 +418,7 @@ export class ReplayTransport {
   }
 
   private async flushInternal(options: { keepalive?: boolean; background?: boolean } = {}): Promise<void> {
-    if (this.closed || this.mode === 'buffer' || this.held || this.awaitingBinding || this.buffer.length === 0) {
+    if (this.closed || this.capturingIdentity || this.mode === 'buffer' || this.held || this.awaitingBinding || this.buffer.length === 0) {
       return
     }
     if (!this.minimumDurationReached()) {
@@ -426,7 +427,14 @@ export class ReplayTransport {
     this.clearScheduledFlush()
     // Queued uploads can wait behind earlier ones, so identity is captured with
     // the events it describes rather than when the upload is finally sent.
-    const identity = this.snapshotIdentity()
+    // The callbacks can record events. The buffer is still full then, and the flush in progress takes them.
+    this.capturingIdentity = true
+    let identity: ChunkIdentity
+    try {
+      identity = this.snapshotIdentity()
+    } finally {
+      this.capturingIdentity = false
+    }
     if (this.discardOtherUser(false, identity)) {
       return
     }

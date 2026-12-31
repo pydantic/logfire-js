@@ -472,9 +472,10 @@ attributes are then still subject to `redactUrlPatterns`.
 rrweb resolves relative URLs in a stylesheet against the page address. Where a
 pattern in `redactUrlPatterns` matches, the recorder removes the credentials and
 the query that such a URL takes over from the page. A query of the URL's own, such
-as `?v=4`, stays, because the font or stylesheet can depend on it. A query that
-holds a `/` is always removed, because replay cannot tell where it comes from. `transformUrl`
-also runs on the stylesheet URLs that are kept.
+as `?v=4`, stays, because the font or stylesheet can depend on it. Replay removes
+a query when it cannot tell where it comes from: when it holds a `/`, or when the
+URL has the origin of the page and the page query starts with the same text.
+`transformUrl` also runs on the stylesheet URLs that are kept.
 
 Paths can also carry private values, such as reset tokens or email addresses.
 Use `transformUrl` to rewrite them. It runs after `redactUrlPatterns` on page

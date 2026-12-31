@@ -22,10 +22,13 @@ export function redactUrl(url: string, patterns: readonly RegExp[], baseUrl: str
   if (patterns.length === 0 && transformUrl === undefined) {
     return url
   }
-  // Embedded content is not an address, so only the patterns decide about it.
-  const isTooLong = url.length > MAX_URL_LENGTH && !/^\s*data:/iu.test(url)
-  const redacted = isTooLong ? withoutAddress(url) : matchesUrlPatterns(url, patterns) ? stripQueryAndFragment(url, baseUrl) : url
+  const redacted = isTooLong(url) ? withoutAddress(url) : matchesUrlPatterns(url, patterns) ? stripQueryAndFragment(url, baseUrl) : url
   return transformUrl === undefined ? redacted : applyUrlTransform(redacted, transformUrl)
+}
+
+// Embedded content is not an address, so no length limit applies to it.
+function isTooLong(url: string): boolean {
+  return url.length > MAX_URL_LENGTH && !/^\s*data:/iu.test(url)
 }
 
 /** Keeps the scheme of a URL whose other parts cannot be told apart. */
@@ -144,7 +147,7 @@ export function cleanStylesheetUrl(
   transformUrl: UrlTransform | undefined
 ): string {
   let cleaned = url
-  if (url.length > MAX_URL_LENGTH) {
+  if (isTooLong(url)) {
     cleaned = withoutAddress(url)
   } else if (/^\s*(?:[a-z][\d+.a-z-]*:)?[/\\]{2}/iu.test(url) && matchesUrlPatterns(url, patterns)) {
     try {

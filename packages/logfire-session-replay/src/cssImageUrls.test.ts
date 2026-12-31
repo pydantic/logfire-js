@@ -250,6 +250,11 @@ describe('rewriteCssUrls without a placeholder', () => {
     expect(clean('/* url(https://app.test/reset?token=marker&next=/a.png) */')).toBe('/**/')
   })
 
+  it('keeps embedded content of any length', () => {
+    const css = `@import url("data:text/css,${'a'.repeat(5_000)}");@font-face{src:url(data:font/woff2;base64,${'A'.repeat(5_000)})}`
+    expect(clean(css)).toBe(css)
+  })
+
   it('keeps URLs that hold nothing from the page', () => {
     const css =
       '/* note */@import url(https://fonts.test/css2?family=Inter:wght@400&display=swap);@font-face{src:url("a.eot?#iefix"),url(https://cdn.test/a.woff?v=4)}' +

@@ -367,6 +367,7 @@ export function startRecording(options: RecorderOptions): RecorderHandle {
   let checkpointTimer: ReturnType<typeof setTimeout> | undefined
   const scheduleCheckpoint = (timestamp: number): void => {
     if (
+      !recording ||
       checkpointInterval <= 0 ||
       checkpointTimer !== undefined ||
       lastSnapshotAt === undefined ||

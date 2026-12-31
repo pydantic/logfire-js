@@ -777,6 +777,32 @@ describe('ReplayTransport full mode', () => {
       }
     })
 
+    it('sends a full buffer once when reading the user records an event', async () => {
+      const { calls, fetchImpl } = recordingFetch()
+      const onError = vi.fn()
+      const transport: ReplayTransport = new ReplayTransport(
+        {
+          ...makeConfig(fetchImpl),
+          getUser: () => {
+            transport.add(click)
+            return { id: 'user-a' }
+          },
+          maxBufferBytes: 1,
+          onError,
+        },
+        'sess-recording-callback',
+        'full',
+        null,
+        immediateCompression()
+      )
+      transport.add(fullSnapshot)
+      await transport.flush()
+      expect(onError).not.toHaveBeenCalled()
+      const events = calls.flatMap((call) => decodeBody(call.init.body).events)
+      expect(events.filter((event) => event.type === fullSnapshot.type)).toEqual([fullSnapshot])
+      transport.discard()
+    })
+
     it('takes no user snapshot that is due after another snapshot arrived', async () => {
       vi.useFakeTimers()
       try {

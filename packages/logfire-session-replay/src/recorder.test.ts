@@ -670,6 +670,20 @@ describe('startRecording', () => {
     expect('checkoutEveryNms' in lastOptions()).toBe(false)
   })
 
+  it('schedules no checkpoint for an event that arrives after the stop', () => {
+    vi.useFakeTimers()
+    try {
+      const recorder = startRecordingForTest({ checkoutEveryNms: 1_000, emit: () => {} })
+      const { emit } = lastOptions()
+      emit?.({ data: { initialOffset: { left: 0, top: 0 }, node: { childNodes: [], id: 1, type: 0 } }, timestamp: 0, type: 2 })
+      recorder.stop()
+      emit?.({ data: { id: 1, source: 2, type: 2, x: 0, y: 0 }, timestamp: 5_000, type: 3 })
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('requires maskAllText false before applying a selective text selector', () => {
     startRecordingForTest({ emit: () => {}, maskAllText: true, maskTextSelector: '.secret' })
     expect(lastOptions().maskTextSelector).toBe('*')
