@@ -3,7 +3,7 @@ import type { FlexibleSchema } from 'ai'
 import { MontyError } from '@pydantic/monty'
 import { asSchema } from 'ai'
 
-import { cutMiddle, MAX_DEPTH } from './values'
+import { byteLength, cutMiddle, isSensitive, MAX_DEPTH } from './values'
 
 // A schema error lists every failing element, so small arguments can produce megabytes of text (zod before 4.6.6
 // validates each element of an oversized array, GHSA-mrhx-c7xc-m3w5). The model needs only the start of it.
@@ -124,37 +124,76 @@ export function validationMessage(error: unknown): string {
 }
 
 /**
- * A copy of a thrown value that is safe to keep on the host and send to the sandbox. Monty keeps the error of a call
- * that the code never awaits, and an error can hold a whole response in its message, stack, cause or a property. The
- * copy has what the sandbox and the span read, each text cut to about `maxBytes`.
+ * What the sandbox gets for a thrown value: its Python type and its message, cut to about `maxBytes`. Monty keeps the
+ * error of a call that the code never awaits, and the original can hold a whole response in its message or a property.
  */
-export function boundedError(error: unknown, maxBytes: number, causes: number = MAX_CAUSES): Error {
-  const message = cutMiddle(detached(errorText(error, maxBytes + 1)), maxBytes)
+export function sandboxError(error: unknown, maxBytes: number): Error {
+  const bounded = new Error(cutMiddle(detached(errorText(error, maxBytes + 1)), maxBytes))
+  const name = errorName(error)
+  if (name !== undefined) {
+    bounded.name = name
+  }
+  return bounded
+}
+
+// Monty raises the Python exception that the name names; for an error from another sandbox, the original one.
+function errorName(error: unknown): string | undefined {
+  try {
+    const name: unknown = error instanceof MontyError ? error.exception.typeName : error instanceof Error ? error.name : undefined
+    return typeof name === 'string' ? detached(name.slice(0, LABEL_CHARS)) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** `text` for a trace. The exporter cannot judge a text by what a cut leaves of it, so a sensitive one is left out. */
+function traceText(text: string, maxBytes: number): string {
+  if (byteLength(text) <= maxBytes) {
+    return detached(text)
+  }
+  return isSensitive(text) ? `<scrubbed, ${String(text.length)} chars>` : cutMiddle(text, maxBytes)
+}
+
+/** What a span records of a thrown value, each text cut to about `maxBytes`. */
+export function traceError(error: unknown, maxBytes: number, causes: number = MAX_CAUSES): Error {
+  const text = errorText(error, maxBytes + 1)
+  // Only the start of a list or of schema issues is written, so what the rest contains is unknown.
+  const partial = byteLength(text) > maxBytes && !isWhole(error)
+  const message = partial ? `<more than ${String(maxBytes)} bytes, not recorded>` : traceText(text, maxBytes)
   const bounded = new Error(message)
   if (!(error instanceof Error)) {
     return bounded
   }
+  bounded.name = errorName(error) ?? 'Error'
   try {
-    const { name, code, cause } = error as { name: unknown; code?: unknown; cause?: unknown }
-    // Monty raises the Python exception that the name names; for an error from another sandbox, the original one.
-    const type = error instanceof MontyError ? error.exception.typeName : name
-    if (typeof type === 'string') {
-      bounded.name = detached(type.slice(0, LABEL_CHARS))
+    const stack = stackOf(error, message)
+    if (typeof stack === 'string') {
+      bounded.stack = traceText(stack, maxBytes)
     }
+    const { code, cause } = error as { code?: unknown; cause?: unknown }
     if (typeof code === 'string' || typeof code === 'number') {
       Object.assign(bounded, { code: typeof code === 'string' ? detached(code.slice(0, LABEL_CHARS)) : code })
     }
-    if (cause !== undefined && causes > 0) {
-      bounded.cause = cause instanceof Error ? boundedError(cause, maxBytes, causes - 1) : cutCopy(cause, { left: maxBytes })
-    }
-    const stack = stackOf(error, message)
-    if (typeof stack === 'string') {
-      bounded.stack = cutMiddle(detached(stack), maxBytes)
+    if (cause instanceof Error) {
+      bounded.cause = causes > 0 ? traceError(cause, maxBytes, causes - 1) : undefined
+    } else if (cause !== undefined) {
+      const room = { left: maxBytes }
+      const copy = cutCopy(cause, room)
+      bounded.cause = room.left > 0 ? copy : `<more than ${String(maxBytes)} bytes, not recorded>`
     }
   } catch {
-    // A getter that throws hides only its own detail.
+    // A getter that throws hides only the details that come after it.
   }
   return bounded
+}
+
+/** Whether `errorText` gives the whole message of `error`, however long it is. */
+function isWhole(error: unknown): boolean {
+  try {
+    return error instanceof Error ? unwrittenIssues(error) === undefined && typeof error.message === 'string' : !Array.isArray(error)
+  } catch {
+    return true
+  }
 }
 
 interface StandardSchema {

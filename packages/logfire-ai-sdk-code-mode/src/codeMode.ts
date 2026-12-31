@@ -25,7 +25,7 @@ import type { CodeModeLimits, ResolvedLimits } from './limits'
 import type { StartedCall } from './values'
 
 import { decideApproval } from './approval'
-import { boundedError, validate, validationMessage } from './errors'
+import { sandboxError, traceError, validate, validationMessage } from './errors'
 import { resolveLimits } from './limits'
 import { pyIsBuiltin } from './python'
 import { CODE_DESCRIPTION, osRestriction, RESTART_DESCRIPTION, RUN_CODE_TOOL_NAME, runCodeDescription } from './prompt'
@@ -915,7 +915,7 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
             return await this.callTool(toolName, pythonName, args, snippet, toolOptions)
           } catch (error) {
             // Every error leaves through here, also one that a schema or an onToolError function throws.
-            throw boundedError(error, this.errorBytes)
+            throw sandboxError(error, this.errorBytes)
           }
         }
         return [pythonName, call]
@@ -1015,6 +1015,7 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
       }
     }
     const call: { running?: Promise<unknown> } = {}
+    let failure: { error: unknown } | undefined
     snippet.calls.push(record)
     try {
       return await logfire.span(
@@ -1033,10 +1034,8 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
           } catch (error) {
             record.status = 'failed'
             // Inside the span callback, so the span records the replacement and never the original message.
-            throw boundedError(
-              snippet.stopped === undefined ? this.replaceToolError(error, { toolName, toolCallId, input }) : error,
-              this.errorBytes
-            )
+            failure = { error: snippet.stopped === undefined ? this.replaceToolError(error, { toolName, toolCallId, input }) : error }
+            throw traceError(failure.error, this.errorBytes)
           }
           // The tool returned, so a value that has no JSON form is reported as such and not as a tool error.
           record.status = 'returned'
@@ -1070,6 +1069,9 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
           return result
         }
       )
+    } catch (error) {
+      // The span's copy can leave out text that the sandbox may see.
+      throw failure === undefined ? error : failure.error
     } finally {
       if (call.running === undefined) {
         releaseOnce()
@@ -1102,7 +1104,7 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
   // With `toolApproval`, an error in the policy ends the run and only the developer sees it. Its text can describe the
   // policy's own systems, so sandbox code learns only that the call was denied, and the trace keeps the cause.
   private approvalFailed(error: unknown, toolName: string, toolCallId: string): ApprovalDecision {
-    logfire.reportError('run_code approval failed for {tool_name}', boundedError(error, this.errorBytes), {
+    logfire.reportError('run_code approval failed for {tool_name}', traceError(error, this.errorBytes), {
       tool_name: toolName,
       tool_call_id: toolCallId,
     })

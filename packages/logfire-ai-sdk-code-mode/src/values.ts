@@ -1,3 +1,5 @@
+import { logfireApiConfig } from 'logfire'
+
 import { pyRepr } from './python'
 
 /** A value whose JSON would pass the byte budget it was converted under. */
@@ -285,9 +287,32 @@ function elided(count: number, shown: number, unit: string): string {
   return count > shown ? ` ... (${String(count)} ${unit} total)` : ''
 }
 
+/**
+ * Whether the scrubber would redact a text. Ask before cutting a text that a trace exports: the exporter sees only the
+ * part that is left, which may not include the word that makes the text sensitive.
+ */
+export function isSensitive(text: string): boolean {
+  // The label keeps the text from being valid JSON, which the scrubber would parse and write again.
+  const labelled = `text: ${text}`
+  try {
+    return logfireApiConfig.scrubber.scrubValue(['cut_text'], labelled)[0] !== labelled
+  } catch {
+    // The application's scrubbing callback failed, and the tool may already have run.
+    return true
+  }
+}
+
+function isScrubbedPreview(text: string): boolean {
+  return text.length > PREVIEW_CHARS && isSensitive(text)
+}
+
 /** pydantic-ai's `_preview`: a value for an error message, cut before it is rendered. */
 export function preview(value: unknown, nested = false): string {
   if (typeof value === 'string') {
+    if (isScrubbedPreview(value)) {
+      // Not the scrubber's own marker: that repeats the matched word, so the exporter would redact the whole error.
+      return `<scrubbed, ${String(value.length)} chars>`
+    }
     return pyRepr(value.slice(0, PREVIEW_CHARS)) + elided(value.length, PREVIEW_CHARS, 'chars')
   }
   if (Array.isArray(value)) {
@@ -302,7 +327,9 @@ export function preview(value: unknown, nested = false): string {
     if (nested) {
       return `{${String(entries.length)} items}`
     }
-    const shown = entries.slice(0, PREVIEW_ITEMS).map(([key, item]) => `${preview(key, true)}: ${preview(item, true)}`)
+    const shown = entries
+      .slice(0, PREVIEW_ITEMS)
+      .map(([key, item]) => `${preview(key, true)}: ${isScrubbedPreview(key) ? '<scrubbed>' : preview(item, true)}`)
     return `{${shown.join(', ')}}` + elided(entries.length, PREVIEW_ITEMS, 'items')
   }
   return value === undefined || value === null || typeof value === 'boolean' || typeof value === 'number' ? pyRepr(value) : '<object>'

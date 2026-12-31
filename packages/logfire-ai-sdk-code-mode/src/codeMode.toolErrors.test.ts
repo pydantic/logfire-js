@@ -5,6 +5,7 @@ import { context, trace } from '@opentelemetry/api'
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { Monty } from '@pydantic/monty'
 import { jsonSchema, tool } from 'ai'
+import { LogfireAttributeScrubber } from 'logfire'
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 import { z } from 'zod'
 
@@ -146,6 +147,28 @@ describe('tool errors', () => {
     ])
     expect(spans.getFinishedSpans()).toHaveLength(1)
     expect(exportedSpans().length).toBeLessThan(10_000)
+  })
+
+  test.each<[string, (text: string) => unknown]>([
+    ['a message', (text) => new Error(text)],
+    ['a cause', (text) => new Error('outer', { cause: new Error(text) })],
+    ['a cause that is not an error', (text) => new Error('outer', { cause: { text } })],
+    ['a list of messages', (text) => Object.assign(new Error(), { message: [text] })],
+    ['a schema error', (text) => new IssuesError([{ message: text }])],
+  ])('leave the span out of what scrubbing would redact when whole: %s', async (_label, create) => {
+    // The cut keeps the start and the end, and drops the word that makes the text sensitive.
+    const text = `hunter2 ${'x'.repeat(3000)} password ${'x'.repeat(3000)} hunter2`
+    await using code = codeMode({
+      tools: { login: throwing(() => create(text)) },
+      sandboxes: pool,
+      typeCheck: 'off',
+      limits: { outputBytes: 1000 },
+    })
+    await runCode(code, { code: `${caught('login()')}\nlen(r)` })
+    const [span] = spans.getFinishedSpans()
+    const scrubbed = new LogfireAttributeScrubber().scrubValue([], [span?.attributes, span?.events, span?.status.message])[0]
+    expect(span?.events).toHaveLength(1)
+    expect(JSON.stringify(scrubbed)).not.toContain('hunter2')
   })
 
   test('are cut when onToolError or its own failure supplies them', async () => {
