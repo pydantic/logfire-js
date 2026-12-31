@@ -317,3 +317,31 @@ it('ends an angle-bracketed URL where another tag follows', () => {
     'See <https://api.test/x><done> text'
   )
 })
+
+it('matches a policy for one exact URL wherever the coarse rule finds that URL', () => {
+  const target = 'https://private.test/a?code=fixture'
+  const policy = /^https:\/\/private\.test\/a\?code=fixture$/u
+  const filler = fc
+    .array(
+      fc.constantFrom(' ', ' ', 'one', '"', "'", '`', '<', '>', '(', ')', ',', '=', '&', '[', ']', '/b?x=', 'https://public.test/?filter='),
+      {
+        maxLength: 6,
+      }
+    )
+    .map((parts) => parts.join(''))
+  fc.assert(
+    fc.property(filler, filler, (before, after) => {
+      const text = before + target + after
+      fc.pre(!coarseRedact(text, policy).includes('fixture'))
+      expect(
+        replaceUrlsInText(
+          text,
+          (url) => url.split(/[?#]/u, 1)[0] ?? '',
+          false,
+          (url) => policy.test(url)
+        )
+      ).not.toContain('fixture')
+    }),
+    { numRuns: 5000, examples: [['https://public.test/?filter="one ', '"']] }
+  )
+})

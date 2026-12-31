@@ -232,8 +232,20 @@ function selected(url: string, data: boolean, matches: (url: string) => boolean)
   if (data) {
     return false
   }
-  const parts = url.split(/\s/u, 1)[0]?.split(EMBEDDED_URL_BOUNDARY) ?? []
-  return parts.length > 1 && parts.some(matches)
+  const word = url.split(/\s/u, 1)[0] ?? ''
+  // A wrapper from the enclosing text can end up in the query. A policy for an exact URL
+  // must also match without it, and then the whole candidate is redacted.
+  const plain = withoutClosers(word.split(/["<>\x60]/u, 1)[0] ?? '')
+  return [plain, ...word.split(EMBEDDED_URL_BOUNDARY), ...plain.split(EMBEDDED_URL_BOUNDARY)].some((part) => part !== '' && matches(part))
+}
+
+// Scan backwards so that a long run of closing punctuation takes linear time.
+function withoutClosers(url: string): string {
+  let end = url.length
+  while (end > 0 && (url[end - 1] === ')' || url[end - 1] === "'")) {
+    end--
+  }
+  return url.slice(0, end)
 }
 
 /** The caller decides which URLs to redact and how to represent them. Only frames keep line and column numbers. */
