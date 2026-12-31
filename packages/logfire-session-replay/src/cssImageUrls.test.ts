@@ -176,6 +176,11 @@ describe('maskCssImageUrls', () => {
   it('masks URL strings with spaces, relative paths, and escaped names in custom properties', () => {
     expect(mask('.a{--avatar:"/files/my photo.png?sig=1"}')).toBe('.a{--avatar:"MASKED"}')
     expect(mask('.a{--avatar:"uploads/7f3a"}')).toBe('.a{--avatar:""}')
+    expect(mask('.a{--avatar:"avatar?7f3a";background:image-set(var(--avatar) 1x)}')).toBe(
+      '.a{--avatar:"";background:image-set(var(--avatar) 1x)}'
+    )
+    expect(mask('.a{--avatar:"?7f3a"}')).toBe('.a{--avatar:""}')
+    expect(mask('.a{--label:"Ready? Go";--end:"Ready?"}')).toBe('.a{--label:"Ready? Go";--end:"Ready?"}')
     expect(mask('.a{\\--avatar:"/a.png?sig=1"}')).toBe('.a{\\--avatar:"MASKED"}')
     expect(mask('@property --a{syntax:"*";initial-value:"uploads/7f3a"}')).toBe('@property --a{syntax:"*";initial-value:""}')
     expect(mask('.a{--a:https://cdn.test/a;--b:photos/a.png;--c:https\\:\\/\\/cdn.test\\/a;margin:0}')).toBe(
