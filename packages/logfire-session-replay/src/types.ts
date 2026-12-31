@@ -138,7 +138,8 @@ export interface SessionReplayConfig {
   getSessionId?: () => string | undefined
   /**
    * Returns low-cardinality, non-PII dimensions to snapshot once per replay
-   * session. Invalid or oversized entries are omitted.
+   * session. Invalid or oversized entries are omitted. String values are
+   * scrubbed, and URLs in them are redacted.
    */
   getSessionAttributes?: () => SessionAttributesInput
 
@@ -163,9 +164,9 @@ export interface SessionReplayConfig {
   /**
    * Replace image sources with a gray placeholder before upload, so playback loads no recorded
    * image. Covers `img` and `input type="image"` sources, `srcset`, `<picture>` sources, SVG
-   * `<image>` links, video posters, `background` attributes, image preload links, inline styles
-   * that could reference a URL, and image URLs in readable stylesheets. Stylesheets keep
-   * `@font-face` sources, `@import` and `@namespace` URLs, and `data:` URLs. Video and audio
+   * `<image>` links, video posters, `background` attributes, links that can load an image, inline
+   * styles that could reference a URL, and image URLs in readable stylesheets. Stylesheets keep
+   * `@font-face` sources, `@import` and `@namespace` URLs, and embedded images and fonts. Video and audio
    * sources, `<object>`, and `<embed>` are not covered. Defaults to the value of `maskAllText`.
    */
   maskAllImages?: boolean
@@ -188,7 +189,8 @@ export interface SessionReplayConfig {
    * Returns the current user, snapshotted for every chunk as `meta.user`. Only
    * a non-empty `id`, `name` and `email` are kept; name and email are optional
    * personal data. Without `getDistinctId`, the same snapshot's `id` becomes
-   * `meta.distinctId`.
+   * `meta.distinctId`. Also called about once a second: when one known user replaces another,
+   * events that were not sent yet are dropped.
    */
   getUser?: () => ReplayUser | undefined
 
@@ -202,7 +204,7 @@ export interface SessionReplayConfig {
    */
   captureGlobalErrors?: boolean
   ignoreUrlPatterns?: RegExp[]
-  /** Scrubber for error and console text. Defaults to Logfire's standard sensitive-data patterns. */
+  /** Scrubber for error and console text and session attributes. Defaults to Logfire's standard sensitive-data patterns. */
   scrubber?: Required<Pick<BaseScrubber, 'scrubText'>>
   redactUrlPatterns?: RegExp[]
   /**
@@ -213,6 +215,7 @@ export interface SessionReplayConfig {
    */
   transformUrl?: (url: string) => string
 
+  /** Receives upload errors, and each distinct other error at most once a minute. */
   onError?: (error: unknown) => void
   fetchImpl?: typeof fetch
   now?: () => number

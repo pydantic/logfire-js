@@ -364,6 +364,7 @@ describe('stylesheet image masking', () => {
     const parent = document.createElement(parentTag)
     const text = document.createTextNode('')
     parent.append(text)
+    document.body.append(parent)
     mirrorNodes.set(id, text)
   }
 
@@ -645,17 +646,16 @@ describe('startRecording', () => {
     expect(hooks?.viewportResize).toBe(hooks?.input)
   })
 
-  it('omits optional selectors and checkoutEveryNms when unset', () => {
-    startRecordingForTest({ emit: () => {}, maskAllInputs: false, checkoutEveryNms: 0 })
+  it('omits optional selectors when unset', () => {
+    startRecordingForTest({ emit: () => {}, maskAllInputs: false })
     const options = lastOptions()
     expect(options.maskAllInputs).toBe(false)
     expect('maskInputOptions' in options).toBe(false)
     expect('maskTextSelector' in options).toBe(false)
     expect('blockSelector' in options).toBe(false)
-    expect('checkoutEveryNms' in options).toBe(false)
   })
 
-  it('passes optional selectors and checkoutEveryNms when set', () => {
+  it('passes optional selectors when set and keeps periodic checkpoints out of rrweb', () => {
     startRecordingForTest({
       emit: () => {},
       maskAllInputs: false,
@@ -666,8 +666,22 @@ describe('startRecording', () => {
     expect(lastOptions()).toMatchObject({
       maskTextSelector: '.secret',
       blockSelector: '.blocked',
-      checkoutEveryNms: 120_000,
     })
+    expect('checkoutEveryNms' in lastOptions()).toBe(false)
+  })
+
+  it('schedules no checkpoint for an event that arrives after the stop', () => {
+    vi.useFakeTimers()
+    try {
+      const recorder = startRecordingForTest({ checkoutEveryNms: 1_000, emit: () => {} })
+      const { emit } = lastOptions()
+      emit?.({ data: { initialOffset: { left: 0, top: 0 }, node: { childNodes: [], id: 1, type: 0 } }, timestamp: 0, type: 2 })
+      recorder.stop()
+      emit?.({ data: { id: 1, source: 2, type: 2, x: 0, y: 0 }, timestamp: 5_000, type: 3 })
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('requires maskAllText false before applying a selective text selector', () => {
@@ -1149,8 +1163,11 @@ describe('startRecording', () => {
     expect(emitted[0]).toEqual(error)
   })
 
-  it('forwards custom events through rrweb statics', () => {
+  it('forwards custom events through rrweb statics once rrweb has recorded the page', () => {
     const handle = startRecordingForTest({ emit: () => {}, maskAllInputs: true })
+    handle.addCustomEvent('logfire.console', { message: 'early' })
+    expect(record.addCustomEvent).not.toHaveBeenCalled()
+    emitFromRrweb({ type: EventType.FullSnapshot, data: { node: {} }, timestamp: 1 })
     handle.addCustomEvent('logfire.error', { message: 'x' })
     expect(record.addCustomEvent).toHaveBeenCalledWith('logfire.error', { message: 'x' })
   })

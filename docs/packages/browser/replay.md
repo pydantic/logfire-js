@@ -128,16 +128,17 @@ Use `blockSelector` to exclude sensitive sections.
 Images follow text masking: with the default `maskAllText: true`, replay also
 masks images (`maskAllImages` defaults to the value of `maskAllText`). Before
 upload, it replaces the sources of `img` elements, `input type="image"`, SVG
-`<image>` (`href` and `xlink:href`), and image preload links with a gray
-placeholder, and empties `srcset` (which covers `<picture>` sources), video
+`<image>` (`href` and `xlink:href`), and links that can load an image, such as
+icons, prefetch links, and image preload links, with a gray placeholder, and empties `srcset` (which covers `<picture>` sources), video
 `poster`, and `background` attributes. This applies to the full snapshot and to
 later DOM changes. A masked image has the natural size of the image it
 replaces, including one that loads after it was recorded, so playback lays it
 out as the page did, and later size changes still apply. Inline styles that could reference a URL,
 such as a CSS background, are removed whole, even with `redactUrlPatterns: []`.
 In stylesheets, each image URL is replaced with the placeholder and the rest of
-the rule is kept. Stylesheets keep `@font-face` sources, `@import` and
-`@namespace` URLs, and `data:` URLs. A cross-origin stylesheet that the page
+the rule is kept. Other strings that look like a URL, and comments, are emptied.
+Stylesheets keep `@font-face` sources, `@import` and `@namespace` URLs, and
+`data:` images and fonts. A cross-origin stylesheet that the page
 cannot read is recorded as a link, so playback loads it with its image URLs.
 Video and audio sources, `<object>`, and `<embed>` are not covered, so their
 URLs are recorded and load in playback; use `blockSelector` for them. Set `maskAllImages: false` to record image URLs while text stays
@@ -230,6 +231,13 @@ returned object are not sent, and the user is never written to rrweb events or
 returns no user, or throws, and later chunks follow login, logout, and user
 switches.
 
+When the user changes from one known user to another, replay drops the buffered
+events and takes a new full snapshot. Chunks that wait for a retry are dropped too
+if `headers` or `token` is a function. If you configure `getDistinctId` and no
+`getUser`, every change of the ID counts as a change of user. To keep the last events of a user who
+signs out, call `await cleanup.sessionReplay?.flush()` before you change the user
+or the credentials.
+
 When `sessionReplay.getDistinctId` is not configured, replay uses the same
 snapshot's `id` as `meta.distinctId`, so replay rows and span `user.id` agree.
 An explicit `getDistinctId` remains authoritative, and `distinctId` and
@@ -272,6 +280,9 @@ recording id, stay in `sessionStorage` and `localStorage`; they hold no recorded
 content. A stopped replay does not restart in that page, so a later consent
 takes effect on the next page load, or after `await cleanup()` and a new
 `configureFrontend()` call.
+
+If the user goes back to an earlier page of the tab, that page does not resume
+its recording either. Other open tabs keep recording until you stop them.
 
 Upgrade `@pydantic/logfire-browser` and `@pydantic/logfire-session-replay`
 together. An older browser SDK ignores `autoStart: false` and records at once,

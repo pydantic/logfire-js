@@ -20,6 +20,9 @@ const BACKOFF_MAX_MS = 8_000
 const MAX_QUEUED_BYTES = 2_000_000
 // A persistently failing endpoint would otherwise trigger a DOM snapshot on every flush.
 const RESYNC_MIN_INTERVAL_MS = 60_000
+// Short, so little of the next user's recording is lost, but an unstable user id does not snapshot
+// the page on every check.
+const USER_CHANGE_SNAPSHOT_INTERVAL_MS = 5_000
 const MAX_KEEPALIVE_RESERVED_BYTES = 48_000
 const MAX_KEEPALIVE_RAW_BYTES = 1_000_000
 // Events compress unevenly, so a prefix sized from the batch's average ratio can still overshoot.
@@ -38,6 +41,8 @@ interface ChunkIdentity {
 
 interface PreparedUpload {
   body: Uint8Array
+  // Whose events these are. After a sign-out, the envelope no longer names that user.
+  owner: string | undefined
   requestKeepalive: boolean
   reservedBytes: number
   seq: number
@@ -56,6 +61,7 @@ interface QueuedUpload {
   events: RrwebEvent[] | undefined
   hasFullSnapshot: boolean
   identity: ChunkIdentity
+  owner: string | undefined
   reachedFetch: boolean
   attempting: boolean
   background: boolean
@@ -104,6 +110,13 @@ export interface SequenceRecordBinding {
 
 const DEFAULT_COMPRESSION: Compression = { gzip: gzipNative, gzipSync }
 
+interface FlushOptions {
+  keepalive?: boolean
+  background?: boolean
+  /** Set by a stop, after which no other flush can send the events. */
+  final?: boolean
+}
+
 export class ReplayTransport {
   private buffer: RrwebEvent[] = []
   private bufferHasFullSnapshot = false
@@ -121,6 +134,11 @@ export class ReplayTransport {
   private firstObservedTimestamp: number | undefined
   private lastObservedTimestamp: number | undefined
   private refreshingMinimumSnapshot = false
+  private minimumRefreshFailedAt: number | undefined
+  // The known user whose page the recording holds, as an opaque key, whether its events are buffered or sent.
+  private owner: string | undefined
+  private readingUser = false
+  private capturingIdentity: 'flush' | 'final' | undefined
   private mode: 'full' | 'buffer'
   private readonly queue: QueuedUpload[] = []
   private retainedBytes = 0
@@ -129,6 +147,7 @@ export class ReplayTransport {
   private draining = false
   private readonly pagehideUploads = new Set<QueuedUpload>()
   private readonly lifecycleFlights = new Set<Promise<void>>()
+  private readonly flushWaiters = new Set<() => void>()
   private closed = false
   private shuttingDown = false
   private wakeRetry: (() => void) | undefined
@@ -137,6 +156,9 @@ export class ReplayTransport {
   private resyncPending = false
   private resyncTimer: ReturnType<typeof setTimeout> | undefined
   private lastResyncAt: number | undefined
+  private userSnapshotTimer: ReturnType<typeof setTimeout> | undefined
+  private lastUserSnapshotAt: number | undefined
+  private lastImmediateSnapshotAt: number | undefined
   private reservedKeepaliveBytes = 0
   private asyncCompressionAvailable = true
   private readonly config: ResolvedSessionReplayConfig
@@ -198,6 +220,9 @@ export class ReplayTransport {
       this.lastUserActivityAt = this.config.now()
     }
     const eventBytes = estimateBytes(event)
+    if (this.startsBuffer(event)) {
+      this.readOwnerFor(event)
+    }
     if (this.resyncPending) {
       this.addDuringResync(event, eventBytes)
       return
@@ -229,7 +254,11 @@ export class ReplayTransport {
         this.bufferHasFullSnapshot = true
         this.pendingBytes = eventBytes + (retainedMeta === undefined ? 0 : estimateBytes(retainedMeta))
         this.heldBufferIncomplete = false
+        this.bindingBufferIncomplete = false
         this.minimumBufferIncomplete = false
+        // This snapshot already restarts the recording, and another would replace what follows it.
+        clearTimeout(this.userSnapshotTimer)
+        this.userSnapshotTimer = undefined
         if (enforcingMinimum) {
           if (this.mode === 'full') {
             this.firstObservedTimestamp = retainedMeta?.timestamp ?? event.timestamp
@@ -264,6 +293,14 @@ export class ReplayTransport {
     // A checkpoint starts a fresh chunk with its Meta and FullSnapshot pair.
     if (event.type === EventType.Meta && this.mode === 'full' && this.buffer.length > 0) {
       this.flushAndReport()
+      if (this.buffer.length === 0) {
+        this.readOwnerFor(event)
+        // eslint-disable-next-line typescript/no-unnecessary-condition -- reading the user can restart the recording.
+        if (this.resyncPending) {
+          this.addDuringResync(event, eventBytes)
+          return
+        }
+      }
     }
     this.buffer.push(event)
     this.pendingBytes += eventBytes
@@ -277,6 +314,32 @@ export class ReplayTransport {
     } else {
       this.scheduleFlush()
     }
+  }
+
+  private readOwnerFor(event: RrwebEvent): void {
+    // The callback that reads the user can record events, and the read in progress decides about them.
+    if (this.readingUser) {
+      return
+    }
+    const { identity } = this.readUser()
+    // A snapshot depends on nothing recorded before it, so it can also start an anonymous recording.
+    if (isAnchor(event) && (this.buffer.length === 0 || !this.isStreaming())) {
+      this.owner = this.ownerOf(identity)
+    }
+  }
+
+  /** Whether add() keeps none of the events it already holds once it takes this one. */
+  private startsBuffer(event: RrwebEvent): boolean {
+    if (this.resyncPending) {
+      return isAnchor(event)
+    }
+    if (this.refreshingMinimumSnapshot) {
+      return false
+    }
+    if (!this.isStreaming()) {
+      return isAnchor(event)
+    }
+    return this.buffer.length === 0
   }
 
   // After a lost chunk, incremental events would apply to DOM state the server
@@ -294,6 +357,8 @@ export class ReplayTransport {
     this.buffer = meta === undefined ? [event] : [meta, event]
     this.pendingBytes = eventBytes + (meta === undefined ? 0 : estimateBytes(meta))
     this.resyncPending = false
+    this.bufferHasFullSnapshot = true
+    this.bindingBufferIncomplete = false
     this.clearResyncTimer()
     if (this.pendingBytes >= this.config.maxBufferBytes) {
       this.flushAndReport()
@@ -307,6 +372,8 @@ export class ReplayTransport {
       if (!this.bufferHasFullSnapshot) {
         this.buffer = []
         this.pendingBytes = 0
+        // Until the minimum duration, add() waits for a snapshot by itself.
+        this.resyncPending ||= this.minimumDurationSatisfied && this.userSnapshotTimer !== undefined
       }
       this.mode = 'full'
       this.start()
@@ -314,12 +381,13 @@ export class ReplayTransport {
     return this.flush()
   }
 
-  async flush(options: { keepalive?: boolean; background?: boolean } = {}): Promise<void> {
+  async flush(options: FlushOptions = {}): Promise<void> {
     if (this.closed) {
       return
     }
     if (options.keepalive !== true) {
-      await this.flushInternal(options)
+      const earlier = this.queue.map(async (upload) => upload.done)
+      await this.waitForUploads([this.flushInternal(options), ...earlier])
       return
     }
     // Hidden-tab work may still be queued behind a slow request. Give its
@@ -342,14 +410,49 @@ export class ReplayTransport {
     await Promise.all([this.flushInternal(options), finalAttempts])
   }
 
-  private async flushInternal(options: { keepalive?: boolean; background?: boolean } = {}): Promise<void> {
-    if (this.closed || this.mode === 'buffer' || this.held || this.awaitingBinding || this.buffer.length === 0) {
+  /** Bounded, because each upload has its own retry budget and a queue can hold several. */
+  private async waitForUploads(uploads: Promise<void>[]): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      const finish = (): void => {
+        clearTimeout(timer)
+        this.flushWaiters.delete(finish)
+        resolve()
+      }
+      const timer = setTimeout(finish, RETRY_BUDGET_MS)
+      this.flushWaiters.add(finish)
+      Promise.all(uploads).then(finish, (error: unknown) => {
+        finish()
+        reject(error instanceof Error ? error : new Error(String(error)))
+      })
+    })
+  }
+
+  private async flushInternal(options: FlushOptions = {}): Promise<void> {
+    const outerCapture = this.capturingIdentity
+    // A stop closes the transport before the flush in progress goes on, so it cannot leave the events to it.
+    const isNested = outerCapture === 'final' || (outerCapture === 'flush' && options.final !== true)
+    if (this.closed || isNested || this.mode === 'buffer' || this.held || this.awaitingBinding || this.buffer.length === 0) {
       return
     }
     if (!this.minimumDurationReached()) {
       return
     }
     this.clearScheduledFlush()
+    // Queued uploads can wait behind earlier ones, so identity is captured with
+    // the events it describes rather than when the upload is finally sent.
+    // The callbacks can record events. The buffer is still full then, and the flush in progress takes them.
+    this.capturingIdentity = options.final === true ? 'final' : 'flush'
+    let identity: ChunkIdentity
+    try {
+      ;({ identity } = this.readUser())
+    } finally {
+      this.capturingIdentity = outerCapture
+    }
+    // The callbacks can also stop or discard the recording, and another user empties the buffer.
+    // eslint-disable-next-line typescript/no-unnecessary-condition -- the callbacks can change it since the check above.
+    if (this.closed || this.buffer.length === 0) {
+      return
+    }
     // Overflow mutations were dropped to keep the pre-minimum buffer bounded.
     // A new snapshot restores a valid rrweb state chain before the buffer ships.
     if (this.minimumBufferIncomplete && !this.refreshMinimumBuffer()) {
@@ -364,9 +467,6 @@ export class ReplayTransport {
     this.minimumBufferIncomplete = false
     this.pendingBytes = 0
     const sessionId = this.sessionId
-    // Queued uploads can wait behind earlier ones, so identity is captured with
-    // the events it describes rather than when the upload is finally sent.
-    const identity = this.snapshotIdentity()
 
     if (options.keepalive === true) {
       // A pagehide keepalive must start before the browser freezes the
@@ -380,7 +480,7 @@ export class ReplayTransport {
       if (seq === undefined) {
         return
       }
-      await this.trackLifecycle(this.deliverLifecycle(eventChunks, seq, sessionId, identity))
+      await this.trackLifecycle(this.deliverLifecycle(eventChunks, seq, sessionId, identity, this.owner))
       return
     }
 
@@ -407,6 +507,8 @@ export class ReplayTransport {
   async shutdown(options: { keepalive?: boolean } = {}): Promise<void> {
     this.started = false
     this.clearScheduledFlush()
+    // This is the last chance to upload, so it does not wait after a failed snapshot.
+    this.minimumRefreshFailedAt = undefined
     // A transport that is still awaiting its binding reserved no sequence, so it owes nothing.
     if (this.held || this.awaitingBinding || !this.minimumDurationReached()) {
       this.discard()
@@ -414,7 +516,7 @@ export class ReplayTransport {
       return
     }
     if (options.keepalive === true) {
-      await this.flush(options)
+      await this.flush({ ...options, final: true })
       this.closed = true
       this.clearResyncTimer()
       await this.settleWithinDeadline([])
@@ -422,7 +524,7 @@ export class ReplayTransport {
     }
     // Admission runs synchronously, so the caller may stop the recorder right
     // after this call without losing the buffered tail.
-    const finalFlush = this.flushInternal()
+    const finalFlush = this.flushInternal({ final: true })
     this.closed = true
     this.shuttingDown = true
     this.clearResyncTimer()
@@ -554,7 +656,130 @@ export class ReplayTransport {
     }
   }
 
+  /**
+   * Check for a change of user now. Returns whether one restarted the recording. `snapshotNow` is for
+   * an event that must not wait for the snapshot.
+   */
+  discardOtherUser(snapshotNow = false): boolean {
+    // The callback that reads the user can report an error, which asks for the user again.
+    if (this.closed || this.readingUser) {
+      return false
+    }
+    // An id that differs on every read must not make each error snapshot the page.
+    const now = this.config.now()
+    const takeNow =
+      snapshotNow && (this.lastImmediateSnapshotAt === undefined || now - this.lastImmediateSnapshotAt >= USER_CHANGE_SNAPSHOT_INTERVAL_MS)
+    const restarted = this.holdsPage() && this.readUser().restarted
+    if (takeNow && this.userSnapshotTimer !== undefined && this.buffer.length === 0) {
+      this.lastImmediateSnapshotAt = now
+      this.takeUserSnapshot()
+    }
+    return restarted
+  }
+
+  /**
+   * The only place that reads the user, so each read also decides who owns the recording. An upload
+   * carries the credentials and the identity of the current user, and its events apply to the page that
+   * the last snapshot recorded. So when another known user takes over, the buffered events are dropped
+   * and a new snapshot restarts the recording. Signing in from an anonymous visit, or signing out, is
+   * not a change of user.
+   */
+  private readUser(): { identity: ChunkIdentity; restarted: boolean } {
+    const identity = this.snapshotIdentity()
+    const owner = this.ownerOf(identity)
+    if (!isOtherOwner(this.owner, owner)) {
+      if (this.owner === undefined || owner?.startsWith(USER_OWNER_PREFIX) === true) {
+        this.owner = owner
+      }
+      return { identity, restarted: false }
+    }
+    const restarted = !this.closed && this.holdsPage()
+    this.owner = owner
+    if (restarted) {
+      this.restartForUser()
+    }
+    return { identity, restarted }
+  }
+
+  /** Whether events are sent as they come, so the server holds the page that the next ones apply to. */
+  private isStreaming(): boolean {
+    return this.mode === 'full' && this.minimumDurationSatisfied && !this.held && !this.awaitingBinding
+  }
+
+  /** Whether the next events depend on something recorded earlier. Otherwise a snapshot comes first anyway. */
+  private holdsPage(): boolean {
+    return this.buffer.length > 0 || (this.owner !== undefined && this.isStreaming() && !this.resyncPending)
+  }
+
+  private restartForUser(): void {
+    if (this.isStreaming()) {
+      this.resyncPending = true
+      this.clearScheduledFlush()
+    }
+    this.buffer = []
+    this.bufferHasFullSnapshot = false
+    this.pendingBytes = 0
+    this.heldBufferIncomplete ||= this.held
+    this.bindingBufferIncomplete ||= this.awaitingBinding
+    this.minimumBufferIncomplete ||= !this.minimumDurationSatisfied
+    this.scheduleUserSnapshot()
+  }
+
+  // Apart from the timer for lost chunks, whose long interval protects a failing endpoint.
+  private scheduleUserSnapshot(): void {
+    if (this.closed) {
+      return
+    }
+    const wait =
+      this.lastUserSnapshotAt === undefined
+        ? 0
+        : Math.max(0, this.lastUserSnapshotAt + USER_CHANGE_SNAPSHOT_INTERVAL_MS - this.config.now())
+    this.userSnapshotTimer ??= setTimeout(() => {
+      this.takeUserSnapshot()
+    }, wait)
+  }
+
+  private takeUserSnapshot(): void {
+    clearTimeout(this.userSnapshotTimer)
+    this.userSnapshotTimer = undefined
+    if (this.closed) {
+      return
+    }
+    this.lastUserSnapshotAt = this.config.now()
+    if (this.resyncPending) {
+      this.clearResyncTimer()
+      this.takeResyncSnapshot(false)
+      return
+    }
+    if (this.takeFullSnapshot === undefined) {
+      return
+    }
+    let failed = false
+    try {
+      this.takeFullSnapshot()
+    } catch (error) {
+      failed = true
+      safeReportError(this.config.onError, error)
+    }
+    // The events of the new user need an anchor, also when an error starts the upload before one exists.
+    if (failed || (this.mode === 'buffer' && !this.bufferHasFullSnapshot)) {
+      this.scheduleUserSnapshot()
+    }
+  }
+
+  private ownerOf({ distinctId, user }: ChunkIdentity): string | undefined {
+    if (user !== undefined) {
+      return `${USER_OWNER_PREFIX}${user.id}`
+    }
+    return this.config.getDistinctId === undefined || distinctId === '' ? undefined : `distinct:${distinctId}`
+  }
+
   private refreshMinimumBuffer(): boolean {
+    // Every recorded event asks again, so a page that cannot be serialized needs a wait between attempts.
+    const now = this.config.now()
+    if (this.minimumRefreshFailedAt !== undefined && now - this.minimumRefreshFailedAt < RESYNC_MIN_INTERVAL_MS) {
+      return false
+    }
     const refreshStartIndex = this.buffer.length
     const refreshStartBytes = this.pendingBytes
     if (this.takeFullSnapshot !== undefined) {
@@ -573,10 +798,21 @@ export class ReplayTransport {
     }
     this.buffer.length = refreshStartIndex
     this.pendingBytes = refreshStartBytes
+    this.minimumRefreshFailedAt = this.config.now()
     return false
   }
 
   private snapshotIdentity(): ChunkIdentity {
+    const outerRead = this.readingUser
+    this.readingUser = true
+    try {
+      return this.readIdentity()
+    } finally {
+      this.readingUser = outerRead
+    }
+  }
+
+  private readIdentity(): ChunkIdentity {
     const user = this.snapshotUser()
     let distinctId = this.config.distinctId
     if (this.config.getDistinctId !== undefined) {
@@ -676,6 +912,7 @@ export class ReplayTransport {
       events,
       hasFullSnapshot: events.some((event) => event.type === EventType.FullSnapshot),
       identity,
+      owner: this.owner,
       reachedFetch: false,
       attempting: false,
       background,
@@ -739,7 +976,7 @@ export class ReplayTransport {
         return undefined
       }
       previousError = error
-      const retryDelay = getRetryDelay(error, attempt, this.config.random)
+      const retryDelay = error instanceof UserChangedError ? undefined : getRetryDelay(error, attempt, this.config.random)
       if (retryDelay === undefined || this.shuttingDown || upload.pagehide || Date.now() - firstAttemptAt + retryDelay >= RETRY_BUDGET_MS) {
         return toUploadFailure(error, upload.reachedFetch)
       }
@@ -807,7 +1044,7 @@ export class ReplayTransport {
     upload.attempting = true
     try {
       await this.send(
-        this.prepareUpload(body, upload.seq, upload.sessionId, upload.background),
+        this.prepareUpload(body, upload),
         () => {
           upload.reachedFetch = true
         },
@@ -920,7 +1157,7 @@ export class ReplayTransport {
         this.settle(upload, undefined)
       }
       if (!anchored && !this.trimBufferToAnchor()) {
-        this.beginResync()
+        this.beginResync(failure.cause instanceof UserChangedError)
       }
     }
     safeReportError(
@@ -954,6 +1191,9 @@ export class ReplayTransport {
   private closeAfterPermanentRejection(droppedSeqs: number[]): void {
     this.discard()
     this.retryAbort.abort()
+    for (const finish of [...this.flushWaiters]) {
+      finish()
+    }
     for (const upload of [...this.queue]) {
       // A request already on the wire cannot be recalled, and settles with its own response.
       if (!upload.attempting) {
@@ -972,7 +1212,7 @@ export class ReplayTransport {
     return true
   }
 
-  private beginResync(): void {
+  private beginResync(userChanged = false): void {
     if (this.closed) {
       return
     }
@@ -981,7 +1221,11 @@ export class ReplayTransport {
     this.bufferHasFullSnapshot = false
     this.pendingBytes = 0
     this.clearScheduledFlush()
-    this.scheduleResyncSnapshot()
+    if (userChanged) {
+      this.scheduleUserSnapshot()
+    } else {
+      this.scheduleResyncSnapshot()
+    }
   }
 
   private scheduleResyncSnapshot(): void {
@@ -997,19 +1241,23 @@ export class ReplayTransport {
     }, wait)
   }
 
-  private takeResyncSnapshot(): void {
+  private takeResyncSnapshot(afterLoss = true): void {
     if (!this.resyncPending || this.closed || this.takeFullSnapshot === undefined) {
       return
     }
-    this.lastResyncAt = this.config.now()
+    if (afterLoss) {
+      this.lastResyncAt = this.config.now()
+    }
     try {
       this.takeFullSnapshot()
     } catch (error) {
+      this.lastResyncAt = this.config.now()
       safeReportError(this.config.onError, error)
       this.scheduleResyncSnapshot()
       return
     }
     if (this.isResyncPending()) {
+      this.lastResyncAt = this.config.now()
       safeReportError(this.config.onError, markSdkInternalError(new Error('replay resync snapshot produced no full snapshot')))
       this.scheduleResyncSnapshot()
     }
@@ -1022,6 +1270,8 @@ export class ReplayTransport {
   }
 
   private clearResyncTimer(): void {
+    clearTimeout(this.userSnapshotTimer)
+    this.userSnapshotTimer = undefined
     if (this.resyncTimer !== undefined) {
       clearTimeout(this.resyncTimer)
       this.resyncTimer = undefined
@@ -1048,10 +1298,10 @@ export class ReplayTransport {
     })
   }
 
-  private prepareUpload(body: Uint8Array, seq: number, sessionId: string, keepalive: boolean): PreparedUpload {
+  private prepareUpload(body: Uint8Array, { background: keepalive, owner, seq, sessionId }: QueuedUpload): PreparedUpload {
     const reservedBytes = keepalive && this.reservedKeepaliveBytes + body.byteLength <= MAX_KEEPALIVE_RESERVED_BYTES ? body.byteLength : 0
     this.reservedKeepaliveBytes += reservedBytes
-    return { body, seq, sessionId, reservedBytes, requestKeepalive: reservedBytes > 0 }
+    return { body, owner, seq, sessionId, reservedBytes, requestKeepalive: reservedBytes > 0 }
   }
 
   /**
@@ -1120,7 +1370,13 @@ export class ReplayTransport {
     return chunks
   }
 
-  private async deliverLifecycle(eventChunks: LifecycleChunk[], seq: number, sessionId: string, identity: ChunkIdentity): Promise<void> {
+  private async deliverLifecycle(
+    eventChunks: LifecycleChunk[],
+    seq: number,
+    sessionId: string,
+    identity: ChunkIdentity,
+    owner: string | undefined
+  ): Promise<void> {
     const prepared: (PreparedUpload | undefined)[] = []
     for (let index = 0; index < eventChunks.length; index++) {
       const chunk = eventChunks[index]
@@ -1131,6 +1387,7 @@ export class ReplayTransport {
       try {
         prepared.push({
           body: chunk.body ?? this.compression.gzipSync(strToU8(JSON.stringify(this.createEnvelope(chunk.events, seq + index, identity)))),
+          owner,
           requestKeepalive: false,
           reservedBytes: 0,
           seq: seq + index,
@@ -1206,9 +1463,15 @@ export class ReplayTransport {
       const url = `${this.config.replayUrl.replace(/\/+$/u, '')}/${encodeURIComponent(upload.sessionId)}?seq=${String(upload.seq)}`
       // A stalled header or token callback would otherwise hold the queue head forever.
       const headers = await raceAbort(this.getUploadHeaders(), controller.signal)
-      // Consent can be withdrawn while the headers or token resolve, and then no request may start.
+      // The callbacks return the current credentials, and the user can change while they resolve.
+      const resolvesCredentials = this.config.headers !== undefined || typeof this.config.token === 'function'
+      const userChanged = resolvesCredentials && isOtherOwner(upload.owner, this.ownerOf(this.readUser().identity))
+      // Consent can be withdrawn while the callbacks above run, and then no request may start.
       if (this.withdrawn) {
         throw markSdkInternalError(new Error('replay upload withdrawn before it started'))
+      }
+      if (userChanged) {
+        throw markSdkInternalError(new UserChangedError('the user changed before replay sent this chunk'))
       }
       onRequestStarted()
       const responsePromise = this.config.fetchImpl(url, {
@@ -1282,7 +1545,12 @@ export class ReplayTransport {
       this.buffer = []
       this.bufferHasFullSnapshot = false
       this.pendingBytes = 0
-      this.takeFullSnapshot?.()
+      if (this.isStreaming()) {
+        this.resyncPending = true
+        this.takeResyncSnapshot(false)
+      } else {
+        this.takeFullSnapshot?.()
+      }
     }
     if (this.mode !== 'full' || this.held || this.buffer.length === 0) {
       return
@@ -1456,6 +1724,27 @@ function isRetryableStatus(status: number): boolean {
 }
 
 /** Returns undefined for a terminal failure. */
+class UserChangedError extends Error {}
+
+const USER_OWNER_PREFIX = 'user:'
+
+function isAnchor(event: RrwebEvent): boolean {
+  return event.type === EventType.Meta || event.type === EventType.FullSnapshot
+}
+
+/**
+ * A user id and a distinct id cannot be compared: the second can also name an anonymous visitor, so
+ * a change between the two is a sign-in or a sign-out.
+ */
+function isOtherOwner(previous: string | undefined, next: string | undefined): boolean {
+  return (
+    previous !== undefined &&
+    next !== undefined &&
+    previous !== next &&
+    previous.startsWith(USER_OWNER_PREFIX) === next.startsWith(USER_OWNER_PREFIX)
+  )
+}
+
 function getRetryDelay(error: unknown, attempt: number, random: () => number): number | undefined {
   if (error instanceof ReplayIngestError) {
     if (!isRetryableStatus(error.status)) {

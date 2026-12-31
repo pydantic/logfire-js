@@ -414,7 +414,8 @@ describe('ReplayTransport full mode', () => {
       const transport = new ReplayTransport({ ...makeConfig(fetchImpl), ...config }, 'sess-user', 'full', null, immediateCompression())
       for (let index = 0; index < chunks; index++) {
         between?.(index)
-        transport.add(index === 0 ? fullSnapshot : click)
+        // Replay starts each user from a snapshot.
+        transport.add(fullSnapshot)
         // eslint-disable-next-line no-await-in-loop -- each flush must produce its own chunk before the user changes.
         await transport.flush()
       }
@@ -454,13 +455,762 @@ describe('ReplayTransport full mode', () => {
       expect(metas.map((meta) => meta.distinctId)).toEqual([undefined, 'user-a', 'user-b', undefined])
     })
 
-    it('snapshots the user once per chunk', async () => {
-      const users = [{ id: 'user-a' }, { id: 'user-b' }]
+    it('takes user and distinctId from one snapshot when a chunk is sent', async () => {
+      const users = [undefined, { id: 'user-a' }, { id: 'user-b' }]
       let calls = 0
       const [meta] = await flushChunks({ getUser: () => users[calls++] }, 1)
-      expect(calls).toBe(1)
+      expect(calls).toBe(2)
       expect(meta?.user).toEqual({ id: 'user-a' })
       expect(meta?.distinctId).toBe('user-a')
+    })
+
+    it.each(['full', 'buffer'] as const)('starts a new recording for the next user in %s mode', async (mode) => {
+      vi.useFakeTimers()
+      try {
+        const { calls, fetchImpl } = recordingFetch()
+        let user: { id: string } | undefined = { id: 'user-a' }
+        const transport: ReplayTransport = new ReplayTransport(
+          { ...makeConfig(fetchImpl), getUser: () => user },
+          'sess-switch',
+          mode,
+          null,
+          immediateCompression(),
+          {},
+          {
+            takeFullSnapshot: () => {
+              transport.add({ ...meta, timestamp: 100 })
+              transport.add({ ...fullSnapshot, timestamp: 101 })
+            },
+          }
+        )
+        transport.add(fullSnapshot)
+        transport.add(click)
+        user = undefined
+        expect(transport.discardOtherUser()).toBe(false)
+        user = { id: 'user-b' }
+        expect(transport.discardOtherUser()).toBe(true)
+        await vi.advanceTimersByTimeAsync(0)
+        transport.add({ ...click, timestamp: 102 })
+        await transport.triggerFlush()
+
+        const bodies = calls.map((call) => decodeBody(call.init.body))
+        expect(bodies.map((body) => body.events.map((event) => event.timestamp))).toEqual([[100, 101, 102]])
+        expect(bodies.map((body) => body.meta.user)).toEqual([{ id: 'user-b' }])
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('starts with the checkpoint when it arrives after a change of user', async () => {
+      const { calls, fetchImpl } = recordingFetch()
+      let user = { id: 'user-a' }
+      const transport = new ReplayTransport(
+        { ...makeConfig(fetchImpl), getUser: () => user },
+        'sess-switch-checkpoint',
+        'full',
+        null,
+        immediateCompression()
+      )
+      transport.add(fullSnapshot)
+      transport.add(click)
+      user = { id: 'user-b' }
+      transport.add({ ...meta, timestamp: 100 })
+      transport.add({ ...fullSnapshot, timestamp: 101 })
+      await transport.flush()
+      expect(calls.map((call) => decodeBody(call.init.body).events.map((event) => event.timestamp))).toEqual([[100, 101]])
+      await transport.shutdown()
+    })
+
+    it('stops the retries of a chunk when the user changes', async () => {
+      vi.useFakeTimers()
+      try {
+        const sent: { authorization: string | null; user: unknown }[] = []
+        const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+          sent.push({ authorization: new Headers(init?.headers).get('authorization'), user: decodeBody(init?.body as BodyInit).meta.user })
+          return new Response(null, { status: sent.length === 1 ? 503 : 202 })
+        }) as unknown as typeof fetch
+        let user = { id: 'user-a' }
+        const errors: unknown[] = []
+        const transport: ReplayTransport = new ReplayTransport(
+          { ...makeConfig(fetchImpl), getUser: () => user, onError: (error) => errors.push(error), token: () => `token-${user.id}` },
+          'sess-retry-switch',
+          'full',
+          null,
+          immediateCompression(),
+          {},
+          {
+            takeFullSnapshot: () => {
+              transport.add(meta)
+              transport.add(fullSnapshot)
+            },
+          }
+        )
+        transport.add(fullSnapshot)
+        const flushed = transport.flush()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(sent).toHaveLength(1)
+        user = { id: 'user-b' }
+        await vi.advanceTimersByTimeAsync(10_000)
+        await flushed
+        await transport.flush()
+        expect(errors).toHaveLength(1)
+        expect(sent).toEqual([
+          { authorization: 'Bearer token-user-a', user: { id: 'user-a' } },
+          { authorization: 'Bearer token-user-b', user: { id: 'user-b' } },
+        ])
+        await transport.shutdown()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('stops the retries of a chunk that was queued after a sign-out when the next user signs in', async () => {
+      vi.useFakeTimers()
+      try {
+        const authorizations: (string | null)[] = []
+        const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+          authorizations.push(new Headers(init?.headers).get('authorization'))
+          return new Response(null, { status: 503 })
+        }) as unknown as typeof fetch
+        let user: { id: string } | undefined = { id: 'user-a' }
+        const transport = new ReplayTransport(
+          { ...makeConfig(fetchImpl), getUser: () => user, token: () => `token-${user?.id ?? 'none'}` },
+          'sess-sign-out-switch',
+          'full',
+          null,
+          immediateCompression()
+        )
+        transport.add(fullSnapshot)
+        user = undefined
+        const flushed = transport.flush()
+        await vi.advanceTimersByTimeAsync(0)
+        user = { id: 'user-b' }
+        await vi.advanceTimersByTimeAsync(30_000)
+        await flushed
+        expect(authorizations).toEqual(['Bearer token-none'])
+        await transport.shutdown()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it.each([false, true])('sends no chunk when the user changes while the headers resolve (keepalive: %s)', async (keepalive) => {
+      const { calls, fetchImpl } = recordingFetch()
+      let user = { id: 'user-a' }
+      let resolveHeaders: ((headers: Record<string, string>) => void) | undefined
+      const errors: unknown[] = []
+      const transport = new ReplayTransport(
+        {
+          ...makeConfig(fetchImpl),
+          getUser: () => user,
+          headers: async () =>
+            new Promise((resolve) => {
+              resolveHeaders = resolve
+            }),
+          onError: (error) => errors.push(error),
+          token: () => `token-${user.id}`,
+        },
+        'sess-slow-headers',
+        'full',
+        null,
+        immediateCompression()
+      )
+      transport.add(fullSnapshot)
+      const flushed = transport.flush({ keepalive })
+      await vi.waitFor(() => {
+        expect(resolveHeaders).toBeDefined()
+      })
+      user = { id: 'user-b' }
+      resolveHeaders?.({})
+      await flushed
+      expect(calls).toEqual([])
+      expect(errors).toHaveLength(1)
+      transport.discard()
+    })
+
+    it('snapshots the page once for an error that arrives while a user snapshot is due', async () => {
+      vi.useFakeTimers()
+      try {
+        const { calls, fetchImpl } = recordingFetch()
+        let user = { id: 'user-a' }
+        const takeFullSnapshot = vi.fn(() => {
+          transport.add(meta)
+          transport.add(fullSnapshot)
+        })
+        const transport: ReplayTransport = new ReplayTransport(
+          { ...makeConfig(fetchImpl), getUser: () => user, now: () => Date.now() },
+          'sess-error-in-wait',
+          'full',
+          null,
+          immediateCompression(),
+          {},
+          { takeFullSnapshot }
+        )
+        transport.add(fullSnapshot)
+        user = { id: 'user-b' }
+        transport.discardOtherUser()
+        await vi.advanceTimersByTimeAsync(0)
+        user = { id: 'user-c' }
+        transport.discardOtherUser()
+        expect(takeFullSnapshot).toHaveBeenCalledTimes(1)
+        transport.discardOtherUser(true)
+        transport.add(click)
+        expect(takeFullSnapshot).toHaveBeenCalledTimes(2)
+        await transport.flush()
+        expect(calls.map((call) => decodeBody(call.init.body).events)).toEqual([[meta, fullSnapshot, click]])
+        transport.discard()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it.each([0, 9_000])('records after an error during quick user changes in buffer mode (minimum duration: %i)', async (minimum) => {
+      vi.useFakeTimers()
+      try {
+        const { calls, fetchImpl } = recordingFetch()
+        let user = { id: 'user-a' }
+        const snapshot = () => {
+          transport.add({ ...meta, timestamp: Date.now() })
+          transport.add({ ...fullSnapshot, timestamp: Date.now() })
+        }
+        const transport: ReplayTransport = new ReplayTransport(
+          { ...makeConfig(fetchImpl), getUser: () => user, minSessionDurationMs: minimum, now: () => Date.now() },
+          'sess-buffer-changes',
+          'buffer',
+          null,
+          immediateCompression(),
+          {},
+          { takeFullSnapshot: snapshot }
+        )
+        snapshot()
+        // The second error comes too soon for a snapshot of its own.
+        for (const id of ['user-b', 'user-c']) {
+          user = { id }
+          transport.discardOtherUser(true)
+        }
+        await transport.triggerFlush()
+        const clicks: number[] = []
+        for (let index = 0; index < 16; index++) {
+          // eslint-disable-next-line no-await-in-loop -- the events follow each other in time.
+          await vi.advanceTimersByTimeAsync(1_000)
+          clicks.push(Date.now())
+          transport.add({ ...click, timestamp: Date.now() })
+        }
+        await transport.flush()
+        const events = calls.flatMap((call) => decodeBody(call.init.body).events)
+        expect(events.slice(0, 2).map((event) => event.type)).toEqual([meta.type, fullSnapshot.type])
+        const uploaded = new Set(events.filter((event) => event.type === click.type).map((event) => event.timestamp))
+        // The new snapshot is due five seconds after the first one.
+        expect(clicks.slice(5).filter((time) => !uploaded.has(time))).toEqual([])
+        transport.discard()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('keeps the events of a new user until the recording is bound', async () => {
+      const { calls, fetchImpl } = recordingFetch()
+      let user = { id: 'user-a' }
+      const transport: ReplayTransport = new ReplayTransport(
+        { ...makeConfig(fetchImpl), getUser: () => user },
+        'sess-binding-change',
+        'full',
+        null,
+        immediateCompression(),
+        {},
+        {
+          awaitBinding: true,
+          takeFullSnapshot: () => {
+            transport.add(meta)
+            transport.add(fullSnapshot)
+          },
+        }
+      )
+      transport.add(fullSnapshot)
+      user = { id: 'user-b' }
+      expect(transport.discardOtherUser(true)).toBe(true)
+      transport.add(click)
+      transport.bind({ initialSeq: 0, onFailure: () => undefined, write: () => true })
+      await transport.flush()
+      expect(calls.flatMap((call) => decodeBody(call.init.body).events)).toEqual([meta, fullSnapshot, click])
+      transport.discard()
+    })
+
+    it.each(['throws', 'records nothing'])('uploads no events before a snapshot when the first one for a new user %s', async (failure) => {
+      vi.useFakeTimers()
+      try {
+        const { calls, fetchImpl } = recordingFetch()
+        let user = { id: 'user-a' }
+        let attempts = 0
+        const transport: ReplayTransport = new ReplayTransport(
+          { ...makeConfig(fetchImpl), getUser: () => user, now: () => Date.now() },
+          'sess-failed-user-snapshot',
+          'buffer',
+          null,
+          immediateCompression(),
+          {},
+          {
+            takeFullSnapshot: () => {
+              attempts++
+              if (attempts > 1) {
+                transport.add(meta)
+                transport.add(fullSnapshot)
+              } else if (failure === 'throws') {
+                throw new Error('snapshot failed')
+              }
+            },
+          }
+        )
+        transport.add(fullSnapshot)
+        user = { id: 'user-b' }
+        transport.discardOtherUser(true)
+        await transport.triggerFlush()
+        transport.add(click)
+        await transport.flush()
+        expect(calls).toEqual([])
+        await vi.advanceTimersByTimeAsync(5_000)
+        transport.add(click)
+        await transport.flush()
+        expect(calls.flatMap((call) => decodeBody(call.init.body).events)).toEqual([meta, fullSnapshot, click])
+        transport.discard()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it.each([
+      ['same user', 'user-a', [2, 3]],
+      ['another user', 'user-b', []],
+    ])('ends with the events of one user when reading the user stops the recording: %s', async (_name, nextUser, expected) => {
+      const { calls, fetchImpl } = recordingFetch()
+      const onError = vi.fn()
+      let id = 'user-a'
+      let stopped: Promise<void> | undefined
+      let stopOnRead = false
+      const transport: ReplayTransport = new ReplayTransport(
+        {
+          ...makeConfig(fetchImpl),
+          getUser: () => {
+            if (stopOnRead) {
+              stopOnRead = false
+              id = nextUser
+              stopped = transport.shutdown()
+            }
+            return { id }
+          },
+          onError,
+        },
+        'sess-stop-in-callback',
+        'full',
+        null,
+        immediateCompression()
+      )
+      transport.add(fullSnapshot)
+      transport.add(click)
+      stopOnRead = true
+      await transport.flush()
+      await stopped
+      expect(calls.flatMap((call) => decodeBody(call.init.body).events.map((event) => event.type))).toEqual(expected)
+      expect(onError).not.toHaveBeenCalled()
+    })
+
+    it('uploads no events before a snapshot when the one for the binding fails', async () => {
+      vi.useFakeTimers()
+      try {
+        const { calls, fetchImpl } = recordingFetch()
+        const onError = vi.fn()
+        let user = { id: 'user-a' }
+        let fails = true
+        const transport: ReplayTransport = new ReplayTransport(
+          { ...makeConfig(fetchImpl), getUser: () => user, now: () => Date.now(), onError },
+          'sess-failed-binding-snapshot',
+          'full',
+          null,
+          immediateCompression(),
+          {},
+          {
+            awaitBinding: true,
+            takeFullSnapshot: () => {
+              if (fails) {
+                throw new Error('snapshot failed')
+              }
+              transport.add(meta)
+              transport.add(fullSnapshot)
+            },
+          }
+        )
+        transport.add(fullSnapshot)
+        user = { id: 'user-b' }
+        transport.discardOtherUser()
+        transport.bind({ initialSeq: 0, onFailure: () => undefined, write: () => true })
+        expect(onError).toHaveBeenCalledTimes(1)
+        transport.add(click)
+        await transport.flush()
+        expect(calls).toEqual([])
+        fails = false
+        await vi.advanceTimersByTimeAsync(60_000)
+        transport.add(click)
+        await transport.flush()
+        expect(calls.flatMap((call) => decodeBody(call.init.body).events)).toEqual([meta, fullSnapshot, click])
+        transport.discard()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('takes a snapshot when the first event after a flush belongs to another user', async () => {
+      vi.useFakeTimers()
+      try {
+        const { calls, fetchImpl } = recordingFetch()
+        let user = { id: 'user-a' }
+        const transport: ReplayTransport = new ReplayTransport(
+          { ...makeConfig(fetchImpl), getUser: () => user, now: () => Date.now() },
+          'sess-change-after-flush',
+          'full',
+          null,
+          immediateCompression(),
+          {},
+          {
+            takeFullSnapshot: () => {
+              transport.add(meta)
+              transport.add(fullSnapshot)
+            },
+          }
+        )
+        transport.add(fullSnapshot)
+        await transport.flush()
+        user = { id: 'user-b' }
+        transport.add(click)
+        await vi.advanceTimersByTimeAsync(0)
+        transport.add(click)
+        await transport.flush()
+        const chunks = calls.map((call) => decodeBody(call.init.body))
+        expect(chunks.map((chunk) => [chunk.meta.user?.id, chunk.events])).toEqual([
+          ['user-a', [fullSnapshot]],
+          ['user-b', [meta, fullSnapshot, click]],
+        ])
+        transport.discard()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('never mixes two known users, whatever the order of calls', async () => {
+      vi.useFakeTimers()
+      try {
+        for (let run = 0; run < 600; run++) {
+          // eslint-disable-next-line no-await-in-loop -- the runs share the fake clock.
+          expect({ mixed: await mixedUsers(run), run }).toEqual({ mixed: [], run })
+        }
+      } finally {
+        vi.useRealTimers()
+      }
+    }, 30_000)
+
+    it('starts no request when the last read of the user withdraws the recording', async () => {
+      const { calls, fetchImpl } = recordingFetch()
+      let headersResolved = false
+      const transport: ReplayTransport = new ReplayTransport(
+        {
+          ...makeConfig(fetchImpl),
+          getUser: () => {
+            if (headersResolved) {
+              transport.withdraw()
+            }
+            return { id: 'user-a' }
+          },
+          headers: () => {
+            headersResolved = true
+            return {}
+          },
+        },
+        'sess-withdraw-in-callback',
+        'full',
+        null,
+        immediateCompression()
+      )
+      transport.add(fullSnapshot)
+      await transport.flush()
+      expect(headersResolved).toBe(true)
+      expect(calls).toEqual([])
+    })
+
+    it('sends nothing when reading the user discards the recording', async () => {
+      const { calls, fetchImpl } = recordingFetch()
+      const transport: ReplayTransport = new ReplayTransport(
+        {
+          ...makeConfig(fetchImpl),
+          getUser: () => {
+            if (discards) {
+              transport.discard()
+            }
+            return { id: 'user-a' }
+          },
+        },
+        'sess-discard-in-callback',
+        'full',
+        null,
+        immediateCompression()
+      )
+      let discards = false
+      transport.add(fullSnapshot)
+      discards = true
+      await transport.flush()
+      expect(calls).toEqual([])
+    })
+
+    it('reads the user once when that read checks for another user', () => {
+      const { fetchImpl } = recordingFetch()
+      let reads = 0
+      const transport: ReplayTransport = new ReplayTransport(
+        {
+          ...makeConfig(fetchImpl),
+          getUser: () => {
+            reads++
+            transport.discardOtherUser(true)
+            return { id: 'user-a' }
+          },
+        },
+        'sess-check-in-callback',
+        'full',
+        null,
+        immediateCompression()
+      )
+      transport.add(fullSnapshot)
+      reads = 0
+      expect(transport.discardOtherUser(true)).toBe(false)
+      expect(reads).toBe(1)
+      transport.discard()
+    })
+
+    it('sends a full buffer once when reading the user records an event', async () => {
+      const { calls, fetchImpl } = recordingFetch()
+      const onError = vi.fn()
+      const transport: ReplayTransport = new ReplayTransport(
+        {
+          ...makeConfig(fetchImpl),
+          getUser: () => {
+            transport.add(click)
+            return { id: 'user-a' }
+          },
+          maxBufferBytes: 1,
+          onError,
+        },
+        'sess-recording-callback',
+        'full',
+        null,
+        immediateCompression()
+      )
+      transport.add(fullSnapshot)
+      await transport.flush()
+      expect(onError).not.toHaveBeenCalled()
+      const events = calls.flatMap((call) => decodeBody(call.init.body).events)
+      expect(events.filter((event) => event.type === fullSnapshot.type)).toEqual([fullSnapshot])
+      transport.discard()
+    })
+
+    it('takes no user snapshot that is due after another snapshot arrived', async () => {
+      vi.useFakeTimers()
+      try {
+        const { fetchImpl } = recordingFetch()
+        let user = { id: 'user-a' }
+        const takeFullSnapshot = vi.fn(() => {
+          transport.add(meta)
+          transport.add(fullSnapshot)
+        })
+        const transport: ReplayTransport = new ReplayTransport(
+          { ...makeConfig(fetchImpl), getUser: () => user, minSessionDurationMs: 60_000, now: () => Date.now() },
+          'sess-late-timer',
+          'full',
+          null,
+          immediateCompression(),
+          {},
+          { takeFullSnapshot }
+        )
+        transport.add(fullSnapshot)
+        for (const id of ['user-b', 'user-c']) {
+          user = { id }
+          transport.discardOtherUser(true)
+        }
+        expect(takeFullSnapshot).toHaveBeenCalledTimes(1)
+        transport.add(meta)
+        transport.add(fullSnapshot)
+        transport.add(click)
+        await vi.advanceTimersByTimeAsync(10_000)
+        expect(takeFullSnapshot).toHaveBeenCalledTimes(1)
+        transport.discard()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('limits the snapshots for errors when the user id differs on every read', () => {
+      const { fetchImpl } = recordingFetch()
+      let reads = 0
+      const takeFullSnapshot = vi.fn(() => {
+        transport.add(meta)
+        transport.add(fullSnapshot)
+      })
+      const transport: ReplayTransport = new ReplayTransport(
+        { ...makeConfig(fetchImpl), getUser: () => ({ id: `user-${String(++reads)}` }) },
+        'sess-unstable',
+        'full',
+        null,
+        immediateCompression(),
+        {},
+        { takeFullSnapshot }
+      )
+      transport.add(fullSnapshot)
+      for (let index = 0; index < 20; index++) {
+        transport.discardOtherUser(true)
+        transport.add(click)
+      }
+      expect(takeFullSnapshot).toHaveBeenCalledTimes(1)
+      transport.discard()
+    })
+
+    it('snapshots the page soon after a user change drops a queued chunk', async () => {
+      vi.useFakeTimers()
+      try {
+        const fetchImpl = vi.fn(async () => new Response(null, { status: 503 })) as unknown as typeof fetch
+        let user = { id: 'user-a' }
+        const takeFullSnapshot = vi.fn(() => {
+          transport.add(meta)
+          transport.add(fullSnapshot)
+        })
+        const transport: ReplayTransport = new ReplayTransport(
+          { ...makeConfig(fetchImpl), getUser: () => user, now: () => Date.now(), token: () => user.id },
+          'sess-dropped-chunk',
+          'full',
+          null,
+          immediateCompression(),
+          {},
+          { takeFullSnapshot }
+        )
+        transport.add(fullSnapshot)
+        user = { id: 'user-b' }
+        transport.discardOtherUser()
+        await vi.advanceTimersByTimeAsync(0)
+        const flushed = transport.flush()
+        await vi.advanceTimersByTimeAsync(0)
+        user = { id: 'user-c' }
+        await vi.advanceTimersByTimeAsync(6_000)
+        await flushed
+        expect(takeFullSnapshot).toHaveBeenCalledTimes(2)
+        transport.discard()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('snapshots the page for each user when users change in quick succession', async () => {
+      vi.useFakeTimers()
+      try {
+        const { fetchImpl } = recordingFetch()
+        let user = { id: 'user-a' }
+        const takeFullSnapshot = vi.fn(() => {
+          transport.add(meta)
+          transport.add(fullSnapshot)
+        })
+        const transport: ReplayTransport = new ReplayTransport(
+          { ...makeConfig(fetchImpl), getUser: () => user },
+          'sess-two-switches',
+          'full',
+          null,
+          immediateCompression(),
+          {},
+          { takeFullSnapshot }
+        )
+        transport.add(fullSnapshot)
+        user = { id: 'user-b' }
+        expect(transport.discardOtherUser()).toBe(true)
+        await vi.advanceTimersByTimeAsync(0)
+        user = { id: 'user-c' }
+        expect(transport.discardOtherUser()).toBe(true)
+        await vi.advanceTimersByTimeAsync(5_000)
+        expect(takeFullSnapshot).toHaveBeenCalledTimes(2)
+        transport.discard()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('keeps the events when only an anonymous distinct id replaces a user, or the reverse', () => {
+      const { fetchImpl } = recordingFetch()
+      let user: { id: string } | undefined
+      const transport = new ReplayTransport(
+        { ...makeConfig(fetchImpl), getDistinctId: () => user?.id ?? 'anonymous-1', getUser: () => user },
+        'sess-anonymous',
+        'full',
+        null,
+        immediateCompression()
+      )
+      transport.add(fullSnapshot)
+      user = { id: 'user-a' }
+      expect(transport.discardOtherUser()).toBe(false)
+      user = undefined
+      expect(transport.discardOtherUser()).toBe(false)
+      user = { id: 'user-b' }
+      expect(transport.discardOtherUser()).toBe(true)
+      transport.discard()
+    })
+
+    it('calls getUser once for an event when getUser adds an event itself', () => {
+      const { fetchImpl } = recordingFetch()
+      const getUser = vi.fn(() => {
+        transport.add(click)
+        return { id: 'user-a' }
+      })
+      const transport: ReplayTransport = new ReplayTransport(
+        { ...makeConfig(fetchImpl), getUser },
+        'sess-reentry',
+        'full',
+        null,
+        immediateCompression()
+      )
+      transport.add(click)
+      expect(getUser).toHaveBeenCalledTimes(1)
+      transport.discard()
+    })
+
+    it('resolves flush() after 30 seconds while the endpoint keeps failing', async () => {
+      vi.useFakeTimers()
+      try {
+        const fetchImpl = vi.fn(async () => new Response(null, { status: 503 })) as unknown as typeof fetch
+        const transport = new ReplayTransport(makeConfig(fetchImpl), 'sess-bound', 'full', null, immediateCompression())
+        transport.add(fullSnapshot)
+        const first = transport.flush()
+        await vi.advanceTimersByTimeAsync(1_000)
+        transport.add(meta)
+        transport.add(fullSnapshot)
+        const settled = vi.fn()
+        const second = transport.flush().then(settled)
+        await vi.advanceTimersByTimeAsync(29_999)
+        expect(settled).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(1)
+        expect(settled).toHaveBeenCalledTimes(1)
+        await Promise.all([first, second])
+        transport.withdraw()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('keeps the events from before a sign-in', async () => {
+      const { calls, fetchImpl } = recordingFetch()
+      const session: { user?: { id: string } } = {}
+      const transport = new ReplayTransport(
+        { ...makeConfig(fetchImpl), getUser: () => session.user },
+        'sess-login',
+        'full',
+        null,
+        immediateCompression()
+      )
+      transport.add(fullSnapshot)
+      session.user = { id: 'user-a' }
+      transport.add(click)
+      await transport.flush()
+      expect(decodeBody(calls[0]!.init.body).events).toEqual([fullSnapshot, click])
     })
 
     it('keeps an explicit getDistinctId separate from user.id', async () => {
@@ -527,6 +1277,32 @@ describe('ReplayTransport full mode', () => {
       expect(meta).not.toHaveProperty('user')
       expect(meta?.distinctId).toBe('user-1')
     })
+  })
+
+  it('waits in flush() for chunks that are still queued or in flight', async () => {
+    let respond: (() => void) | undefined
+    const fetchImpl = vi.fn(
+      async () =>
+        new Promise<Response>((resolve) => {
+          respond = () => {
+            resolve({ ok: true, status: 202 } as Response)
+          }
+        })
+    ) as unknown as typeof fetch
+    const transport = new ReplayTransport(makeConfig(fetchImpl), 'sess-wait', 'full', null, immediateCompression())
+    transport.add(fullSnapshot)
+    const first = transport.flush()
+    let settled = false
+    const second = transport.flush().then(() => {
+      settled = true
+    })
+    await vi.waitFor(() => {
+      expect(respond).toBeDefined()
+    })
+    expect(settled).toBe(false)
+    respond?.()
+    await Promise.all([first, second])
+    expect(settled).toBe(true)
   })
 
   it('auto-flushes when the buffer crosses maxBufferBytes', async () => {
@@ -643,7 +1419,7 @@ describe('ReplayTransport full mode', () => {
       const refreshedSnapshot = { ...fullSnapshot, timestamp: 5_001 }
       const takeFullSnapshot = vi.fn()
       const transport = new ReplayTransport(
-        { ...makeConfig(fetchImpl), maxBufferBytes: 80, minSessionDurationMs: 5_000 },
+        { ...makeConfig(fetchImpl), maxBufferBytes: 80, minSessionDurationMs: 5_000, now: () => Date.now() },
         'sess-refresh-retry',
         'full',
         null,
@@ -664,6 +1440,12 @@ describe('ReplayTransport full mode', () => {
 
       expect(takeFullSnapshot).toHaveBeenCalledOnce()
       expect(calls).toHaveLength(0)
+
+      // Each event would otherwise serialize the whole page again.
+      for (let index = 0; index < 100; index++) {
+        transport.add({ ...mutation, timestamp: 5_002 })
+      }
+      expect(takeFullSnapshot).toHaveBeenCalledOnce()
 
       await vi.advanceTimersByTimeAsync(60_000)
       expect(takeFullSnapshot).toHaveBeenCalledOnce()
@@ -2245,14 +3027,14 @@ describe('ReplayTransport upload recovery', () => {
         const second = transport.flush()
         transport.add(largeEvent(30, 3, 700_000))
         const rejected = transport.flush()
-        await rejected
+        await vi.advanceTimersByTimeAsync(0)
 
         expect(onError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ droppedSeqs: [], reason: 'not-sent', seq: undefined }))
         await vi.advanceTimersByTimeAsync(0)
         expect(takeFullSnapshot).toHaveBeenCalledTimes(1)
 
         release()
-        await Promise.all([first, second])
+        await Promise.all([first, second, rejected])
         await transport.flush()
 
         expect(calls.map((call) => call.seq)).toEqual([0, 1, 2])
@@ -2897,3 +3679,108 @@ describe('ReplayTransport background delivery', () => {
     expect(compressedBytes).toBeLessThan(2.5 * 1_000_000)
   })
 })
+
+/** Runs calls in a random order with a fixed seed, and returns what one known user got from another. */
+async function mixedUsers(seed: number): Promise<string[]> {
+  let state = seed * 7_919 + 1
+  const random = (limit: number) => {
+    state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+    return Math.floor(state / 256) % limit
+  }
+  const { calls, fetchImpl } = recordingFetch()
+  const users = [undefined, 'user-a', 'user-b', 'user-c']
+  let user = users[random(users.length)]
+  // Replay cannot see a user who signs in and out between two reads.
+  let period = 0
+  const seen = new Set<number>()
+  const recorded: { period: number; user: string | undefined }[] = []
+  const nested: (() => unknown)[] = []
+  const add = (type: number) => {
+    recorded.push({ period, user })
+    transport.add({ data: { index: recorded.length - 1 }, timestamp: Date.now(), type })
+  }
+  const snapshot = () => {
+    add(meta.type)
+    add(fullSnapshot.type)
+  }
+  const transport: ReplayTransport = new ReplayTransport(
+    {
+      ...makeConfig(fetchImpl),
+      getUser: () => {
+        nested.pop()?.()
+        seen.add(period)
+        return user === undefined ? undefined : { id: user }
+      },
+      minSessionDurationMs: seed % 5 === 0 ? 3_000 : 0,
+      now: () => Date.now(),
+      ...(seed % 2 === 0 ? { headers: async () => Promise.resolve({}) } : {}),
+      ...(seed % 7 === 0 ? { maxBufferBytes: 200 } : {}),
+    },
+    `sess-random-${String(seed)}`,
+    seed % 3 === 0 ? 'buffer' : 'full',
+    null,
+    immediateCompression(),
+    {},
+    { takeFullSnapshot: snapshot }
+  )
+  const event = () => {
+    add(click.type)
+  }
+  const change = () => {
+    user = users[random(users.length)]
+    period++
+  }
+  const quiet = [event, event, async () => transport.flush(), async () => transport.flush({ background: true })]
+  const actions = [
+    ...quiet,
+    change,
+    change,
+    snapshot,
+    async () => transport.flush({ keepalive: true }),
+    async () => transport.triggerFlush(),
+    () => transport.discardOtherUser(),
+    () => transport.discardOtherUser(true),
+  ]
+  const pending: unknown[] = []
+  transport.start()
+  snapshot()
+  for (let step = 0; step < 25; step++) {
+    if (random(4) === 0) {
+      const callback = quiet[random(quiet.length)]
+      nested.push(() => pending.push(callback?.()))
+    }
+    pending.push(actions[random(actions.length)]?.())
+    if (random(2) === 0) {
+      // eslint-disable-next-line no-await-in-loop -- the steps follow each other in time.
+      await vi.advanceTimersByTimeAsync(random(4) * 1_000)
+    }
+  }
+  nested.length = 0
+  pending.push(transport.shutdown())
+  await vi.advanceTimersByTimeAsync(60_000)
+  await Promise.all(pending)
+
+  const mixed: string[] = []
+  let pageUser: string | undefined
+  const chunks = calls.map((call) => decodeBody(call.init.body)).sort((a, b) => a.meta.seq - b.meta.seq)
+  for (const chunk of chunks) {
+    for (const { data, type } of chunk.events) {
+      const { index } = data as { index: number }
+      const source = recorded[index]
+      if (type === meta.type) {
+        pageUser = undefined
+      }
+      if (source?.user === undefined || !seen.has(source.period)) {
+        continue
+      }
+      if (chunk.meta.user !== undefined && chunk.meta.user.id !== source.user) {
+        mixed.push(`event ${String(index)} of ${source.user} sent as ${chunk.meta.user.id}`)
+      }
+      if (pageUser !== undefined && pageUser !== source.user) {
+        mixed.push(`event ${String(index)} of ${source.user} applied to the page of ${pageUser}`)
+      }
+      pageUser = source.user
+    }
+  }
+  return mixed
+}
