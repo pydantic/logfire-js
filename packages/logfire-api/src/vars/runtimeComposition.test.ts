@@ -166,20 +166,31 @@ describe('variable runtime composition parity', () => {
   it('invokes callable defaults once per get across composition fallback paths', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     let calls = 0
-    configureVariables(false)
+    configureVariables({
+      config: {
+        variables: {
+          main: {
+            labels: { prod: { serialized_value: JSON.stringify('@{missing}@'), version: 1 } },
+            name: 'main',
+            overrides: [],
+            rollout: { labels: { prod: 1 } },
+          },
+        },
+      },
+    })
     const main = defineVar('main', {
       codec: stringCodec,
       default: () => {
         calls += 1
-        return '@{missing}@'
+        return 'default'
       },
     })
 
     const resolved = await main.get()
 
-    expect(resolved).toMatchObject({ reason: 'code_default', value: '' })
+    expect(resolved).toMatchObject({ reason: 'other_error', value: 'default' })
     expect(calls).toBe(1)
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('code default has unresolved composition reference'))
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('falling back to code default'))
   })
 
   it('returns undefined with one warning when a callable default throws and no provider value is usable', async () => {

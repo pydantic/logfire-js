@@ -1,6 +1,6 @@
-import Handlebars from 'handlebars'
-
-import { createSafeHandlebarsContext } from './template'
+import { createPlaceholderId } from './placeholder'
+import { createTemplateContext, parseTemplate, RenderBudget, renderTemplate } from './templateEngine'
+import type { RenderOptions } from './templateEngine'
 
 export interface ReferenceSyntaxError {
   message: string
@@ -12,19 +12,22 @@ export interface ReferencesAndErrors {
   references: string[]
 }
 
-let sentinelCounter = 0
-
 export function renderOnce(template: string, context: Record<string, unknown>, options: { strict?: boolean } = {}): string {
-  const adapted = adaptCompositionTemplate(template, collectStringLeaves(context))
-  const rendered = Handlebars.compile(adapted.template, { strict: options.strict === true })(createSafeHandlebarsContext(context))
-  return adapted.restore(rendered)
+  const budget = new RenderBudget()
+  return renderReferences(template, createTemplateContext(context, budget), { ...options, budget })
+}
+
+/** `context` holds values from `createTemplateContext`. */
+export function renderReferences(template: string, context: unknown, options: RenderOptions): string {
+  const adapted = adaptCompositionTemplate(template)
+  return adapted.restore(renderTemplate(adapted.template, context, options))
 }
 
 export function findReferencesAndErrorsInString(template: string): ReferencesAndErrors {
-  const adapted = adaptCompositionTemplate(template, [])
+  const adapted = adaptCompositionTemplate(template)
   let ast: unknown
   try {
-    ast = Handlebars.parse(adapted.template)
+    ast = parseTemplate(adapted.template)
   } catch (error) {
     return {
       errors: [{ message: formatError(error), type: 'parse_error' }],
@@ -57,90 +60,74 @@ interface AdaptedTemplate {
   template: string
 }
 
-interface Placeholder {
-  placeholder: string
-  value: string
-}
-
 /** Block helpers that run their program body against a different context. */
 export const CONTEXT_SHIFTING_HELPERS: ReadonlySet<string> = new Set(['each', 'with'])
 const IGNORED_PATHS: ReadonlySet<string> = new Set(['', '.', 'else', 'this'])
 
-function adaptCompositionTemplate(template: string, additionalCollisionValues: string[]): AdaptedTemplate {
-  const placeholders: Placeholder[] = []
-  const makePlaceholder = createPlaceholderFactory([template, ...additionalCollisionValues])
-  let adapted = ''
+const RUNTIME_DELIMITERS = ['{{{{', '}}}}', '{{{', '}}}', '{{', '}}'] as const
+const PROTECTED_DELIMITERS = ['@{', ...RUNTIME_DELIMITERS] as const
+type ProtectedDelimiter = (typeof PROTECTED_DELIMITERS)[number]
+
+function adaptCompositionTemplate(template: string): AdaptedTemplate {
+  const token = `LOGFIRE_REFERENCE_SYNTAX_TOKEN_${createPlaceholderId()}_`
+  const placeholderFor = (delimiter: ProtectedDelimiter): string => `${token}${String(PROTECTED_DELIMITERS.indexOf(delimiter))}_`
+  const chunks: string[] = []
+  let literalStart = 0
   let index = 0
+  const flushLiteral = (end: number): void => {
+    chunks.push(template.slice(literalStart, end))
+  }
 
   while (index < template.length) {
     if (template.startsWith('@{', index)) {
       if (isEscapedAt(template, index)) {
-        adapted = adapted.slice(0, -1) + protectValue('@{', placeholders, makePlaceholder)
+        // The escaping backslash is dropped.
+        flushLiteral(index - 1)
+        chunks.push(placeholderFor('@{'))
         index += 2
+        literalStart = index
         continue
       }
 
+      flushLiteral(index)
       const closeIndex = template.indexOf('}@', index + 2)
       if (closeIndex === -1) {
-        adapted += `{{${template.slice(index + 2)}`
+        chunks.push(`{{${template.slice(index + 2)}`)
+        literalStart = template.length
         break
       }
 
-      adapted += `{{${template.slice(index + 2, closeIndex)}}}`
+      chunks.push(`{{${template.slice(index + 2, closeIndex)}}}`)
       index = closeIndex + 2
+      literalStart = index
       continue
     }
 
     const runtimeDelimiter = readRuntimeDelimiter(template, index)
     if (runtimeDelimiter !== undefined) {
-      adapted += protectValue(runtimeDelimiter, placeholders, makePlaceholder)
+      flushLiteral(index)
+      chunks.push(placeholderFor(runtimeDelimiter))
       index += runtimeDelimiter.length
+      literalStart = index
       continue
     }
 
-    adapted += template.charAt(index)
     index += 1
   }
+  flushLiteral(template.length)
 
   return {
-    restore: (value) => restorePlaceholders(value, placeholders),
-    template: adapted,
+    restore: (value) =>
+      value
+        .split(token)
+        .map((part, position) => (position === 0 ? part : `${PROTECTED_DELIMITERS[Number(part.charAt(0))] ?? ''}${part.slice(2)}`))
+        .join(''),
+    template: chunks.join(''),
   }
 }
 
-function readRuntimeDelimiter(value: string, index: number): string | undefined {
-  for (const delimiter of ['{{{{', '}}}}', '{{{', '}}}', '{{', '}}']) {
-    if (value.startsWith(delimiter, index)) {
-      return delimiter
-    }
-  }
-  return undefined
-}
-
-function protectValue(value: string, placeholders: Placeholder[], makePlaceholder: () => string): string {
-  const placeholder = makePlaceholder()
-  placeholders.push({ placeholder, value })
-  return placeholder
-}
-
-function restorePlaceholders(value: string, placeholders: Placeholder[]): string {
-  let restored = value
-  for (const { placeholder, value: original } of placeholders) {
-    restored = restored.replaceAll(placeholder, original)
-  }
-  return restored
-}
-
-function createPlaceholderFactory(collisionValues: string[]): () => string {
-  const unique = `${Date.now().toString(36)}-${(sentinelCounter++).toString(36)}`
-  let index = 0
-  return () => {
-    let placeholder = `LOGFIRE_REFERENCE_SYNTAX_TOKEN_${unique}_${(index++).toString(36)}_LOGFIRE`
-    while (collisionValues.some((value) => value.includes(placeholder))) {
-      placeholder = `LOGFIRE_REFERENCE_SYNTAX_TOKEN_${unique}_${(index++).toString(36)}_LOGFIRE`
-    }
-    return placeholder
-  }
+function readRuntimeDelimiter(value: string, index: number): ProtectedDelimiter | undefined {
+  return RUNTIME_DELIMITERS.find((delimiter) => value.startsWith(delimiter, index))
 }
 
 function isEscapedAt(value: string, index: number): boolean {
@@ -272,19 +259,6 @@ function getPathOriginal(path: unknown): string | undefined {
 
 function shouldCollectPath(path: string): boolean {
   return !IGNORED_PATHS.has(path) && !path.startsWith('@') && !path.startsWith('this.') && (!path.includes('/') || path.startsWith('../'))
-}
-
-function collectStringLeaves(value: unknown): string[] {
-  if (typeof value === 'string') {
-    return [value]
-  }
-  if (Array.isArray(value)) {
-    return value.flatMap(collectStringLeaves)
-  }
-  if (isRecord(value)) {
-    return Object.values(value).flatMap(collectStringLeaves)
-  }
-  return []
 }
 
 function formatError(error: unknown): string {

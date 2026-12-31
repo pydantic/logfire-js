@@ -3,12 +3,16 @@ import { context as ContextAPI, createContextKey, propagation, trace as TraceAPI
 import { murmurhash3x64128 } from '../murmurhash'
 import { getOwn, setOwn } from '../ownRecord'
 import { startSpan } from '../index'
+import { logfireApiConfig } from '../logfireApiConfig'
 import { PlatformAPIClient, encodePathSegment } from '../platform/http'
 import { PlatformHTTPError } from '../platform/errors'
 import { expandReferences, findReferences, findReferencesAndErrors, firstCompositionError, MAX_COMPOSITION_DEPTH } from './composition'
-import type { ComposedReference, ResolvedReference } from './composition'
+import type { ComposedReference, ExpandReferencesResult, ResolvedReference, TemplateSource } from './composition'
 import { VariableCompositionError, VariableRenderError } from './errors'
+import { copyValue } from './copyValue'
+import { parseSerializedValue } from './json'
 import { renderSerializedTemplate } from './template'
+import { TemplateEngineError } from './templateEngine'
 import { validateTemplateInputs } from './templateValidation'
 import type { TemplateFieldIssue } from './templateValidation'
 
@@ -108,7 +112,7 @@ export class ResolvedVariable<T> {
     if (this.serializedValue === undefined || this.deserializer === undefined) {
       throw new VariableRenderError(`Resolved variable '${this.name}' does not have a serialized value to render`)
     }
-    return this.deserializer(renderSerializedTemplate(this.serializedValue, inputs))
+    return this.deserializer(renderResolved(this, this.serializedValue, inputs))
   }
 
   async withContext<R>(callback: () => Promise<R> | R): Promise<R> {
@@ -117,6 +121,31 @@ export class ResolvedVariable<T> {
     const nextBaggage = baggage.setEntry(`logfire.variables.${this.name}`, { value: this.label ?? '<code_default>' })
     return ContextAPI.with(propagation.setBaggage(active, nextBaggage), callback)
   }
+}
+
+/** What `render()` evaluates when it is not simply `serializedValue`: nothing, or a template with tokens. */
+type RenderSource = 'literal' | TemplateSource | undefined
+
+// Kept outside `ResolvedVariable`, which is public: a source holds the raw function results.
+const renderSources = new WeakMap<ResolvedVariable<unknown>, RenderSource>()
+
+function withRenderSource<R extends ResolvedVariable<unknown>>(resolved: R, source: RenderSource): R {
+  renderSources.set(resolved, source)
+  return resolved
+}
+
+function isLiteral(resolved: ResolvedVariable<unknown>): boolean {
+  return renderSources.get(resolved) === 'literal'
+}
+
+function renderResolved(resolved: ResolvedVariable<unknown>, serializedValue: string, inputs: Record<string, unknown>): string {
+  const source = renderSources.get(resolved)
+  if (source === 'literal') {
+    return serializedValue
+  }
+  return source === undefined
+    ? renderSerializedTemplate(serializedValue, inputs)
+    : renderSerializedTemplate(source.serializedValue, inputs, source.literals)
 }
 
 export interface SerializedResolvedVariableInit {
@@ -826,8 +855,14 @@ class HttpStatusError extends Error {
 
 type ResolutionStage = 'composition' | 'template rendering' | 'validation' | ''
 
+interface SerializedText {
+  literal: boolean
+  value: string
+}
+
 interface DefaultCacheHit<T> {
   ok: true
+  serialized: SerializedText | undefined
   value: T
 }
 
@@ -843,6 +878,15 @@ interface ResolutionContext {
   defaultCache: Map<object, DefaultCacheEntry<unknown>>
   provider: VariableProvider
   targetingKey: string | undefined
+  telemetry: ResolutionTelemetry
+}
+
+/** What a span needs to know about a resolution and the resolved variable does not carry. */
+interface ResolutionTelemetry {
+  /** The rejected value and everything it was composed from. The codec's error can quote them. */
+  exceptionSources: ComposedReference[]
+  /** `ResolvedVariable.composedFrom` lists the failed attempt's references after a fallback. */
+  valueSources: ComposedReference[]
 }
 
 interface ResolveAttempt<T> {
@@ -858,6 +902,7 @@ export class Variable<T> {
   description: string | undefined
   name: string
   templateInputsSchema?: JsonSchema
+  private warnedFunctionTemplate = false
 
   constructor(name: string, options: VariableOptions<T>) {
     validateVariableName(name)
@@ -904,7 +949,8 @@ export class Variable<T> {
       targeting_key: targetingKey,
     })
     try {
-      const result = await this.resolve(targetingKey, attributes, label)
+      const telemetry: ResolutionTelemetry = { exceptionSources: [], valueSources: [] }
+      const result = await this.resolve(targetingKey, attributes, label, telemetry)
       span.setAttribute('name', result.name)
       span.setAttribute('reason', result.reason)
       if (result.label !== undefined) {
@@ -916,12 +962,25 @@ export class Variable<T> {
       if (result.composedFrom.length > 0) {
         span.setAttribute('composed_from', JSON.stringify(result.composedFrom.map(toComposedFromAttribute)))
       }
-      try {
-        span.setAttribute('value', serializeWithCodec(this.codec, result.value))
-      } catch {
-        span.setAttribute('value', formatUnknown(result.value))
+      if (isNameScrubbed(this.name)) {
+        span.setAttribute('value', '[Scrubbed: the variable name matches a scrubbing pattern]')
+      } else if (hasScrubbedSource(telemetry.valueSources)) {
+        span.setAttribute('value', '[Scrubbed: composed from a scrubbed variable value]')
+      } else {
+        try {
+          span.setAttribute('value', serializeWithCodec(this.codec, result.value))
+        } catch {
+          span.setAttribute('value', formatUnknown(result.value))
+        }
       }
-      if (result.exception !== undefined) {
+      if (
+        result.exception !== undefined &&
+        (hasScrubbedSource(telemetry.exceptionSources) || (isNameScrubbed(this.name) && !isTemplateError(result.exception)))
+      ) {
+        span.recordException(
+          new Error(`Variable resolution failed (${errorName(result.exception)}). Details withheld because scrubbing redacts the value`)
+        )
+      } else if (result.exception !== undefined) {
         span.recordException(result.exception instanceof Error ? result.exception : formatUnknown(result.exception))
       }
       return result
@@ -933,13 +992,15 @@ export class Variable<T> {
   private async resolve(
     targetingKey: string | undefined,
     attributes: Record<string, unknown>,
-    label: string | undefined
+    label: string | undefined,
+    telemetry: ResolutionTelemetry = { exceptionSources: [], valueSources: [] }
   ): Promise<ResolvedVariable<T>> {
     const context: ResolutionContext = {
       attributes,
       defaultCache: new Map(),
       provider: getVariableProvider(),
       targetingKey,
+      telemetry,
     }
     return await this.resolveInner(context, label)
   }
@@ -971,7 +1032,7 @@ export class Variable<T> {
       }
 
       if (serialized.reason === 'code_default') {
-        return await this.resolveCodeDefaultValue(serialized.value, context, {
+        return await this.resolveCodeDefaultValue({ literal: isLiteral(serialized), value: serialized.value }, context, {
           providerException: serialized.exception,
         })
       }
@@ -1001,35 +1062,26 @@ export class Variable<T> {
       }
       return await this.resolveCodeDefaultValue(await this.getSerializedDefault(context), context, options)
     } catch (error) {
-      let value: T
-      try {
-        value = await this.getDefaultCached(context)
-      } catch (defaultError) {
-        emitResolutionWarning(
-          `Variable '${this.name}' could not be resolved and its code default raised; returning undefined: ${formatUnknown(defaultError)}`
-        )
-        value = undefined as T
-      }
-      return new ResolvedVariable({
-        exception: error,
-        name: this.name,
-        reason: 'other_error',
-        value,
-      })
+      const fallback = await this.resolveRawCodeDefault(context, { reason: 'other_error' })
+      fallback.exception = error
+      return fallback
     }
   }
 
   private async resolveContextOverride(value: ResolveFunction<T> | T, context: ResolutionContext): Promise<ResolvedVariable<T>> {
     const overrideValue = await resolveMaybeFunction(value, context.targetingKey, context.attributes)
-    const serializedValue = trySerializeWithCodec(this.codec, overrideValue)
-    if (serializedValue === undefined) {
-      return new ResolvedVariable({ name: this.name, reason: 'context_override', value: overrideValue })
+    const serializedText = this.serializeLocalValue(overrideValue, typeof value === 'function')
+    if (serializedText === undefined) {
+      return new ResolvedVariable({ name: this.name, reason: 'context_override', value: copyLocalValue(this.codec, overrideValue) })
     }
 
-    const serialized = new SerializedResolvedVariable({ name: this.name, reason: 'context_override', value: serializedValue })
+    const serialized = toSerializedResolved(serializedText, { name: this.name, reason: 'context_override' })
     const attempt = await this.tryResolveSerialized(serialized, context, true)
     if (attempt.result !== undefined) {
-      return new ResolvedVariable({ ...resolvedVariableInit(attempt.result), reason: 'context_override' })
+      return withRenderSource(
+        new ResolvedVariable({ ...resolvedVariableInit(attempt.result), reason: 'context_override' }),
+        renderSources.get(attempt.result)
+      )
     }
     return await this.resolveCodeDefaultValue(await this.getSerializedDefault(context), context, {
       triggerComposedFrom: attempt.composedFrom,
@@ -1042,10 +1094,16 @@ export class Variable<T> {
     const registered = registeredVariables.get(name)
     const overrides = getOverrideContext()
     if (registered instanceof Variable && Object.hasOwn(overrides, name)) {
-      const overrideValue = await resolveMaybeFunction(overrides[name], context.targetingKey, context.attributes)
-      const serialized = trySerializeWithCodec(registered.codec, overrideValue)
+      let overrideValue: unknown
+      try {
+        overrideValue = await resolveMaybeFunction(overrides[name], context.targetingKey, context.attributes)
+      } catch (error) {
+        context.telemetry.exceptionSources.push({ fatal: false, name, reason: 'context_override', value: '""' })
+        throw error
+      }
+      const serialized = registered.serializeLocalValue(overrideValue, typeof overrides[name] === 'function')
       if (serialized !== undefined) {
-        return new SerializedResolvedVariable({ name, reason: 'context_override', value: serialized })
+        return toSerializedResolved(serialized, { name, reason: 'context_override' })
       }
       emitResolutionWarning(
         `Context override for variable '${name}' could not be serialized while resolving '${this.name}' composition; falling through to provider/code default.`
@@ -1067,12 +1125,7 @@ export class Variable<T> {
     if (registered instanceof Variable) {
       const serializedDefault = await registered.getSerializedDefault(context)
       if (serializedDefault !== undefined) {
-        return new SerializedResolvedVariable({
-          exception: providerResult.exception,
-          name,
-          reason: 'code_default',
-          value: serializedDefault,
-        })
+        return toSerializedResolved(serializedDefault, { exception: providerResult.exception, name, reason: 'code_default' })
       }
     }
     return providerResult
@@ -1089,13 +1142,17 @@ export class Variable<T> {
 
     let serializedValue = serialized.value
     let composedFrom: ComposedReference[] = []
+    let template: TemplateSource | undefined
     try {
-      const expanded = await expandReferences(
-        serializedValue,
-        async (name): Promise<ResolvedReference> => serializedResolvedToReference(await this.lookupSerialized(name, context)),
-        { rootName: this.name, strict }
-      )
+      const expanded: ExpandReferencesResult = isLiteral(serialized)
+        ? { composedFrom: [], serializedValue }
+        : await expandReferences(
+            serializedValue,
+            async (name): Promise<ResolvedReference> => serializedResolvedToReference(await this.lookupSerialized(name, context)),
+            { rootName: this.name, strict }
+          )
       serializedValue = expanded.serializedValue
+      template = expanded.template
       composedFrom = expanded.composedFrom
       const compositionError = firstCompositionError(composedFrom, { includeSoft: strict })
       if (compositionError !== undefined) {
@@ -1110,7 +1167,7 @@ export class Variable<T> {
     }
 
     try {
-      const deserializer = (value: string): T => this.codec.parse(JSON.parse(value))
+      const deserializer = (value: string): T => this.codec.parse(parseSerializedValue(value))
       const value = deserializer(serializedValue)
       const init: ResolvedVariableInit<T> = {
         composedFrom,
@@ -1126,8 +1183,15 @@ export class Variable<T> {
       if (serialized.version !== undefined) {
         init.version = serialized.version
       }
-      return { composedFrom, result: new ResolvedVariable(init), stage: '' }
+      context.telemetry.valueSources = composedFrom
+      return { composedFrom, result: withRenderSource(new ResolvedVariable(init), template ?? 'literal'), stage: '' }
     } catch (error) {
+      context.telemetry.exceptionSources.push(...composedFrom, {
+        fatal: false,
+        name: serialized.name,
+        reason: serialized.reason,
+        value: serializedValue,
+      })
       return {
         composedFrom,
         exception: error,
@@ -1137,7 +1201,7 @@ export class Variable<T> {
   }
 
   private async resolveCodeDefaultValue(
-    serializedDefault: string | undefined,
+    serializedDefault: SerializedText | undefined,
     context: ResolutionContext,
     options: {
       label?: string | undefined
@@ -1171,7 +1235,7 @@ export class Variable<T> {
       return await this.resolveRawCodeDefault(context, rawOptions)
     }
 
-    const defaultSerialized = new SerializedResolvedVariable({ name: this.name, reason: 'code_default', value: serializedDefault })
+    const defaultSerialized = toSerializedResolved(serializedDefault, { name: this.name, reason: 'code_default' })
     let attempt = await this.tryResolveSerialized(defaultSerialized, context, true)
     if (attempt.result === undefined && attempt.stage === 'composition') {
       attempt = await this.tryResolveSerialized(defaultSerialized, context, false)
@@ -1204,7 +1268,7 @@ export class Variable<T> {
       if (options.triggerComposedFrom !== undefined && options.triggerComposedFrom.length > 0) {
         init.composedFrom = options.triggerComposedFrom
       }
-      return new ResolvedVariable(init)
+      return withRenderSource(new ResolvedVariable(init), renderSources.get(attempt.result))
     }
 
     if (options.triggerException === undefined && attempt.exception !== undefined) {
@@ -1243,10 +1307,11 @@ export class Variable<T> {
     } = {}
   ): Promise<ResolvedVariable<T>> {
     try {
+      const { serialized, value } = await this.getDefaultCached(context)
       const init: ResolvedVariableInit<T> = {
         name: this.name,
         reason: options.reason ?? 'code_default',
-        value: await this.getDefaultCached(context),
+        value: copyLocalValue(this.codec, value),
       }
       if (options.composedFrom !== undefined) {
         init.composedFrom = options.composedFrom
@@ -1260,10 +1325,10 @@ export class Variable<T> {
       if (options.version !== undefined) {
         init.version = options.version
       }
-      return new ResolvedVariable(init)
+      return withRenderSource(new ResolvedVariable(init), serialized?.literal === true ? 'literal' : undefined)
     } catch (error) {
       emitResolutionWarning(
-        `Variable '${this.name}' could not be resolved and its code default raised; returning undefined: ${formatUnknown(error)}`
+        `Variable '${this.name}' could not be resolved and its code default raised; returning undefined: ${describeError(error)}`
       )
       const init: ResolvedVariableInit<T> = {
         exception: error,
@@ -1281,20 +1346,19 @@ export class Variable<T> {
     }
   }
 
-  private async getDefaultCached(context: ResolutionContext): Promise<T> {
+  private async getDefaultCached(context: ResolutionContext): Promise<DefaultCacheHit<T>> {
     if (!context.defaultCache.has(this)) {
       try {
-        context.defaultCache.set(this, {
-          ok: true,
-          value: await resolveMaybeFunction(this.defaultValue, context.targetingKey, context.attributes),
-        })
+        const value = await resolveMaybeFunction(this.defaultValue, context.targetingKey, context.attributes)
+        const serialized = this.serializeLocalValue(value, typeof this.defaultValue === 'function')
+        context.defaultCache.set(this, { ok: true, serialized, value })
       } catch (error) {
         context.defaultCache.set(this, { error, ok: false })
       }
     }
     const cached = context.defaultCache.get(this) as DefaultCacheEntry<T> | undefined
     if (cached?.ok === true) {
-      return cached.value
+      return cached
     }
     if (cached?.error instanceof Error) {
       throw cached.error
@@ -1302,12 +1366,27 @@ export class Variable<T> {
     throw new Error(cached === undefined ? `Default value for variable '${this.name}' was not cached` : formatUnknown(cached.error))
   }
 
-  private async getSerializedDefault(context: ResolutionContext): Promise<string | undefined> {
+  private async getSerializedDefault(context: ResolutionContext): Promise<SerializedText | undefined> {
     try {
-      return trySerializeWithCodec(this.codec, await this.getDefaultCached(context))
+      return (await this.getDefaultCached(context)).serialized
     } catch {
       return undefined
     }
+  }
+
+  private serializeLocalValue(value: T, fromFunction: boolean): SerializedText | undefined {
+    const serialized = trySerializeWithCodec(this.codec, value)
+    if (serialized === undefined) {
+      return undefined
+    }
+    // A function returns a finished value. Templates belong in static defaults and provider values.
+    if (fromFunction && !this.warnedFunctionTemplate && (serialized.includes('@{') || serialized.includes('{{'))) {
+      this.warnedFunctionTemplate = true
+      emitResolutionWarning(
+        `Variable '${this.name}' function returned template syntax. Function results are plain text, so it is not composed or rendered.`
+      )
+    }
+    return { literal: fromFunction, value: serialized }
   }
 }
 
@@ -1338,6 +1417,13 @@ function resolvedVariableInit<T>(resolved: ResolvedVariable<T>): ResolvedVariabl
   return init
 }
 
+function toSerializedResolved(
+  { literal, value }: SerializedText,
+  init: Omit<ResolvedVariableInit<string | undefined>, 'value'>
+): SerializedResolvedVariable {
+  return withRenderSource(new SerializedResolvedVariable({ ...init, value }), literal ? 'literal' : undefined)
+}
+
 function trySerializeWithCodec<T>(codec: VariableCodec<T>, value: T): string | undefined {
   try {
     const serialized = serializeWithCodec(codec, value)
@@ -1345,6 +1431,23 @@ function trySerializeWithCodec<T>(codec: VariableCodec<T>, value: T): string | u
   } catch {
     return undefined
   }
+}
+
+/**
+ * Returns a value that the caller can change without changing the process-wide default or override.
+ * Values that resolve normally are already fresh, because the codec parses them on every call.
+ */
+function copyLocalValue<T>(codec: VariableCodec<T>, original: T): T {
+  const { sharesInstances, value } = copyValue(original)
+  // Only a codec with its own `serialize` knows how to rebuild class instances.
+  if (sharesInstances && codec.serialize !== undefined) {
+    try {
+      return codec.parse(parseSerializedValue(codec.serialize(original)))
+    } catch {
+      return value
+    }
+  }
+  return value
 }
 
 function emitResolutionWarning(message: string): void {
@@ -1361,14 +1464,14 @@ function fallbackReason(stage: ResolutionStage): VariableResolutionReason {
 
 function warnFallback(variableName: string, stage: ResolutionStage, exception: unknown, codeDefault: boolean = false): void {
   if (stage === 'validation') {
-    emitResolutionWarning(`Variable '${variableName}' value failed validation; falling back to code default: ${formatUnknown(exception)}`)
+    emitResolutionWarning(`Variable '${variableName}' value failed validation; falling back to code default: ${describeError(exception)}`)
     return
   }
   if (codeDefault) {
-    emitResolutionWarning(`Variable '${variableName}' code default ${stage} failed; returning the raw default: ${formatUnknown(exception)}`)
+    emitResolutionWarning(`Variable '${variableName}' code default ${stage} failed; returning the raw default: ${describeError(exception)}`)
     return
   }
-  emitResolutionWarning(`Variable '${variableName}' ${stage} failed; falling back to code default: ${formatUnknown(exception)}`)
+  emitResolutionWarning(`Variable '${variableName}' ${stage} failed; falling back to code default: ${describeError(exception)}`)
 }
 
 export class TemplateVariable<T, InputsT extends Record<string, unknown>> extends Variable<T> {
@@ -1383,12 +1486,15 @@ export class TemplateVariable<T, InputsT extends Record<string, unknown>> extend
     const resolved = await super.get(options)
     try {
       const serializedValue = resolved.serializedValue ?? serializeWithCodec(this.codec, resolved.value)
-      this.checkTemplateInputs(serializedValue, resolved.label)
-      const renderedSerializedValue = renderSerializedTemplate(serializedValue, inputs)
+      const source = renderSources.get(resolved)
+      if (source !== 'literal') {
+        this.checkTemplateInputs(source?.serializedValue ?? serializedValue, resolved.label)
+      }
+      const renderedSerializedValue = renderResolved(resolved, serializedValue, inputs)
       const renderedValue = this.codec.parse(JSON.parse(renderedSerializedValue))
       const init: ResolvedVariableInit<T> = {
         composedFrom: resolved.composedFrom,
-        deserializer: (value) => this.codec.parse(JSON.parse(value)),
+        deserializer: (value) => this.codec.parse(parseSerializedValue(value)),
         name: resolved.name,
         reason: resolved.reason,
         serializedValue: renderedSerializedValue,
@@ -1403,7 +1509,8 @@ export class TemplateVariable<T, InputsT extends Record<string, unknown>> extend
       if (resolved.version !== undefined) {
         init.version = resolved.version
       }
-      return new ResolvedVariable(init)
+      // The template inputs are part of the text now, so there is nothing left to render.
+      return withRenderSource(new ResolvedVariable(init), 'literal')
     } catch (error) {
       if (error instanceof TemplateInputsMismatchError) {
         throw error
@@ -1429,7 +1536,14 @@ export class TemplateVariable<T, InputsT extends Record<string, unknown>> extend
     if (resolved.reason === 'code_default' || resolved.reason === 'validation_error' || resolved.reason === 'other_error') {
       return resolved.value
     }
-    return await resolveDefaultForVariable(this, options)
+    try {
+      return copyLocalValue(this.codec, await resolveDefaultForVariable(this, options))
+    } catch (error) {
+      emitResolutionWarning(
+        `Variable '${this.name}' could not be rendered and its code default raised; returning undefined: ${describeError(error)}`
+      )
+      return undefined as T
+    }
   }
 
   private effectiveTemplateMismatchPolicy(): TemplateMismatchPolicy {
@@ -1874,7 +1988,7 @@ async function validateSerializedVariableValue(
     }
   }
   try {
-    variable.codec.parse(JSON.parse(valueToParse))
+    variable.codec.parse(parseSerializedValue(valueToParse))
   } catch (error) {
     errors.push({ error, label, variableName: variable.name })
   }
@@ -2176,7 +2290,7 @@ function warnForNonStrictVariablePush(report: ValidationReport): void {
   }
   for (const error of report.errors) {
     emitResolutionWarning(
-      `Variable push label warning: '${error.variableName}'${error.label === undefined ? '' : ` label '${error.label}'`} is incompatible: ${formatUnknown(error.error)}`
+      `Variable push label warning: '${error.variableName}'${error.label === undefined ? '' : ` label '${error.label}'`} is incompatible: ${describeError(error.error)}`
     )
   }
 }
@@ -2201,7 +2315,7 @@ async function collectTypeLabelCompatibilityErrors(provider: VariableProvider, u
   try {
     config = await provider.getAllVariablesConfig()
   } catch (error) {
-    emitResolutionWarning(`Variable type push could not check existing labels: ${formatUnknown(error)}`)
+    emitResolutionWarning(`Variable type push could not check existing labels: ${describeError(error)}`)
     return []
   }
 
@@ -2221,7 +2335,7 @@ async function collectTypeLabelCompatibilityErrors(provider: VariableProvider, u
         value = JSON.parse(source.serializedValue)
       } catch (error) {
         errors.push(
-          `Variable '${variableConfig.name}'${source.foundInLabel === undefined ? '' : ` label '${source.foundInLabel}'`} is not valid JSON for type '${typeConfig.name}': ${formatUnknown(error)}`
+          `Variable '${variableConfig.name}'${source.foundInLabel === undefined ? '' : ` label '${source.foundInLabel}'`} is not valid JSON for type '${typeConfig.name}': ${describeError(error)}`
         )
         continue
       }
@@ -2369,6 +2483,49 @@ async function getSerializedValueForLabel(
   return resolveVariableConfigForLabel(config, label)
 }
 
+/**
+ * Composition copies a field out of a referenced value, so the key that makes the scrubber redact
+ * it (`password`) is gone from the composed text. The composed value is recorded like its source.
+ */
+function hasScrubbedSource(references: ComposedReference[]): boolean {
+  return references.some(
+    (reference) =>
+      (reference.value !== undefined && (isNameScrubbed(reference.name) || isScrubbed(reference.value))) ||
+      (reference.composedFrom !== undefined && hasScrubbedSource(reference.composedFrom))
+  )
+}
+
+/** The value is recorded apart from the variable's name, so the scrubber cannot connect the two. */
+function isNameScrubbed(name: string): boolean {
+  const { scrubber } = logfireApiConfig
+  if (scrubber.isSafeAttributeKey?.('value') === true) {
+    return false
+  }
+  try {
+    const [scrubbed, notes] = scrubber.scrubValue(['attributes'], Object.fromEntries([[name, 'value']]))
+    return notes.length > 0 || getOwn(scrubbed, name) !== 'value'
+  } catch {
+    return true
+  }
+}
+
+function isScrubbed(serializedValue: string): boolean {
+  const { scrubber } = logfireApiConfig
+  if (scrubber.isSafeAttributeKey?.('value') === true) {
+    return false
+  }
+  try {
+    const [scrubbed, notes] = scrubber.scrubValue(['attributes', 'value'], serializedValue)
+    if (notes.length > 0 || scrubbed === serializedValue) {
+      return notes.length > 0
+    }
+    // A scrubbing callback can replace a value without leaving a note.
+    return JSON.stringify(JSON.parse(scrubbed)) !== JSON.stringify(JSON.parse(serializedValue))
+  } catch {
+    return true
+  }
+}
+
 function toComposedFromAttribute(reference: ComposedReference): Record<string, unknown> {
   return {
     name: reference.name,
@@ -2384,6 +2541,9 @@ function serializedResolvedToReference(serialized: SerializedResolvedVariable): 
     name: serialized.name,
     reason: serialized.reason,
     value: serialized.value,
+  }
+  if (isLiteral(serialized)) {
+    reference.literal = true
   }
   if (serialized.label !== undefined) {
     reference.label = serialized.label
@@ -2415,7 +2575,7 @@ function toVariableRenderError(error: unknown, variableName: string): VariableRe
   if (error instanceof VariableRenderError) {
     return error
   }
-  return new VariableRenderError(`Failed to render variable '${variableName}': ${formatUnknown(error)}`)
+  return new VariableRenderError(`Failed to render variable '${variableName}': ${describeError(error)}`)
 }
 
 function inferCodec<T>(defaultValue: ResolveFunction<T> | T): VariableCodec<T> {
@@ -2576,6 +2736,9 @@ function resolveValue(
   return { label: undefined, serializedValue: undefined, version: undefined }
 }
 
+// The key is hashed for every variable that a value references, and hashing time grows with length.
+const MAX_TARGETING_KEY_LENGTH = 4_096
+
 function resolveLabel(config: VariableConfig, targetingKey?: string, attributes: Record<string, unknown> = {}): string | undefined {
   let rollout = config.rollout
   for (const override of config.overrides) {
@@ -2584,7 +2747,10 @@ function resolveLabel(config: VariableConfig, targetingKey?: string, attributes:
       break
     }
   }
-  return selectRolloutLabel(rollout, targetingKey === undefined ? undefined : `${config.name}:${targetingKey}`)
+  return selectRolloutLabel(
+    rollout,
+    targetingKey === undefined ? undefined : `${config.name}:${targetingKey.slice(0, MAX_TARGETING_KEY_LENGTH)}`
+  )
 }
 
 function selectRolloutLabel(rollout: Rollout, seed?: string): string | undefined {
@@ -2665,7 +2831,7 @@ function matchesCondition(condition: Condition, attributes: Record<string, unkno
       return attributes[condition.attribute] !== condition.value
     case 'value-does-not-match-regex': {
       const value = attributes[condition.attribute]
-      return typeof value !== 'string' || !new RegExp(condition.pattern, 'u').test(value)
+      return typeof value !== 'string' || (isPatternValue(value) && !new RegExp(condition.pattern, 'u').test(value))
     }
     case 'value-equals':
       return attributes[condition.attribute] === condition.value
@@ -2675,11 +2841,21 @@ function matchesCondition(condition: Condition, attributes: Record<string, unkno
       return condition.values.every((value) => value !== attributes[condition.attribute])
     case 'value-matches-regex': {
       const value = attributes[condition.attribute]
-      return typeof value === 'string' && new RegExp(condition.pattern, 'u').test(value)
+      return typeof value === 'string' && isPatternValue(value) && new RegExp(condition.pattern, 'u').test(value)
     }
     default:
       return assertNever(condition)
   }
+}
+
+// Conditions match short identifiers such as a plan or an email address. Matching time grows with length.
+const MAX_PATTERN_VALUE_LENGTH = 512
+
+/**
+ * A longer value fails both the positive and the negative condition, so it never selects an override.
+ */
+function isPatternValue(value: string): boolean {
+  return value.length <= MAX_PATTERN_VALUE_LENGTH
 }
 
 function normalizeVariablesConfig(data: unknown): VariablesConfig {
@@ -3112,6 +3288,23 @@ function dedupeByJson<T>(values: T[]): T[] {
 
 function assertNever(value: never): never {
   throw new Error(`Unexpected value: ${formatUnknown(value)}`)
+}
+
+/**
+ * Names an error for a warning or another error. An error from application code can carry the
+ * rejected value (`new URL()` keeps its input, for example), which the span already records.
+ */
+function describeError(error: unknown): string {
+  return isTemplateError(error) ? `${error.name}: ${error.message}` : errorName(error)
+}
+
+/** The messages of these errors never quote a value. */
+function isTemplateError(error: unknown): error is Error {
+  return error instanceof VariableCompositionError || error instanceof VariableRenderError || error instanceof TemplateEngineError
+}
+
+function errorName(error: unknown): string {
+  return error instanceof Error ? error.name : `a thrown ${typeof error}`
 }
 
 function formatUnknown(value: unknown): string {

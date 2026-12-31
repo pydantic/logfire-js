@@ -134,9 +134,18 @@ describe('variable template rendering', () => {
   })
 
   it('does not invoke callable defaults twice when template rendering fails', async () => {
-    configureVariables(false)
+    configureVariables({
+      config: config({
+        bad_provider_prompt: {
+          labels: { prod: { serialized_value: JSON.stringify('Hello {{#if name}}'), version: 1 } },
+          name: 'bad_provider_prompt',
+          overrides: [],
+          rollout: { labels: { prod: 1 } },
+        },
+      }),
+    })
     let calls = 0
-    const prompt = defineTemplateVar<string, { name: string }>('bad_callable_default_prompt', {
+    const prompt = defineTemplateVar<string, { name: string }>('bad_provider_prompt', {
       codec: {
         parse(value) {
           if (typeof value !== 'string') {
@@ -147,14 +156,14 @@ describe('variable template rendering', () => {
       },
       default: () => {
         calls += 1
-        return 'Hello {{#if name}}'
+        return 'Hello'
       },
     })
 
     const resolved = await prompt.get({ name: 'Ada' })
 
     expect(calls).toBe(1)
-    expect(resolved).toMatchObject({ reason: 'other_error', value: 'Hello {{#if name}}' })
+    expect(resolved).toMatchObject({ reason: 'other_error', value: 'Hello' })
     expect(resolved.exception).toBeInstanceOf(VariableRenderError)
   })
 

@@ -1,0 +1,214 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { configureVariables, defineTemplateVar, defineVar, variablesClear } from './index'
+import type { VariableCodec } from './index'
+
+const messages = (value: string) => ({
+  chat: {
+    labels: { prod: { serialized_value: value, version: 1 } },
+    name: 'chat',
+    overrides: [],
+    rollout: { labels: { prod: 1 } },
+  },
+})
+
+const stringCodec: VariableCodec<string> = {
+  parse(value: unknown): string {
+    if (typeof value !== 'string') {
+      throw new TypeError('Expected string')
+    }
+    return value
+  },
+}
+
+describe('code default isolation', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    variablesClear()
+    configureVariables(false)
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    variablesClear()
+    configureVariables(false)
+  })
+
+  it('returns a fresh default when rendering a managed value fails', async () => {
+    configureVariables({ config: { variables: messages(JSON.stringify(['Hello {{name}}'])) }, instrument: false })
+    const fallback = [{ parts: ['system'] }]
+    const chat = defineTemplateVar<unknown[]>('chat', { default: fallback })
+
+    const first = await chat.get({ name: { toString: 0 } })
+    expect(first).toMatchObject({ reason: 'other_error', value: [{ parts: ['system'] }] })
+    first.value.push('extra')
+    ;(first.value[0] as { parts: string[] }).parts.push('extra')
+
+    expect(fallback).toEqual([{ parts: ['system'] }])
+  })
+
+  it('returns a fresh default when the provider lookup fails', async () => {
+    configureVariables({ config: { variables: messages(JSON.stringify(['Hello'])) }, instrument: false })
+    const fallback = ['system']
+    const chat = defineVar('chat', { default: fallback })
+
+    const first = await chat.get({ targetingKey: { toString: 0 } as unknown as string })
+    expect(first).toMatchObject({ reason: 'other_error', value: ['system'] })
+    first.value.push('extra')
+
+    expect(fallback).toEqual(['system'])
+  })
+
+  it('returns a fresh default when the default itself cannot be composed', async () => {
+    const fallback = ['@{#if flag}@unclosed']
+    const chat = defineVar('chat', { default: fallback })
+
+    const first = await chat.get()
+    expect(first).toMatchObject({ reason: 'other_error', value: ['@{#if flag}@unclosed'] })
+    first.value.push('extra')
+
+    expect(fallback).toEqual(['@{#if flag}@unclosed'])
+  })
+
+  it('returns a fresh default when the codec cannot serialize it', async () => {
+    const handler = () => 'handled'
+    const fallback = {
+      bytes: new Uint8Array([1]),
+      createdAt: new Date(0),
+      handler,
+      id: 1n,
+      limits: new Map([['daily', [10n]]]),
+      tags: new Set(['a']),
+    }
+    const chat = defineVar('chat', { default: fallback })
+
+    const first = await chat.get()
+    expect(first.value).toEqual(fallback)
+    first.value.limits.get('daily')?.push(20n)
+    first.value.tags.add('b')
+    first.value.createdAt.setTime(1)
+    first.value.bytes[0] = 2
+
+    expect(fallback).toEqual({
+      bytes: new Uint8Array([1]),
+      createdAt: new Date(0),
+      handler,
+      id: 1n,
+      limits: new Map([['daily', [10n]]]),
+      tags: new Set(['a']),
+    })
+  })
+
+  it('returns a fresh value for an override that the codec cannot serialize', async () => {
+    const chat = defineVar<{ items: bigint[] }>('chat', { default: { items: [] } })
+    const override = { items: [1n] }
+
+    await chat.override(override, async () => {
+      const first = await chat.get()
+      expect(first).toMatchObject({ reason: 'context_override', value: { items: [1n] } })
+      first.value.items.push(2n)
+    })
+
+    expect(override).toEqual({ items: [1n] })
+  })
+
+  it('copies cyclic defaults and keeps class instances with private state usable', async () => {
+    class Counter {
+      readonly #count = 1
+      read(): number {
+        return this.#count
+      }
+    }
+    const fallback: { counter: Counter; self?: unknown } = { counter: new Counter() }
+    fallback.self = fallback
+    const chat = defineVar('chat', { default: fallback })
+
+    const { value } = await chat.get()
+
+    expect(value).not.toBe(fallback)
+    expect(value.self).toBe(value)
+    expect(value.counter.read()).toBe(1)
+  })
+
+  it('rebuilds class instances through a codec that serializes them', async () => {
+    class Thread {
+      messages: string[]
+      constructor(items: string[]) {
+        this.messages = items
+      }
+    }
+    const fallback = new Thread(['system'])
+    const chat = defineVar('chat', {
+      codec: {
+        parse: (value) => new Thread((value as { messages: string[] }).messages),
+        serialize: (value: Thread) => JSON.stringify(value),
+      },
+      default: fallback,
+    })
+
+    const first = await chat.get({ targetingKey: 'user' })
+    configureVariables({ config: { variables: messages('{"messages":[]}') }, instrument: false })
+    const second = await chat.get({ targetingKey: { toString: 0 } as unknown as string })
+    first.value.messages.push('extra')
+    second.value.messages.push('extra')
+
+    expect(second).toMatchObject({ reason: 'other_error' })
+    expect(second.value).toBeInstanceOf(Thread)
+    expect(fallback.messages).toEqual(['system'])
+  })
+
+  it('copies a deeply nested default', async () => {
+    const nested = JSON.parse(`${'['.repeat(20_000)}${']'.repeat(20_000)}`) as unknown
+    const variable = defineVar<unknown>('nested', {
+      codec: {
+        parse() {
+          throw new TypeError('Expected string')
+        },
+      },
+      default: () => nested,
+    })
+
+    const { value } = await variable.get()
+
+    let depth = 0
+    for (let item = value; Array.isArray(item); item = (item as unknown[])[0]) {
+      depth += 1
+    }
+
+    expect(depth).toBe(20_000)
+    expect(value === nested).toBe(false)
+  })
+
+  it('keeps the lookup error when the function default also throws', async () => {
+    configureVariables({ config: { variables: messages(JSON.stringify('Hello')) }, instrument: false })
+    const chat = defineVar<string>('chat', {
+      codec: stringCodec,
+      default: () => {
+        throw new Error('default unavailable')
+      },
+    })
+
+    const resolved = await chat.get({ targetingKey: { toString: 0 } as unknown as string })
+
+    expect(resolved).toMatchObject({ reason: 'other_error', value: undefined })
+    expect(resolved.exception).toBeInstanceOf(TypeError)
+  })
+
+  it('resolves to undefined when rendering fails and the function default throws', async () => {
+    configureVariables({ config: { variables: messages(JSON.stringify('Hello {{name}}')) }, instrument: false })
+    const chat = defineTemplateVar<string>('chat', {
+      codec: stringCodec,
+      default: () => {
+        throw new Error('default unavailable')
+      },
+    })
+
+    await expect(chat.get({ name: { toString: 0 } })).resolves.toMatchObject({
+      label: 'prod',
+      name: 'chat',
+      reason: 'other_error',
+      value: undefined,
+      version: 1,
+    })
+  })
+})
