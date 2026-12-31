@@ -209,6 +209,7 @@ class CssUrlScanner {
   // Text outside strings and `url()` that looks like part of a URL.
   private holdsPath = false
   private holdsSlash = false
+  private holdsClassOrLayer = false
 
   private readonly css: string
   private readonly rules: CssUrlRules
@@ -337,11 +338,17 @@ class CssUrlScanner {
     this.malformed = false
     this.holdsPath = false
     this.holdsSlash = false
+    this.holdsClassOrLayer = false
+  }
+
+  // No class or layer name holds a slash, so with one the text is a path.
+  private hasPath(): boolean {
+    return this.holdsPath || (this.holdsClassOrLayer && this.holdsSlash)
   }
 
   private endStatement(end: number): void {
     const isUnnamed = this.property === undefined || this.property === ''
-    if (!this.malformed && !this.holdsPath && !(isUnnamed && this.hasLooseSlash())) {
+    if (!this.malformed && !this.hasPath() && !(isUnnamed && this.hasLooseSlash())) {
       return
     }
     if (isUnnamed) {
@@ -355,7 +362,7 @@ class CssUrlScanner {
 
   private endPrelude(end: number): void {
     // A class can have the name of an image extension, so a path only counts in an at-rule.
-    if (this.malformed || (this.holdsPath && this.atRule !== undefined) || this.hasLooseSlash()) {
+    if (this.malformed || (this.hasPath() && this.atRule !== undefined) || this.hasLooseSlash()) {
       // The browser keeps a media rule with an unreadable query, and later changes address rules by
       // index, so the rule has to stay.
       this.discard(this.atRule?.end ?? this.statementStart, end, this.atRule?.name === 'media' ? ' not all' : '')
@@ -452,8 +459,11 @@ class CssUrlScanner {
         this.firstName = name
       }
       if (this.masks()) {
-        const isExtension = this.css[start - 1] === '.' && IMAGE_EXTENSION_PATTERN.test(name) && !this.namesClassOrLayer()
-        this.holdsPath ||= isExtension || (this.property !== undefined && name.length > 4 && URL_LIKE_PATTERN.test(name))
+        const isExtension = this.css[start - 1] === '.' && IMAGE_EXTENSION_PATTERN.test(name)
+        const isClassOrLayer = isExtension && this.namesClassOrLayer()
+        this.holdsClassOrLayer ||= isClassOrLayer
+        this.holdsPath ||=
+          (isExtension && !isClassOrLayer) || (this.property !== undefined && name.length > 4 && URL_LIKE_PATTERN.test(name))
       }
       return
     }

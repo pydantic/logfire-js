@@ -178,6 +178,9 @@ describe('maskCssImageUrls', () => {
       '.a{content:"x"}@supports selector(.png){a{color:red}}@supports selector(:is(a.svg, b)){a{color:red}}@scope (.ico) to (.gif){a{color:red}}@layer base.webp{a{color:red}}'
     expect(mask(css)).toBe(css)
     expect(mask('.a{content:"x"}@supports (a.png){a{color:red}}')).toBe('.a{content:"x"}@supports{a{color:red}}')
+    for (const prelude of ['@layer users/ada.png', '@layer ada.png/7f3a', '@scope (users/ada.png)', '@supports selector(ada.png/7f3a)']) {
+      expect(mask(`.a{content:"x"}${prelude}{a{color:red}}`)).toBe(`.a{content:"x"}${prelude.split(' ')[0] ?? ''}{a{color:red}}`)
+    }
   })
 
   it('masks URL strings with spaces, relative paths, and escaped names in custom properties', () => {

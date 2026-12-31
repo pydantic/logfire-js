@@ -814,6 +814,50 @@ describe('ReplayTransport full mode', () => {
       expect(onError).not.toHaveBeenCalled()
     })
 
+    it('uploads no events before a snapshot when the one for the binding fails', async () => {
+      vi.useFakeTimers()
+      try {
+        const { calls, fetchImpl } = recordingFetch()
+        const onError = vi.fn()
+        let user = { id: 'user-a' }
+        let fails = true
+        const transport: ReplayTransport = new ReplayTransport(
+          { ...makeConfig(fetchImpl), getUser: () => user, now: () => Date.now(), onError },
+          'sess-failed-binding-snapshot',
+          'full',
+          null,
+          immediateCompression(),
+          {},
+          {
+            awaitBinding: true,
+            takeFullSnapshot: () => {
+              if (fails) {
+                throw new Error('snapshot failed')
+              }
+              transport.add(meta)
+              transport.add(fullSnapshot)
+            },
+          }
+        )
+        transport.add(fullSnapshot)
+        user = { id: 'user-b' }
+        transport.discardOtherUser()
+        transport.bind({ initialSeq: 0, onFailure: () => undefined, write: () => true })
+        expect(onError).toHaveBeenCalledTimes(1)
+        transport.add(click)
+        await transport.flush()
+        expect(calls).toEqual([])
+        fails = false
+        await vi.advanceTimersByTimeAsync(60_000)
+        transport.add(click)
+        await transport.flush()
+        expect(calls.flatMap((call) => decodeBody(call.init.body).events)).toEqual([meta, fullSnapshot, click])
+        transport.discard()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
     it('takes a snapshot when the first event after a flush belongs to another user', async () => {
       vi.useFakeTimers()
       try {

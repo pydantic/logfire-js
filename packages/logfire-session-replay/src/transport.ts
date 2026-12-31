@@ -1545,7 +1545,12 @@ export class ReplayTransport {
       this.buffer = []
       this.bufferHasFullSnapshot = false
       this.pendingBytes = 0
-      this.takeFullSnapshot?.()
+      if (this.isStreaming()) {
+        this.resyncPending = true
+        this.takeResyncSnapshot(false)
+      } else {
+        this.takeFullSnapshot?.()
+      }
     }
     if (this.mode !== 'full' || this.held || this.buffer.length === 0) {
       return
