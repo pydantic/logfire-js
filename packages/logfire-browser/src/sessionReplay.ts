@@ -113,9 +113,10 @@ export interface BrowserSessionReplayOptions {
    * cannot tell a new account from a refreshed token. So when the token depends
    * on the account, also return an id from `rum.session.getUser` (or from
    * `getDistinctId`, when `getUser` is not set) that changes at the same time as
-   * the token. Otherwise await `stop()` before the token changes, because the
-   * last upload reads it too. Do so before a sign-out as well: a sign-out keeps
-   * the recorded events. Replay starts again only with a new `configure()`.
+   * the token. If they cannot change at the same time, await `stop()` before
+   * either changes, because the last upload reads the token too, and start replay
+   * again after both have changed. Do so before a sign-out as well: a sign-out
+   * keeps the recorded events. Replay starts again only with a new `configure()`.
    *
    * Replay cannot recognize a request that continues after the function returns,
    * such as a token refresh in the background. Add its address to
