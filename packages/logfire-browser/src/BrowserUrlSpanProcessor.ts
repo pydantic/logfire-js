@@ -141,10 +141,10 @@ function hasRemovedPart(recorded: string): boolean {
 }
 
 const REMOVED_URL_KEYS = new Set(['url.query', 'url.fragment'])
-const NESTED_URL_PATTERN = /"(?:http\.url|url\.full|http\.target|http\.referrer|url\.query|url\.fragment)"\s*:/gu
+const NESTED_URL_PATTERN = /"(?:[^"]*\.url|url\.full|http\.target|http\.referrer|url\.query|url\.fragment)"\s*:/gu
 
 /**
- * `logfire` serializes objects before a span starts, so the policy reads the standard URL keys inside
+ * `logfire` serializes objects before a span starts, so the policy reads the URL keys inside
  * JSON text. Where a URL ends in incomplete JSON is not certain, so the whole value is redacted.
  */
 function sanitizeNestedUrls(value: string): string {
@@ -158,7 +158,7 @@ function sanitizeNestedUrls(value: string): string {
       if (REMOVED_URL_KEYS.has(key)) {
         return undefined
       }
-      if (!URL_ATTRIBUTE_KEYS.has(key)) {
+      if (!isUrlAttribute(key)) {
         return item
       }
       if (typeof item !== 'string') {

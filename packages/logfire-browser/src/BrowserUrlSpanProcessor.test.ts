@@ -79,6 +79,21 @@ describe('BrowserUrlSpanProcessor', () => {
     expect(attributes['logfire.json_schema']).toBe('{"properties":{"url.full":{"type":"string"}}}')
   })
 
+  it('applies the policy to every .url name inside serialized objects', () => {
+    const attributes = {
+      cut: '{"page.url":"/a?code=K7',
+      request: JSON.stringify({ 'page.url': 'https://a.example/a?code=K7Q2', nested: [{ 'image.url': '/b#top' }], url: '/c?d=1' }),
+      unchanged: '{ "page.url": "/a" }',
+    }
+    const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(attributes).toEqual({
+      cut: '[REDACTED]',
+      request: JSON.stringify({ 'page.url': 'https://a.example/a', nested: [{ 'image.url': '/b' }], url: '/c?d=1' }),
+      unchanged: '{ "page.url": "/a" }',
+    })
+  })
+
   it.each([
     ['a URL with a query', 'to {url.full}', { 'url.full': '/a?code=K7Q2' }],
     ['any .url attribute', 'to {page.url}', { 'page.url': 'https://a.example/#top' }],
