@@ -317,6 +317,13 @@ it.each([
   ['{request.url} {to} {time:.1f}', { request: { url: '/send' }, time: 1.234, to: ['a@b.example'] }, '/send a@b.example 1.2'],
   ['{request.url} {note} {none}', { none: null, note: '[urgent] ok?', request: { url: '/a' } }, '/a [urgent] ok? null'],
   ['{request.url} {time:.1f} {text}', { request: { url: '/a' }, text: 'b'.repeat(1990), time: 1.234 }, `/a 1.2 ${'b'.repeat(1990)}`],
+  [
+    '{request.url} failed: {error}',
+    { error: new Error('React error #418?'), request: { url: '/a' } },
+    '/a failed: Error: React error #418?',
+  ],
+  ['{request.url} to {target}', { request: { url: '/a' }, target: new URL('https://x.example/?a=1') }, '/a to https://x.example/?a=1'],
+  ['{user}{host} {request.url} {time:.1f}', { host: '@x.example', request: { url: '/a' }, time: 1.234, user: 'a' }, 'a@x.example /a 1.2'],
   ['{page.url.time:.1f}', { page: { url: { time: 1.234 } } }, '1.2'],
   ['{page.url.title}', { page: { url: { title: '#1 product' } } }, '#1 product'],
   ['{url.port}', { url: { full: 'https://shop.example/cb?page=2', port: 8443 } }, '8443'],
@@ -367,14 +374,34 @@ it.each([
   expect(exporters.sent.map(({ attributes }) => attributes['logfire.msg'])).toEqual([template])
 })
 
-it('reads a message in linear time', () => {
+it('decides soon about a message with many long values', () => {
   cleanup = configureFrontend(frontend('pylf_v1_us_north'))
-  const names = Array.from({ length: 40 }, (_, index) => `f${String(index)}`)
-  const values = Object.fromEntries(names.map((name) => [name, { toString: () => 'a'.repeat(1900) }]))
+  const names = Array.from({ length: 50 }, (_, index) => `f${String(index)}`)
+  const values = Object.fromEntries(names.map((name, index) => [name, (index % 2 === 0 ? 'word ' : 'word?').repeat(399)]))
   const start = performance.now()
-  info(`{request.url}${names.map((name) => `{${name}}`).join('')}`, { ...values, request: { url: '/a' } })
+  info(`{request.url} {time:.1f} ${names.map((name) => `{${name}}`).join(' ')}`, { ...values, request: { url: '/a' }, time: 1.234 })
 
-  expect(performance.now() - start).toBeLessThan(2_000)
+  expect(performance.now() - start).toBeLessThan(1_000)
+})
+
+it.each(['{error} {items.0.1.url}', '{items.0.1.url}/{error}', '{items.0.1.url}{error}'])(
+  'does not take the text of an error in %s for the sign in a URL',
+  async (template) => {
+    cleanup = configureFrontend(frontend('pylf_v1_us_north'))
+    info(template, { error: new Error('a?b'), items: [['session', { url: 'https://shop.example/cb?page=K7Q2' }]] })
+    await cleanup()
+
+    expect(exporters.sent.map(({ attributes }) => attributes['logfire.msg'])).toEqual([template])
+  }
+)
+
+it('judges the nested URL of the application when the SDK adds an attribute with the same name', async () => {
+  const template = '{logfire.page.url.full}'
+  cleanup = configureFrontend(frontend('pylf_v1_us_north', { rum: { session: true } }))
+  info(template, { logfire: { page: { url: { full: 'https://shop.example/cb?page=K7Q2' } } } })
+  await cleanup()
+
+  expect(exporters.sent.map(({ attributes }) => attributes['logfire.msg'])).toEqual([template])
 })
 
 const cleaned: [string, (value: string) => string][] = [
