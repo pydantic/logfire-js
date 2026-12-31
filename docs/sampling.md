@@ -51,7 +51,7 @@ logfire.configure({
 })
 ```
 
-The callback does not run for spans and logs that it starts itself before it returns. They are exported only when their trace is kept. Do not log from work that the callback starts asynchronously, such as a promise, because those spans run the callback again.
+The callback does not run again for a log, or for a span that starts or ends, while it is running. These are exported only when their trace is kept. End the spans that the callback starts before it returns, and do not log from work that it starts asynchronously, such as a promise, because later events run the callback again.
 
 Tail sampling buffers spans until a decision can be made. Be conservative in browsers and long-lived processes because buffering can increase memory usage.
 
