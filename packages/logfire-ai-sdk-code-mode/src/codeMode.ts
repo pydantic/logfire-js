@@ -16,15 +16,16 @@ import {
   MontyTypingError,
   NOT_HANDLED,
 } from '@pydantic/monty'
-import { asSchema, jsonSchema, tool } from 'ai'
+import { jsonSchema, tool } from 'ai'
 import * as logfire from 'logfire'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import type { CodeModeApproval } from './approval'
+import type { ApprovalDecision, CodeModeApproval } from './approval'
 import type { CodeModeLimits, ResolvedLimits } from './limits'
 import type { StartedCall } from './values'
 
 import { decideApproval } from './approval'
+import { boundedError, validate, validationMessage } from './errors'
 import { resolveLimits } from './limits'
 import { pyIsBuiltin } from './python'
 import { CODE_DESCRIPTION, osRestriction, RESTART_DESCRIPTION, RUN_CODE_TOOL_NAME, runCodeDescription } from './prompt'
@@ -70,6 +71,11 @@ export interface CodeModeOptions<TOOLS extends ToolSet, RUNTIME_CONTEXT = unknow
    * Which nested calls may run, in the shape of generateText's `toolApproval`, without `'user-approval'`: nothing in
    * the sandbox can wait for a person. An async function can ask one itself and return `'approved'` or `'denied'`,
    * within `limits.timeout`. From untyped code, a `'user-approval'` status fails the call.
+   *
+   * A function that throws denies the call. The error goes to the trace, not to the sandbox or the model.
+   *
+   * `messages` are those of the `run_code` call. They do not contain the calls that sandbox code already made, so a
+   * policy that depends on earlier nested calls must record them itself.
    */
   approval?: CodeModeApproval<TOOLS, RUNTIME_CONTEXT>
   /** Passed to `approval` functions; tool execution does not see generateText's `runtimeContext`. */
@@ -98,8 +104,9 @@ export interface CodeModeOptions<TOOLS extends ToolSet, RUNTIME_CONTEXT = unknow
   idleTimeout?: number
   /**
    * Replaces the error the sandbox, the model and the trace see when a tool throws. Return a string or an error to
-   * replace it, or `undefined` to keep it. Messages pass through unchanged by default, as in pydantic-ai. A result
-   * that has no JSON form, such as a bigint or a cycle, is not a tool error, so this is not called for it.
+   * replace it, or `undefined` to keep it. By default messages pass through, as in pydantic-ai, cut to
+   * `limits.outputBytes`. A result that has no JSON form, such as a bigint or a cycle, is not a tool error, so this is
+   * not called for it.
    * Sandbox configuration and infrastructure failures end the agent run instead and do not call this hook.
    */
   onToolError?: (error: unknown, call: ToolErrorCall) => Error | string | undefined
@@ -166,10 +173,6 @@ function pythonError(name: string, message: string): Error {
   return error
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
 function findMontyError(error: unknown): MontyError | undefined {
   let current = error
   for (let depth = 0; depth < 8 && current instanceof Error; depth += 1) {
@@ -179,17 +182,6 @@ function findMontyError(error: unknown): MontyError | undefined {
     current = current.cause
   }
   return undefined
-}
-
-// A schema error lists every failing element, so small arguments can produce megabytes of text (zod before 4.6.6
-// validates each element of an oversized array, GHSA-mrhx-c7xc-m3w5). The model needs only the start of it.
-const VALIDATION_MESSAGE_CHARS = 2000
-
-function validationMessage(error: unknown): string {
-  const message = errorMessage(error)
-  return message.length > VALIDATION_MESSAGE_CHARS
-    ? `${message.slice(0, VALIDATION_MESSAGE_CHARS)} ... (${String(message.length)} chars total)`
-    : message
 }
 
 // Keyword arguments arrive as one trailing object without a prototype; anything before it is positional.
@@ -918,9 +910,22 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
     return Object.fromEntries(
       Object.keys(this.options.tools).map((toolName) => {
         const pythonName = this.pythonNames.get(toolName) ?? toolName
-        return [pythonName, async (...args: unknown[]) => this.callTool(toolName, pythonName, args, snippet, toolOptions)]
+        const call = async (...args: unknown[]): Promise<unknown> => {
+          try {
+            return await this.callTool(toolName, pythonName, args, snippet, toolOptions)
+          } catch (error) {
+            // Every error leaves through here, also one that a schema or an onToolError function throws.
+            throw boundedError(error, this.errorBytes)
+          }
+        }
+        return [pythonName, call]
       })
     )
+  }
+
+  // The model never sees more of an error than `outputBytes`, so sandbox code does not get more either.
+  private get errorBytes(): number {
+    return Math.min(this.limits.outputBytes, this.limits.toolOutputBytes)
   }
 
   /** One tool call from sandbox code, checked as the AI SDK checks a direct call, and then by code mode's limits. */
@@ -958,20 +963,20 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
     if (unsupported !== undefined) {
       throw pythonError('ValueError', `The arguments to ${pythonName}() ${unsupported}.`)
     }
-    const validated = await untilAborted(Promise.resolve(asSchema(target.inputSchema).validate?.(kwargs)), snippet.signal)
-    if (validated !== undefined && !validated.success) {
-      throw pythonError('ValueError', `Invalid arguments for ${pythonName}(): ${validationMessage(validated.error)}`)
+    const validated = await untilAborted(validate(target.inputSchema, kwargs), snippet.signal)
+    if (!validated.success) {
+      throw pythonError('ValueError', `Invalid arguments for ${pythonName}(): ${validated.message}`)
     }
-    const input: unknown = validated === undefined ? kwargs : (validated.value as unknown)
+    const input = validated.value
     const contexts = this.options.context
     // Own properties only, as the AI SDK reads them: a tool named `toString` must not get Object.prototype's.
     let toolContext: unknown = contexts !== undefined && Object.hasOwn(contexts, toolName) ? contexts[toolName] : undefined
     if (target.contextSchema !== undefined) {
-      const context = await untilAborted(Promise.resolve(asSchema(target.contextSchema).validate?.(toolContext)), snippet.signal)
-      if (context !== undefined && !context.success) {
-        throw pythonError('ValueError', `Invalid context for tool "${toolName}": ${validationMessage(context.error)}`)
+      const context = await untilAborted(validate(target.contextSchema, toolContext), snippet.signal)
+      if (!context.success) {
+        throw pythonError('ValueError', `Invalid context for tool "${toolName}": ${context.message}`)
       }
-      toolContext = context === undefined ? toolContext : context.value
+      toolContext = context.value
     }
 
     const record: StartedCall = { toolName, inputPreview: preview(input), status: 'running' }
@@ -984,7 +989,7 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
           runtimeContext: this.options.runtimeContext as RUNTIME_CONTEXT,
         },
         { toolName, toolCallId, input, messages: toolOptions.messages, toolContext, tool: target }
-      ),
+      ).catch((error: unknown) => this.approvalFailed(error, toolName, toolCallId)),
       snippet.signal
     )
     if (!decision.approved) {
@@ -1028,7 +1033,10 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
           } catch (error) {
             record.status = 'failed'
             // Inside the span callback, so the span records the replacement and never the original message.
-            throw snippet.stopped === undefined ? this.replaceToolError(error, { toolName, toolCallId, input }) : error
+            throw boundedError(
+              snippet.stopped === undefined ? this.replaceToolError(error, { toolName, toolCallId, input }) : error,
+              this.errorBytes
+            )
           }
           // The tool returned, so a value that has no JSON form is reported as such and not as a tool error.
           record.status = 'returned'
@@ -1083,15 +1091,22 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
     return await result
   }
 
-  private replaceToolError(error: unknown, call: ToolErrorCall): Error {
-    const replacement = this.options.onToolError?.(error, call)
-    if (replacement instanceof Error) {
-      return replacement
+  private replaceToolError(error: unknown, call: ToolErrorCall): unknown {
+    try {
+      return this.options.onToolError?.(error, call) ?? error
+    } catch (failure) {
+      return failure
     }
-    if (typeof replacement === 'string') {
-      return new Error(replacement)
-    }
-    return error instanceof Error ? error : new Error(String(error))
+  }
+
+  // With `toolApproval`, an error in the policy ends the run and only the developer sees it. Its text can describe the
+  // policy's own systems, so sandbox code learns only that the call was denied, and the trace keeps the cause.
+  private approvalFailed(error: unknown, toolName: string, toolCallId: string): ApprovalDecision {
+    logfire.reportError('run_code approval failed for {tool_name}', boundedError(error, this.errorBytes), {
+      tool_name: toolName,
+      tool_call_id: toolCallId,
+    })
+    return { approved: false, reason: 'the approval policy failed.', needsUser: false }
   }
 
   private async pool(): Promise<Sandboxes> {

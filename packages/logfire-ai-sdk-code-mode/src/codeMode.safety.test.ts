@@ -379,7 +379,7 @@ describe('size and concurrency caps', () => {
     })
     await using code = codeMode({ tools: { rows }, sandboxes: pool, typeCheck: 'off' })
     const message = await runCode(code, { code: caught('rows(rows=[{} for _ in range(500)])') })
-    expect(message).toMatch(/^ValueError: Invalid arguments for rows\(\): [\s\S]{2000} \.\.\. \(\d+ chars total\)$/u)
+    expect(message).toMatch(/^ValueError: Invalid arguments for rows\(\): [\s\S]{2000} \.\.\. \(cut at 2000 characters\)$/u)
   })
 
   test('replace the session after the memory limit', async () => {

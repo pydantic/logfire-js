@@ -11,7 +11,7 @@ export interface CodeModeLimits {
   concurrentToolCalls?: number
   /**
    * Bytes of JSON result sent to the model per snippet, and separately bytes of printed output (default 64,000).
-   * A larger result fails with a message asking for a smaller one; printed output is cut.
+   * A larger result fails with a message asking for a smaller one; printed output and error messages are cut.
    */
   outputBytes?: number
   /** Bytes of source per snippet (default 100,000). */
