@@ -208,10 +208,24 @@ export class LogfireAttributeScrubber implements BaseScrubber {
       return typeof replacement === 'string' ? replacement : '[Scrubbed]'
     }
     if (path.length === 1 && path[0] === EXCEPTION_STACKTRACE_KEY) {
-      return text
-        .split('\n')
-        .map((line) => (isStackFrameLine(line) ? line : clean(line)))
-        .join('\n')
+      // Exception messages and causes can each span several lines. A field name
+      // on one line must protect values on the following lines, up to the next frame.
+      const lines = text.split(/\r?\n/u)
+      const result: string[] = []
+      let start = 0
+      for (const [index, line] of lines.entries()) {
+        if (isStackFrameLine(line) && (V8_FRAME_LINE_PATTERN.test(line) || !/[\s:=]/u.test(line.slice(0, line.lastIndexOf('@'))))) {
+          if (start < index) {
+            result.push(clean(lines.slice(start, index).join('\n')))
+          }
+          result.push(line)
+          start = index + 1
+        }
+      }
+      if (start < lines.length) {
+        result.push(clean(lines.slice(start).join('\n')))
+      }
+      return result.join('\n')
     }
     return clean(text)
   }

@@ -1,5 +1,6 @@
 import { matchesUrlPatterns, redactUrl, truncateText } from './privacy'
 import type { UrlTransform } from './privacy'
+import { MAX_ARG_LENGTH } from './replayText'
 import { CustomTag } from './types'
 import type { ConsoleLevel, ConsolePayload, NavigationPayload, NetworkPayload } from './types'
 
@@ -26,7 +27,6 @@ interface NavigationCaptureOptions extends CaptureOptions {
 }
 
 const CONSOLE_LEVELS: readonly ConsoleLevel[] = ['log', 'info', 'warn', 'error', 'debug']
-const MAX_ARG_LENGTH = 1024
 const MAX_ARGS = 10
 const noop: Stop = () => undefined
 

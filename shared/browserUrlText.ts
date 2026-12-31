@@ -1,23 +1,58 @@
-// A delimiter inside a query can be part of a value. Match quoted values first,
-// including spaces, but leave a closing wrapper or JSON field boundary outside
-// the URL so each URL gets its own policy check. Data URLs can span the line.
+// Match only the start and path. Data URLs can contain spaces, so discard their payload through the end of the line.
 const URL_PATH =
-  /\bdata:[^\s,:]*,.*|(?:https?:\/\/|(^|[[\s("'@=:<`,])(?:[\w.-]*\/|[\w.-]+(?=[?#]\S)|(?=[?#][[\]\w.-]+=|#\/)))[^\s"<>`?#]*/iu
-const URL_QUERY_OR_FRAGMENT =
-  /[?#](?:=\\"[^"]*\\"|="(?!,\s*")[^"]*"|='[^']*'|=<[^<>]*>|=`[^`]*`|(?!["'>`](?:[\s,}\]]|[.!?:;]?(?:\s|$)))\S)*/u
-const TEXT_URL_PATTERN = new RegExp(`(?:${URL_PATH.source})(?:${URL_QUERY_OR_FRAGMENT.source})?`, 'giu')
+  /\bdata:[^\s,:]*,.*|(?:https?:\/\/|(^|[[\s("'@=:<`,])(?:[\w.+%~-]*\/|[\w.+%~-]+(?=[?#]\S)|(?=[?#][[\]\w.-]+=|#\/)))[^\s"<>`?#]*/iu
 const EMBEDDED_URL_BOUNDARY = /(?=https?:\/\/)/iu
 const LOCATION_SUFFIX_PATTERN = /:\d+:\d+\)?$/u
 // Firefox and Safari put @ immediately before the frame URL. V8 starts the line with at.
 const V8_FRAME_LINE_PATTERN = /^\s*at\s/u
 
-// Scan backwards in linear time even for a long run of closing punctuation.
-function closingPunctuation(match: string): string {
-  let start = match.length
-  while (start > 0 && (match[start - 1] === ')' || match[start - 1] === "'")) {
-    start--
+// Keep quoted parameters and lists together, even across spaces. Only a delimiter
+// that opened outside the URL can close it. Unbalanced values consume the rest of the line.
+function queryEnd(line: string, start: number, position: number): number {
+  const opening = line.charAt(start - 1)
+  const wrapper = opening === '<' ? '>' : /["'`]/u.test(opening) ? opening : undefined
+  let depth = 0
+  let quote: string | undefined
+  let escapedWrapper = false
+  for (let i = position + 1; i < line.length; i++) {
+    const char = line.charAt(i)
+    const previous = line.charAt(i - 1)
+    if (quote !== undefined) {
+      if (char === '\\' && !escapedWrapper) {
+        i++
+      } else if (char === quote && (!escapedWrapper || previous === '\\') && !/\w/u.test(line.charAt(i + 1))) {
+        quote = undefined
+      }
+      continue
+    }
+    if (depth === 0 && /\s/u.test(char)) {
+      // An empty parameter followed by a space may introduce a sensitive value.
+      return previous === '=' ? line.length : i
+    }
+    if (depth === 0 && char === wrapper) {
+      // A comma can separate JSON strings or belong to an unquoted query value.
+      const next = line[i + 1] ?? ' '
+      let after = i + 1
+      while (/[)}\].!?:;]/u.test(line.charAt(after))) {
+        after++
+      }
+      if (after === line.length || /\s/u.test(line.charAt(after)) || (next === ',' && /["'\s]/u.test(line[i + 2] ?? ' '))) {
+        return i
+      }
+    }
+    if (char === '[' || char === '{') {
+      depth++
+    } else if (char === ']' || char === '}') {
+      depth = Math.max(0, depth - 1)
+    } else if (
+      (previous === '=' || (previous === '\\' && line[i - 2] === '=') || (depth > 0 && /[[{,:\s]/u.test(previous))) &&
+      /["'`<]/u.test(char)
+    ) {
+      escapedWrapper = previous === '\\'
+      quote = char === '<' ? '>' : char
+    }
   }
-  return match.slice(start)
+  return line.length
 }
 
 // Parse each authority separately so an embedded URL's credentials never become path text.
@@ -50,24 +85,42 @@ export function replaceUrlsInText(
   stackTrace: boolean,
   matches?: (url: string) => boolean
 ): string {
+  // Keep the cursor local because user-supplied policies can re-enter the scanner.
+  const paths = new RegExp(URL_PATH.source, 'giu')
   return text
     .split('\n')
     .map((line) => {
       const isV8Frame = stackTrace && V8_FRAME_LINE_PATTERN.test(line)
-      return line.replace(TEXT_URL_PATTERN, (match: string, prefix: string | undefined, offset: number) => {
-        const leading = prefix ?? ''
-        const url = match.slice(leading.length)
-        if (prefix !== undefined && !url.startsWith('//') && !/[?#]|https?:\/\//iu.test(url)) {
-          return match
+      let result = ''
+      let copied = 0
+      let match: RegExpExecArray | null
+      while ((match = paths.exec(line)) !== null) {
+        const prefix = match.at(1)
+        const start = match.index + (prefix?.length ?? 0)
+        let end = paths.lastIndex
+        if (line[end] === '?' || line[end] === '#') {
+          end = queryEnd(line, start, end)
+          paths.lastIndex = end
+        } else if (prefix !== undefined && !line.startsWith('//', start) && !/https?:\/\//iu.test(match[0])) {
+          continue
         }
-        const isFrame = isV8Frame || (stackTrace && line[offset + leading.length - 1] === '@')
-        const suffix = (isFrame ? LOCATION_SUFFIX_PATTERN.exec(match)?.[0] : undefined) ?? closingPunctuation(match)
-        const full = url.slice(0, url.length - suffix.length)
+        const isFrame = isV8Frame || (stackTrace && line[start - 1] === '@')
+        const location = isFrame ? LOCATION_SUFFIX_PATTERN.exec(line.slice(start, end))?.[0] : undefined
+        if (location !== undefined) {
+          end -= location.length
+        } else {
+          while (end > start && line[end - 1] === ')') {
+            end--
+          }
+        }
+        const full = line.slice(start, end)
         if (matches !== undefined && !matches(full) && !full.split(EMBEDDED_URL_BOUNDARY).some(matches)) {
-          return match
+          continue
         }
-        return leading + redactPath(full, redact) + suffix
-      })
+        result += line.slice(copied, start) + redactPath(full, redact)
+        copied = end
+      }
+      return result + line.slice(copied)
     })
     .join('\n')
 }

@@ -71,7 +71,7 @@ export interface BrowserSessionReplayPackageConfig {
   captureNavigation?: boolean
   captureGlobalErrors?: boolean
   ignoreUrlPatterns?: RegExp[]
-  scrubber?: Pick<BaseScrubber, 'scrubValue' | 'scrubText'>
+  scrubber?: Required<Pick<BaseScrubber, 'scrubText'>>
   redactUrlPatterns?: RegExp[]
   transformUrl?: (url: string) => string
   onError?: (error: unknown) => void
@@ -285,7 +285,8 @@ function createReplayConfig(
   }
 
   if (telemetryOptions.scrubber !== undefined) {
-    config.scrubber = telemetryOptions.scrubber
+    const { scrubber } = telemetryOptions
+    config.scrubber = { scrubText: (path, text) => scrubber.scrubText?.(path, text) ?? '[Scrubbed]' }
   }
   if (options.headers !== undefined) {
     config.headers = options.headers

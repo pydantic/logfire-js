@@ -3,20 +3,11 @@ import { record } from '@rrweb/record'
 import { LogfireAttributeScrubber } from '../../logfire-api/src/AttributeScrubber'
 import { findCssReplacements, maskCssDeclarationValue, maskCssImageUrls, mayHoldCssImageUrl } from './cssImageUrls'
 import type { CssReplacement } from './cssImageUrls'
-import {
-  cssElementReference,
-  cutText,
-  isElementIdReference,
-  mayReferenceCssUrl,
-  redactSrcset,
-  redactUrl,
-  redactUrlsInText,
-  sameDocumentFragment,
-  truncationSuffix,
-} from './privacy'
+import { cssElementReference, isElementIdReference, mayReferenceCssUrl, redactSrcset, redactUrl, sameDocumentFragment } from './privacy'
 import type { UrlTransform } from './privacy'
+import { sanitizeCustomEvent } from './replayText'
 import { markSdkInternalError } from './sdkInternalError'
-import { CustomTag, EventType, IncrementalSource } from './types'
+import { EventType, IncrementalSource } from './types'
 import type { RrwebEvent, SessionReplayConfig } from './types'
 
 // rrweb stores an iframe `src` as `rr_src` when it does not record the frame's document.
@@ -98,8 +89,6 @@ const STYLESHEET_SOURCES = new Set<unknown>([
   IncrementalSource.StyleDeclaration,
   IncrementalSource.AdoptedStyleSheet,
 ])
-const MAX_ERROR_MESSAGE_LENGTH = 1024
-const MAX_ERROR_STACK_LENGTH = 8192
 // One inaccessible node can make rrweb throw on every mutation, so each distinct message is reported
 // once, and a page that keeps producing new messages stops being reported after this many.
 const MAX_REPORTED_RECORDER_ERRORS = 10
@@ -447,110 +436,6 @@ function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): Rrw
 
   const sanitizedData = sanitizeSnapshotValue(data, options)
   return sanitizedData === data ? event : { ...event, data: sanitizedData }
-}
-
-// Network and navigation payloads are redacted where they are captured. Error and console payloads
-// carry URLs inside free text (messages, stacks, arguments), so they are redacted here, where every
-// custom event passes.
-function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unknown>, { patterns, scrubber }: SanitizeOptions): RrwebEvent {
-  const payload = data['payload']
-  if (typeof payload !== 'object' || payload === null) {
-    return event
-  }
-  const fields = payload as Record<string, unknown>
-  const baseUrl = window.location.href
-  const clean = (key: string, text: string): string => {
-    try {
-      const redact = (value: string) => redactUrlsInText(value, patterns, baseUrl, { stackTrace: key === 'exception.stacktrace' })
-      const scrub = (value: string, path: (string | number)[]): string => {
-        if (scrubber.scrubText !== undefined) {
-          return scrubber.scrubText(path, value)
-        }
-        // Older custom scrubbers only support attribute records.
-        const [attributes] = scrubber.scrubValue([], { [key]: value })
-        const result = attributes[key]
-        return typeof result === 'string' ? result : '[Scrubbed]'
-      }
-      if (/^\s*[[{]/u.test(text)) {
-        const json = cleanJson(text, key, redact, scrub)
-        if (json !== undefined) {
-          return json
-        }
-      }
-      return scrub(redact(text), [key])
-    } catch {
-      return '[Scrubbed]'
-    }
-  }
-  let sanitized: Record<string, unknown>
-  if (data['tag'] === CustomTag.Error) {
-    sanitized = { ...fields }
-    if (typeof fields['message'] === 'string') {
-      sanitized['message'] = boundText(fields['message'], MAX_ERROR_MESSAGE_LENGTH, (text) => clean('exception.message', text))
-    }
-    if (typeof fields['source'] === 'string') {
-      sanitized['source'] = redactUrl(fields['source'], patterns, baseUrl)
-    }
-    if (typeof fields['stack'] === 'string') {
-      sanitized['stack'] = boundText(fields['stack'], MAX_ERROR_STACK_LENGTH, (text) => clean('exception.stacktrace', text))
-    }
-  } else if (data['tag'] === CustomTag.Console && Array.isArray(fields['args'])) {
-    const args = fields['args'].map((arg: unknown) => (typeof arg === 'string' ? clean('console.args', arg) : '[Scrubbed]'))
-    // A redacted format string can identify sensitive values supplied in separate arguments.
-    const format: unknown = fields['args'][0]
-    if (typeof format === 'string' && format !== args[0]) {
-      const substitutions = format.match(/%[sdifoOc]/gu)?.length ?? 0
-      args.fill('[Scrubbed]', 1, 1 + substitutions)
-    }
-    sanitized = { ...fields, args }
-  } else {
-    return event
-  }
-  return { ...event, data: { ...data, payload: sanitized } }
-}
-
-// Parse the bounded JSON representation, never the application's live objects. Scanning
-// serialized JSON as one URL can swallow sibling keys and miss escaped query delimiters.
-function cleanJson(
-  text: string,
-  key: string,
-  redact: (text: string) => string,
-  scrub: (text: string, path: (string | number)[]) => string
-): string | undefined {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(text)
-  } catch {
-    return undefined
-  }
-  const visit = (value: unknown, path: (string | number)[]): unknown => {
-    if (Array.isArray(value)) {
-      return value.map((item: unknown, index) => visit(item, [...path, index]))
-    }
-    if (typeof value === 'object' && value !== null) {
-      const entries: [string, unknown][] = []
-      for (const [name, item] of Object.entries(value)) {
-        const fieldPath = [...path, name]
-        // The key itself may contain the match. Do not copy it or merge distinct fields.
-        if (redact(name) !== name || scrub(name, fieldPath) !== name) {
-          continue
-        }
-        entries.push([name, visit(item, fieldPath)])
-      }
-      return Object.fromEntries(entries)
-    }
-    const original = typeof value === 'string' ? value : String(value)
-    const result = scrub(redact(original), path)
-    return result === original ? value : result
-  }
-  return JSON.stringify(visit(parsed, [key]))
-}
-
-// The text is cut before redaction, which bounds the work on an oversized message, and the marker is
-// added after it, so redaction never reads the marker as part of a URL that the cut ended.
-function boundText(text: string, maxLength: number, redact: (text: string) => string): string {
-  const [kept, dropped] = cutText(text, maxLength)
-  return `${redact(kept)}${truncationSuffix(dropped)}`
 }
 
 function sanitizeSnapshotValue(value: unknown, options: SanitizeOptions): unknown {

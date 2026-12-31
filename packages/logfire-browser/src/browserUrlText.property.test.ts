@@ -1,0 +1,59 @@
+import * as fc from 'fast-check'
+import { expect, it } from 'vite-plus/test'
+
+import { replaceUrlsInText } from '../../../shared/browserUrlText'
+
+const path = fc.constantFrom('/items', '../items', 'checkout', 'a+b', 'https://app.test/items')
+const wrapper = fc.constantFrom(['', ''], ['"', '"'], ["'", "'"], ['<', '>'], ['fetch("', '")'], ["fetch('", "')"], ['`', '`'])
+const atom = fc.constantFrom('a', 'one two', 'a,b', 'a:b', 'a=b', 'x&y')
+const quoted = fc.tuple(fc.constantFrom("'", '"', '`'), atom).map(([quote, word]) => quote + word + quote)
+const value = fc.oneof(
+  quoted,
+  fc.array(quoted, { minLength: 1, maxLength: 6 }).map((words) => '[' + words.join(', ') + ']'),
+  fc.constantFrom("O'Reilly", "'O'Reilly Jones'", "a',b", "a'!b", 'a"b', '<one two>')
+)
+const query = fc.tuple(fc.constantFrom('?', '#'), value).map(([separator, item]) => separator + 'filters=' + item + '&code=private')
+
+it('passes complete URL tokens to anchored policies and keeps their wrappers', () => {
+  fc.assert(
+    fc.property(path, wrapper, query, (base, [left, right], tail) => {
+      const url = base + tail
+      const text = `GET ${left}${url}${right} failed`
+      expect(
+        replaceUrlsInText(
+          text,
+          () => base,
+          false,
+          (candidate) => candidate === url
+        )
+      ).toBe(`GET ${left}${base}${right} failed`)
+      expect(
+        replaceUrlsInText(
+          text,
+          () => base,
+          false,
+          () => false
+        )
+      ).toBe(text)
+    }),
+    { numRuns: 500 }
+  )
+})
+
+it('keeps frame locations outside queries and applies each policy independently', () => {
+  fc.assert(
+    fc.property(path, query, fc.integer({ min: 1, max: 9999 }), (base, tail, line) => {
+      const url = base + tail
+      const stack = `Error: /public?ok=yes\n    at load (${url}:${String(line)}:5)`
+      expect(
+        replaceUrlsInText(
+          stack,
+          () => base,
+          true,
+          (candidate) => candidate === url
+        )
+      ).toBe(`Error: /public?ok=yes\n    at load (${base}:${String(line)}:5)`)
+    }),
+    { numRuns: 500 }
+  )
+})

@@ -128,6 +128,9 @@ describe('redactUrlsInText', () => {
     ['GET checkout?code=<one>&other=two', 'GET https://app.example.test/current/checkout'],
     ['GET checkout?code="one two"&next=three failed', 'GET https://app.example.test/current/checkout failed'],
     ["GET /items?q='one two'&code=private", 'GET https://app.example.test/items'],
+    ["GET /x?q='O'Reilly Jones'&code=private", 'GET https://app.example.test/x'],
+    [String.raw`GET /x?q="one\" two"&code=private`, 'GET https://app.example.test/x'],
+    ['GET a+b?code=private', 'GET https://app.example.test/current/a+b'],
     ['GET ?filters[id]=private', 'GET https://app.example.test/current/page'],
     ['GET #code=private', 'GET https://app.example.test/current/page'],
     [JSON.stringify({ url: '/foo?q="abc def"&code=private' }), JSON.stringify({ url: 'https://app.example.test/foo' })],
@@ -138,6 +141,20 @@ describe('redactUrlsInText', () => {
     expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe(expected)
     expect(redactUrlsInText(text, [/^https:\/\/other/u], baseUrl)).toBe(text)
     expect(redactUrlsInText(text, [], baseUrl)).toBe(text)
+  })
+
+  it.each(["['a','b']", "['a', 'b']", '["a", "b"]', "a',b", "O'Reilly"])('keeps the whole query when scanning %s', (list) => {
+    const url = `https://a.com/x?filters=${list}&code=fixture`
+    expect(redactUrlsInText(`GET ${url} failed`, [/.+/u], baseUrl)).toBe('GET https://a.com/x failed')
+    expect(redactUrlsInText(url, [], baseUrl)).toBe(url)
+  })
+
+  it('does not pass surrounding punctuation to the URL policy', () => {
+    const policy = [/^https:\/\/a\.com\/x\?code=\w+$/u]
+    for (const quote of ['"', "'", '`']) {
+      const wrapped = `fetch(${quote}https://a.com/x?code=fixture${quote})`
+      expect(redactUrlsInText(wrapped, policy, baseUrl)).toBe(`fetch(${quote}https://a.com/x${quote})`)
+    }
   })
 
   it('tests quoted URLs separately against anchored patterns', () => {

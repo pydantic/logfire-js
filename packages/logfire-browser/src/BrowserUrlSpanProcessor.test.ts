@@ -138,6 +138,20 @@ describe('BrowserUrlSpanProcessor', () => {
     expect(attributes).toEqual({ 'callback.url': 'https://app.example/reset', 'link.kind': 'follows' })
   })
 
+  it('removes list queries from error messages and stack frames', () => {
+    const url = "https://a.com/x?filters=['a', 'b']&code=fixture"
+    const span = {
+      attributes: { 'exception.message': `GET ${url}`, 'exception.stacktrace': `    at run (${url}:2:4)` },
+      events: [],
+      links: [],
+    } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(span.attributes).toEqual({
+      'exception.message': 'GET https://a.com/x',
+      'exception.stacktrace': '    at run (https://a.com/x:2:4)',
+    })
+  })
+
   it('keeps URL boundaries in quoted and structured error text', () => {
     const span = {
       attributes: { 'exception.message': `GET "/items?q='one two'&code=private" {"a":"/a?x=1","b":"/b?y=2"}` },

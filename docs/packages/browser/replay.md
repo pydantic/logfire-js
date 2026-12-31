@@ -77,10 +77,12 @@ paths and locations. Setting `scrubbing: false` disables sensitive-data
 scrubbing for both spans and replay. URL redaction is independent.
 
 Replay replaces sensitive text with `[Scrubbed]` and omits object fields whose
-names match sensitive patterns. For a redacted console format string, replay
-also masks its substitution arguments. Console objects that exceed 1,024
-UTF-16 code units when serialized appear as `[Omitted]` so partial JSON cannot
-hide field boundaries.
+names match sensitive patterns. When a JSON value matches, replay masks the
+whole argument because that value can label a sibling. Replay scrubs multiline messages together between
+stack frames. If a console call has multiple arguments and one is sensitive,
+truncated, or omitted, replay masks all of them. A label and its value can
+appear in separate arguments. A single console object over 1,024 UTF-16 code
+units when serialized appears as `[Omitted]` to avoid recording partial JSON.
 
 `maskAllInputs` masks radio, checkbox, hidden input, and option values even when
 text masking is off. An option without a value attribute submits its text,
