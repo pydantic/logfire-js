@@ -179,3 +179,20 @@ it('includes punctuation after a path apostrophe when applying an anchored URL p
     { numRuns: 300 }
   )
 })
+
+it('matches a complete origin-scoped URL across path separators and quoted query punctuation', () => {
+  fc.assert(
+    fc.property(fc.constantFrom(',', '=', '('), fc.constantFrom(...Array.from('!$&()*+,;=:@-._~%/')), (separator, punctuation) => {
+      const url = 'https://api.example.test/a' + separator + "/b?filter=a'" + punctuation + 'b&code=fixture'
+      expect(
+        replaceUrlsInText(
+          "GET '" + url + "' failed",
+          () => '[removed]',
+          false,
+          (candidate) => candidate === url
+        )
+      ).toBe("GET '[removed]' failed")
+    }),
+    { numRuns: 300 }
+  )
+})

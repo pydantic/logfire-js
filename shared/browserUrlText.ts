@@ -52,6 +52,13 @@ function listContinuation(line: string, start: number, wrapper: string): number 
   return undefined
 }
 
+// A quote followed by path or query data belongs to the URL. Only stop
+// at a wrapper boundary, another argument or a source location.
+function endsSingleQuotedUrl(line: string, end: number): boolean {
+  const suffix = line.slice(end + 1)
+  return /^[)\]}.!,;:]*(?:$|[\s"<>`])/u.test(suffix) || /^[,;]['"{[]/u.test(suffix) || /^:\d+:\d+\)?(?:$|\s)/u.test(suffix)
+}
+
 // Keep quoted parameters and lists together, even across spaces. Only a delimiter
 // that opened outside the URL can close it. Unbalanced values consume the rest of the line.
 function queryEnd(line: string, start: number, position: number): number {
@@ -83,10 +90,12 @@ function queryEnd(line: string, start: number, position: number): number {
           i = continuation
           continue
         }
-        if (!/\w/u.test(line.charAt(i + 2)) || wrapper !== "'") {
+      }
+      if (wrapper === "'") {
+        if (endsSingleQuotedUrl(line, i)) {
           return i
         }
-      } else if (next === '' || /[\s)}\]>:;]/u.test(next) || (/[.!?]/u.test(next) && !/\w/u.test(line.charAt(i + 2)))) {
+      } else if (next === '' || next === ',' || /[\s)}\]>:;]/u.test(next) || (/[.!?]/u.test(next) && !/\w/u.test(line.charAt(i + 2)))) {
         return i
       }
     }
@@ -111,7 +120,18 @@ function redactPath(url: string, redact: (url: string) => string): string {
   }
   const boundary = url.search(/[?#]/u)
   const path = boundary === -1 ? url : url.slice(0, boundary)
-  const parts = path.split(EMBEDDED_URL_BOUNDARY)
+  // Match policies against the whole path before separating adjacent
+  // protocol-relative authorities. Punctuation plus a single slash is path data.
+  const parts: string[] = []
+  let offset = 0
+  for (const match of path.matchAll(/https?:\/\/|[,=(](?=\/\/)/giu)) {
+    const next = match.index + (match[0].length === 1 ? 1 : 0)
+    if (next > offset) {
+      parts.push(path.slice(offset, next))
+      offset = next
+    }
+  }
+  parts.push(path.slice(offset))
   if (parts.length === 1) {
     return redact(url)
   }
@@ -139,10 +159,12 @@ function recognize(line: string, start: number, cursor: number, frame: boolean):
   let end = data ? line.length : cursor
   if (!data) {
     let authority = line.slice(cursor - 2, cursor) === '//'
+    let hasAuthority = authority
     while (end < line.length) {
       const char = line.charAt(end)
       if (char === '/') {
         authority = line[end - 1] === '/'
+        hasAuthority ||= authority
       }
       if (/[\s"<>\x60?#]/u.test(char)) {
         break
@@ -167,14 +189,12 @@ function recognize(line: string, start: number, cursor: number, frame: boolean):
             continue
           }
         }
-        // Apostrophes are valid path characters, even before punctuation.
-        // Stop at a wrapper boundary or the start of another quoted argument.
-        const suffix = line.slice(end + 1)
-        if (/^[)\]}.!,;:]*(?:$|[\s"<>`])/u.test(suffix) || /^[,;]['"{[]/u.test(suffix) || /^:\d+:\d+\b/u.test(suffix)) {
+        if (endsSingleQuotedUrl(line, end)) {
           break
         }
       }
-      if ((char === ',' || char === '=' || char === '(') && line[end + 1] === '/') {
+      // Avoid repeatedly scanning long runs of nested relative expressions.
+      if (!hasAuthority && (char === ',' || char === '=' || char === '(') && line[end + 1] === '/') {
         break
       }
       end++

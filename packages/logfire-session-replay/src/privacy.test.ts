@@ -399,3 +399,15 @@ it('keeps path punctuation after an apostrophe while removing the query', () => 
   const text = "GET 'https://api.example.test/x'!b?code=fixture' failed"
   expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe("GET 'https://api.example.test/x'!b' failed")
 })
+
+it('keeps punctuation inside quoted query values until the closing wrapper', () => {
+  const text = "GET 'https://api.example.test/x?filter=a':b&code=fixture' failed"
+  expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe("GET 'https://api.example.test/x' failed")
+})
+
+it.each([',', '=', '('])('applies the origin policy across %s before a slash', (separator) => {
+  const path = 'https://api.example.test/a' + separator + '/b'
+  expect(redactUrlsInText('GET ' + path + '?code=fixture failed', [/^https:\/\/api\.example\.test\//u], baseUrl)).toBe(
+    'GET ' + path + ' failed'
+  )
+})
