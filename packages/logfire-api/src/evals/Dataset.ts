@@ -48,15 +48,17 @@ import {
   SPAN_NAME_REPORT_EVALUATOR_LITERAL,
 } from './constants'
 import { runWithTaskRun } from './currentTaskRun'
-import { buildEvaluatorFailureRecord } from './evaluatorResults'
+import { buildEvaluatorFailureRecord, describeError } from './evaluatorResults'
 import { extractMetricsFromSpanTree } from './extractMetrics'
-import { evalsSpan, setEvalsSpanAttributes } from './internal'
+import { evalsSpan, recordEvalsException, recordEvalsExceptionEvent, setEvalsSpanAttributes } from './internal'
+import { escapeControlCharacters } from './render'
 import { computeAssertionPassRate, computeAverages } from './reporting'
 import type { EvaluationReport, ReportCase, ReportCaseFailure } from './reporting'
 import { runEvaluators } from './runEvaluators'
 import { hasNodeFs } from './runtime'
+import { limitFailureTexts, scrubLabelShares } from './scrubbing'
 import { Semaphore } from './Semaphore'
-import { buildDatasetJsonSchema, datasetFromObject, datasetToObject, parseYaml, stringifyYaml } from './serialization'
+import { buildDatasetJsonSchema, datasetFromObject, datasetToObject, parseJson, parseYaml, stringifyYaml } from './serialization'
 import type { FromOptions, JsonSchema, ToOptions } from './serialization'
 import type { SpanTree } from './spanTree'
 import { buildSpanTree, getEvalsSpanProcessor, SpanTreeRecordingError } from './spanTree'
@@ -100,7 +102,7 @@ export class Dataset<Inputs = unknown, Output = unknown, Metadata = unknown> {
     text: string,
     options: FromOptions & { format: 'json' | 'yaml' }
   ): Dataset<I, O, M> {
-    const parsed = options.format === 'json' ? (JSON.parse(text) as unknown) : parseYaml(text)
+    const parsed = options.format === 'json' ? parseJson(text) : parseYaml(text)
     return datasetFromObject<I, O, M>(parsed, options)
   }
 
@@ -268,7 +270,8 @@ export class Dataset<Inputs = unknown, Output = unknown, Metadata = unknown> {
         if (options.metadata !== undefined) {
           experimentMetadata['metadata'] = options.metadata
         }
-        experimentMetadata['averages'] = computeAverages(experimentName, cases)
+        const averages = computeAverages(experimentName, cases)
+        experimentMetadata['averages'] = { ...averages, labels: scrubLabelShares(EXPERIMENT_METADATA_KEY, averages.labels) }
 
         const finalAttrs: Record<string, unknown> = { [EXPERIMENT_METADATA_KEY]: experimentMetadata }
         const passRate = computeAssertionPassRate(cases)
@@ -279,7 +282,10 @@ export class Dataset<Inputs = unknown, Output = unknown, Metadata = unknown> {
           finalAttrs[EXPERIMENT_ANALYSES_KEY] = analyses
         }
         if (reportEvaluatorFailures.length > 0) {
-          finalAttrs[EXPERIMENT_REPORT_EVALUATOR_FAILURES_KEY] = reportEvaluatorFailures
+          finalAttrs[EXPERIMENT_REPORT_EVALUATOR_FAILURES_KEY] = limitFailureTexts(
+            EXPERIMENT_REPORT_EVALUATOR_FAILURES_KEY,
+            reportEvaluatorFailures
+          )
         }
         setEvalsSpanAttributes(experimentSpan, finalAttrs)
 
@@ -374,12 +380,12 @@ function reportProgress(progress: EvaluateOptions['progress'], event: { caseName
       })
     }
   } else if (progress === true) {
-    console.error(`[${event.done.toString()}/${event.total.toString()}] ${event.caseName}`)
+    console.error(`[${event.done.toString()}/${event.total.toString()}] ${escapeControlCharacters(event.caseName)}`)
   }
 }
 
 function reportProgressFailure(event: { caseName: string }, error: unknown): void {
-  console.error(`[logfire] evaluate() progress callback failed for case ${event.caseName}:`, error)
+  console.error(`[logfire] evaluate() progress callback failed for case ${escapeControlCharacters(event.caseName)}:`, error)
 }
 
 async function runOneCase<Inputs, Output, Metadata>(args: {
@@ -467,7 +473,7 @@ async function runOneCase<Inputs, Output, Metadata>(args: {
       // Drain bucket so we don't leak even on task failure.
       evalsProcessor.drainBucket(exporterContextId)
       // Still record the exception on the case span — the platform shows it.
-      recordException(caseSpan, err)
+      recordEvalsException(caseSpan, err)
       const failure = buildCaseFailure(err, {
         caseName,
         inputs: originalCase.inputs,
@@ -510,7 +516,7 @@ async function runOneCase<Inputs, Output, Metadata>(args: {
       try {
         ctx = await lifecycle.prepareContext(ctx)
       } catch (err) {
-        recordException(caseSpan, err)
+        recordEvalsException(caseSpan, err)
         const failure = buildCaseFailure(err, {
           caseName,
           inputs: originalCase.inputs,
@@ -582,17 +588,12 @@ function buildCaseFailure<Inputs, Output, Metadata>(
     trace_id: null | string
   }
 ): ReportCaseFailure<Inputs, Output, Metadata> {
-  const isErr = err instanceof Error
   const failure: ReportCaseFailure<Inputs, Output, Metadata> = {
-    error_message: isErr ? err.message : String(err),
-    error_type: isErr ? err.constructor.name : 'Error',
+    ...describeError(err),
     inputs: opts.inputs,
     name: opts.caseName,
     span_id: opts.span_id,
     trace_id: opts.trace_id,
-  }
-  if (isErr && err.stack !== undefined) {
-    failure.error_stacktrace = err.stack
   }
   if (opts.expectedOutput !== undefined) {
     failure.expected_output = opts.expectedOutput
@@ -604,14 +605,6 @@ function buildCaseFailure<Inputs, Output, Metadata>(
     failure.source_case_name = opts.sourceCaseName
   }
   return failure
-}
-
-function recordException(span: Span, err: unknown): void {
-  if (err instanceof Error) {
-    span.recordException(err)
-  } else {
-    span.recordException(String(err))
-  }
 }
 
 function nowSec(): number {
@@ -741,10 +734,11 @@ async function runLifecycleTeardown<Inputs, Output, Metadata>(
   try {
     await lifecycle.teardown(result)
   } catch (err) {
-    if (err instanceof Error) {
-      caseSpan.recordException(err)
+    if ('error_type' in result) {
+      // The status and the cause on the span belong to the error that failed the case.
+      recordEvalsExceptionEvent(caseSpan, err)
     } else {
-      caseSpan.recordException(String(err))
+      recordEvalsException(caseSpan, err)
     }
   }
 }

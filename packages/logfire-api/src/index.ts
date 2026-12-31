@@ -1,15 +1,11 @@
-import type { Attributes, Context, Exception, HrTime, Span, SpanKind } from '@opentelemetry/api'
-import {
-  INVALID_SPAN_CONTEXT,
-  SpanStatusCode,
-  context as TheContextAPI,
-  propagation as ThePropagationAPI,
-  trace as TheTraceAPI,
-} from '@opentelemetry/api'
+import type { Attributes, Context, HrTime, Span, SpanKind } from '@opentelemetry/api'
+import { INVALID_SPAN_CONTEXT, context as TheContextAPI, propagation as ThePropagationAPI, trace as TheTraceAPI } from '@opentelemetry/api'
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base'
 import { ATTR_EXCEPTION_MESSAGE, ATTR_EXCEPTION_STACKTRACE } from '@opentelemetry/semantic-conventions'
 
+import { toAttributeRecord } from './attributeRecord'
 import { LogfireAttributeScrubber, NoopAttributeScrubber, NoopScrubber } from './AttributeScrubber'
+import type { ScrubbedNote } from './AttributeScrubber'
 import {
   ATTRIBUTES_DEBUG_IDS_KEY,
   ATTRIBUTES_EXCEPTION_FINGERPRINT_KEY,
@@ -27,16 +23,20 @@ import {
 } from './constants'
 import { debugIdsAttributeForStack } from './debugIds'
 import { canonicalizeError, computeFingerprint } from './fingerprint'
+import { nameArguments } from './functionParameters'
+import type { InstrumentableFunction } from './functionParameters'
 import { logfireFormatWithExtras, truncateString } from './formatter'
-import { isDomException, isErrorObject } from './isErrorObject'
+import { isErrorObject } from './isErrorObject'
 import { Level } from './levels'
 import type { LogFireLevel } from './levels'
 import { configureLogfireApi, logfireApiConfig, resolveBaseUrl, resolveSendToLogfire, serializeAttributes } from './logfireApiConfig'
-import { beginScrubbedSpan, recordScrubbedAttributes } from './exportScrubbing'
+import { ATTR_EXCEPTION_CAUSE, MAX_EXCEPTION_TEXT_LENGTH } from './exceptionText'
+import { beginScrubbedSpan, recordScrubbedAttributes, recordScrubbedNotes, setScrubbedErrorStatus } from './exportScrubbing'
 import { PendingSpanProcessor } from './PendingSpanProcessor'
 import { setPendingSpanSuppressed } from './pendingSpanSuppression'
 import { SpanLevel, checkTraceIdRatio, levelOrDuration } from './sampling'
 import { isSdkInternalError } from './sdkInternalError'
+import { hasReadableStack, normalizeReportError, recordExceptionSafely, recordSpanException, safeSetSpanAttribute } from './spanException'
 import { TailSamplingProcessor } from './TailSamplingProcessor'
 import { ULIDGenerator } from './ULIDGenerator'
 
@@ -183,8 +183,6 @@ interface ResolvedLogfireClientSettings {
 }
 
 type ReadableSpanFields = Pick<ReadableSpan, 'parentSpanContext' | 'startTime'>
-type InstrumentableFunction = (...args: never[]) => unknown
-type SerializedAttributeValue = ReturnType<typeof serializeAttributes>[string]
 
 const ROOT_CLIENT_SETTINGS: ResolvedLogfireClientSettings = { tags: [] }
 const BAGGAGE_ATTRIBUTE_PREFIX = 'baggage.' as const
@@ -281,16 +279,32 @@ function getBaggageSpanAttributes(existingAttributes: Record<string, unknown>): 
       continue
     }
 
-    attributes[attributeKey] = truncateString(entry.value, MAX_BAGGAGE_VALUE_LENGTH)
+    attributes[attributeKey] = entry.value
   }
   return attributes
 }
 
 const INVALID_MESSAGE = 'Invalid log message'
 
+// Cut only after scrubbing, since the part that is left out can hold the word that describes the rest.
+function limitSerializedText(serialized: Attributes, baggageAttributes: Record<string, string>): void {
+  for (const key of Object.keys(baggageAttributes)) {
+    const value = serialized[key]
+    if (typeof value === 'string') {
+      serialized[key] = truncateString(value, MAX_BAGGAGE_VALUE_LENGTH)
+    }
+  }
+  for (const key of [ATTR_EXCEPTION_MESSAGE, ATTR_EXCEPTION_STACKTRACE]) {
+    const value = serialized[key]
+    if (typeof value === 'string') {
+      serialized[key] = truncateString(value, MAX_EXCEPTION_TEXT_LENGTH)
+    }
+  }
+}
+
 function buildSerializedLogfireAttributes(
   message: unknown,
-  attributes: Record<string, unknown>,
+  callerAttributes: Record<string, unknown>,
   { tags = [], level = Level.Info }: Pick<LogOptions, 'level' | 'tags'>,
   spanName?: string
 ): {
@@ -300,10 +314,11 @@ function buildSerializedLogfireAttributes(
 } {
   // One non-string span name makes the entire OTLP JSON request undecodable.
   const msgTemplate = typeof message === 'string' && message !== '' ? message : INVALID_MESSAGE
+  const attributes = toAttributeRecord(callerAttributes)
   const { formattedMessage, extraAttributes, newTemplate } = logfireFormatWithExtras(msgTemplate, attributes, logfireApiConfig.scrubber)
-  // Only runtime exporters can trust this marker as proof that attributes were already scrubbed.
-  const { [ATTRIBUTES_SPAN_TYPE_KEY]: _spanType, ...userAttributes } = { ...attributes, ...extraAttributes }
-  const baseAttributes = { ...getBaggageSpanAttributes(userAttributes), ...userAttributes }
+  const userAttributes = { ...attributes, ...extraAttributes }
+  const baggageAttributes = getBaggageSpanAttributes(userAttributes)
+  const baseAttributes = { ...baggageAttributes, ...userAttributes }
   const preserveMessage = typeof message !== 'string' && message !== null && message !== undefined
   let serializationAttributes = preserveMessage ? { 'logfire.invalid_message': message, ...baseAttributes } : baseAttributes
   let serialized: Attributes
@@ -318,6 +333,7 @@ function buildSerializedLogfireAttributes(
     serializationAttributes = remaining
     serialized = serializeAttributes(remaining)
   }
+  limitSerializedText(serialized, baggageAttributes)
 
   return {
     name: typeof spanName === 'string' && spanName !== '' ? spanName : msgTemplate,
@@ -387,48 +403,17 @@ function getFunctionName(fn: InstrumentableFunction): string {
   return fn.name || 'function'
 }
 
-function extractParamNames(fn: InstrumentableFunction): string[] {
-  const src = fn.toString()
-  // Crude by design: this is opt-in and exists for readable development builds.
-  const match = /^(?:async\s+)?(?:function[^(]*)?\(([^)]*)\)/u.exec(src)
-  if (match === null) {
-    return []
-  }
-  const inside = match[1]?.trim() ?? ''
-  if (inside === '') {
-    return []
-  }
-  return inside.split(',').map((param) => {
-    const trimmed = param.trim()
-    return trimmed.replace(/[=:].*$/u, '').trim()
-  })
-}
-
 function buildInstrumentedCallAttributes(
   fn: InstrumentableFunction,
   args: readonly unknown[],
   options: InstrumentOptions
 ): Record<string, unknown> {
-  const attributes: Record<string, unknown> = { ...(options.attributes ?? {}) }
+  const attributes: Record<string, unknown> = { ...toAttributeRecord(options.attributes) }
   if (options.extractArgs === undefined || options.extractArgs === false) {
     return attributes
   }
 
-  const argNames: readonly string[] = Array.isArray(options.extractArgs) ? options.extractArgs : extractParamNames(fn)
-  for (let i = 0; i < args.length; i++) {
-    const argName = argNames[i] ?? `arg${i.toString()}`
-    attributes[argName] = args[i]
-  }
-  return attributes
-}
-
-function safeSetSpanAttribute(span: Span, key: string, value: SerializedAttributeValue): void {
-  try {
-    span.setAttribute(key, value)
-    recordScrubbedAttributes(span, { [key]: value })
-  } catch {
-    // Late-added metadata is best-effort and must never change function outcome.
-  }
+  return Object.assign(attributes, nameArguments(fn, args, options.extractArgs))
 }
 
 function recordReturnAttributes(span: Span, spanSerializationAttributes: Record<string, unknown>, value: unknown): void {
@@ -442,20 +427,6 @@ function recordReturnAttributes(span: Span, spanSerializationAttributes: Record<
     }
   } catch {
     safeSetSpanAttribute(span, 'return', '[unserializable]')
-  }
-}
-
-function recordSerializedAttributes(span: Span, attributes: Record<string, unknown>, keys: readonly string[]): void {
-  try {
-    const serializedAttributes = serializeAttributes(attributes)
-    for (const key of keys) {
-      const serializedValue = serializedAttributes[key]
-      if (serializedValue !== undefined) {
-        safeSetSpanAttribute(span, key, serializedValue)
-      }
-    }
-  } catch {
-    // Exception metadata is best-effort and must never change error propagation.
   }
 }
 
@@ -757,261 +728,13 @@ function instrumentWithSettings<F extends InstrumentableFunction>(
     })
   }
 
+  // Libraries choose how to call a function by its number of parameters.
+  Object.defineProperty(wrapped, 'length', { configurable: true, value: fn.length })
   return wrapped as F
 }
 
 export function instrument<F extends InstrumentableFunction>(fn: F, options: InstrumentOptions = {}): F {
   return instrumentWithSettings(ROOT_CLIENT_SETTINGS, fn, options)
-}
-
-function recordSpanException(span: Span, thrown: unknown, spanSerializationAttributes: Record<string, unknown> = {}): void {
-  const isError = isErrorObject(thrown)
-  const errorMessage = isError ? getSafeErrorMessage(thrown) : stringifyThrownValue(thrown)
-  const errorName = isError ? getSafeErrorName(thrown) : 'Error'
-  let recordExceptionValue: Error | Exception | string = isError ? thrown : errorMessage
-  let causeValue: unknown
-
-  if (isError) {
-    try {
-      recordExceptionValue = normalizeRecordException(thrown)
-      if (thrown.cause !== undefined) {
-        causeValue = normalizeErrorCause(thrown)
-      }
-    } catch {
-      recordExceptionValue = thrown
-    }
-  }
-
-  recordExceptionSafely(span, recordExceptionValue, thrown)
-  span.setStatus({ code: SpanStatusCode.ERROR, message: `${errorName}: ${errorMessage}` })
-  span.setAttribute(ATTRIBUTES_LEVEL_KEY, Level.Error)
-
-  if (isError && logfireApiConfig.enableErrorFingerprinting) {
-    recordErrorFingerprint(span, thrown)
-  }
-
-  let stack: string | undefined
-  if (typeof recordExceptionValue !== 'string') {
-    stack = isErrorObject(recordExceptionValue) ? getSafeErrorStack(recordExceptionValue) : recordExceptionValue.stack
-  }
-  const debugIds = stack === undefined ? undefined : debugIdsAttributeForStack(stack)
-  if (debugIds !== undefined) {
-    safeSetSpanAttribute(span, ATTRIBUTES_DEBUG_IDS_KEY, debugIds)
-  }
-  if (isSdkInternalError(thrown)) {
-    safeSetSpanAttribute(span, ATTRIBUTES_SDK_INTERNAL_KEY, true)
-  }
-
-  if (causeValue !== undefined) {
-    recordSerializedAttributes(span, { ...spanSerializationAttributes, [ATTR_EXCEPTION_CAUSE]: causeValue }, [
-      ATTR_EXCEPTION_CAUSE,
-      JSON_SCHEMA_KEY,
-      JSON_NULL_FIELDS_KEY,
-      ATTRIBUTES_SCRUBBED_KEY,
-    ])
-  }
-}
-
-interface NormalizedReportError {
-  attributes: Record<string, unknown>
-  fingerprintSource?: Error
-  recordExceptionValue: Exception
-  statusMessage: string
-}
-
-const ATTR_EXCEPTION_CAUSE = 'exception.cause' as const
-
-function stringifyThrownValue(thrown: unknown): string {
-  try {
-    return String(thrown)
-  } catch {
-    return 'Unknown error'
-  }
-}
-
-function getSafeErrorMessage(error: Error): string {
-  try {
-    return typeof error.message === 'string' ? error.message : ''
-  } catch {
-    return 'Unknown error'
-  }
-}
-
-function getSafeErrorName(error: Error): string {
-  try {
-    return typeof error.name === 'string' && error.name !== '' ? error.name : 'Error'
-  } catch {
-    return 'Error'
-  }
-}
-
-function getSafeErrorStack(error: Error): string | undefined {
-  try {
-    return typeof error.stack === 'string' ? error.stack : undefined
-  } catch {
-    return undefined
-  }
-}
-
-function recordExceptionSafely(span: Span, value: Exception, error: unknown): void {
-  // OpenTelemetry prefers a truthy code over the name. Omit the legacy DOM code
-  // even when a throwing getter forced normalization to fall back to the original error.
-  const domException = typeof value !== 'string' && isDomException(error)
-  if (!domException) {
-    try {
-      span.recordException(value)
-      return
-    } catch {
-      // Retry with safe getters when OpenTelemetry cannot read the original error.
-    }
-  }
-  if (isErrorObject(error)) {
-    const code = domException ? undefined : getErrorCode(error)
-    const stack = domException && value !== error ? value.stack : getSafeErrorStack(error)
-    span.recordException({
-      ...(code !== undefined ? { code } : {}),
-      message: getSafeErrorMessage(error),
-      name: getSafeErrorName(error),
-      ...(stack !== undefined ? { stack } : {}),
-    })
-  }
-}
-
-function recordErrorFingerprint(span: Span, error: Error): void {
-  try {
-    safeSetSpanAttribute(span, ATTRIBUTES_EXCEPTION_FINGERPRINT_KEY, computeFingerprint(error))
-  } catch {
-    // Error fingerprinting is best-effort and should not affect user errors.
-  }
-}
-
-function getReportErrorFallback(error: Error): NormalizedReportError {
-  const errorMessage = getSafeErrorMessage(error)
-  const attributes: Record<string, unknown> = {
-    [ATTR_EXCEPTION_MESSAGE]: errorMessage,
-  }
-  const stack = getSafeErrorStack(error)
-  if (stack !== undefined) {
-    attributes[ATTR_EXCEPTION_STACKTRACE] = stack
-  }
-
-  return {
-    attributes,
-    fingerprintSource: error,
-    recordExceptionValue: error,
-    statusMessage: `${getSafeErrorName(error)}: ${errorMessage}`,
-  }
-}
-
-function formatErrorStackWithCauses(error: Error, seen: WeakSet<Error> = new WeakSet<Error>()): string {
-  if (seen.has(error)) {
-    return `[Circular cause: ${error.name}: ${error.message}]`
-  }
-  seen.add(error)
-
-  const stack = error.stack ?? `${error.name}: ${error.message}`
-  if (error.cause === undefined) {
-    return stack
-  }
-
-  const cause = isErrorObject(error.cause) ? formatErrorStackWithCauses(error.cause, seen) : stringifyThrownValue(error.cause)
-  return `${stack}\nCaused by: ${cause}`
-}
-
-function getErrorCode(error: Error): string | number | undefined {
-  try {
-    const code = (error as { code?: unknown }).code
-    return typeof code === 'string' || typeof code === 'number' ? code : undefined
-  } catch {
-    return undefined
-  }
-}
-
-function normalizeRecordException(error: Error): Exception {
-  if (error.cause === undefined) {
-    return error
-  }
-
-  const code = getErrorCode(error)
-  return {
-    ...(code !== undefined ? { code } : {}),
-    message: error.message,
-    name: error.name,
-    stack: formatErrorStackWithCauses(error),
-  }
-}
-
-function normalizeErrorCause(error: Error): unknown {
-  const seen = new WeakSet<Error>()
-  seen.add(error)
-  return normalizeExceptionCause(error.cause, seen)
-}
-
-function normalizeExceptionCause(cause: unknown, seen: WeakSet<Error> = new WeakSet<Error>()): unknown {
-  if (!isErrorObject(cause)) {
-    return { value: cause }
-  }
-
-  if (seen.has(cause)) {
-    return {
-      circular: true,
-      message: cause.message,
-      type: cause.name,
-    }
-  }
-  seen.add(cause)
-
-  const code = getErrorCode(cause)
-  const normalized: Record<string, unknown> = {
-    message: cause.message,
-    stacktrace: cause.stack,
-    type: cause.name,
-    ...(code !== undefined ? { code } : {}),
-  }
-
-  for (const [key, value] of Object.entries(cause)) {
-    if (['cause', 'code', 'message', 'name', 'stack'].includes(key)) {
-      continue
-    }
-    normalized[key] = value
-  }
-
-  if (cause.cause !== undefined) {
-    normalized['cause'] = normalizeExceptionCause(cause.cause, seen)
-  }
-
-  seen.delete(cause)
-  return normalized
-}
-
-function normalizeReportError(error: unknown): NormalizedReportError {
-  if (isErrorObject(error)) {
-    try {
-      const errorMessage = getSafeErrorMessage(error)
-      const cause = error.cause
-      return {
-        attributes: {
-          ...(cause !== undefined ? { [ATTR_EXCEPTION_CAUSE]: normalizeErrorCause(error) } : {}),
-          [ATTR_EXCEPTION_MESSAGE]: errorMessage,
-          [ATTR_EXCEPTION_STACKTRACE]: cause === undefined ? getSafeErrorStack(error) : formatErrorStackWithCauses(error),
-        },
-        fingerprintSource: error,
-        recordExceptionValue: normalizeRecordException(error),
-        statusMessage: `${getSafeErrorName(error)}: ${errorMessage}`,
-      }
-    } catch {
-      return getReportErrorFallback(error)
-    }
-  }
-
-  const errorMessage = stringifyThrownValue(error)
-  return {
-    attributes: {
-      [ATTR_EXCEPTION_MESSAGE]: errorMessage,
-    },
-    recordExceptionValue: errorMessage,
-    statusMessage: `Error: ${errorMessage}`,
-  }
 }
 
 function reportErrorOptionsToLogOptions(options: ReportErrorOptions | undefined): LogOptions {
@@ -1038,12 +761,15 @@ function reportErrorWithSettings(
   options: LogOptions
 ): void {
   const normalized = normalizeReportError(error)
-  const attributes: Record<string, unknown> = {
-    ...normalized.attributes,
-    ...extraAttributes,
-  }
+  // What the SDK read from the error describes it, so attributes of the same name do not replace it.
+  const { [ATTRIBUTES_SDK_INTERNAL_KEY]: _sdkInternal, ...callerAttributes } = toAttributeRecord(extraAttributes)
+  const attributes: Record<string, unknown> = { ...callerAttributes, ...normalized.attributes }
 
-  if (logfireApiConfig.enableErrorFingerprinting && normalized.fingerprintSource !== undefined) {
+  if (
+    logfireApiConfig.enableErrorFingerprinting &&
+    normalized.fingerprintSource !== undefined &&
+    hasReadableStack(normalized.fingerprintSource)
+  ) {
     try {
       attributes[ATTRIBUTES_EXCEPTION_FINGERPRINT_KEY] = computeFingerprint(normalized.fingerprintSource)
     } catch {
@@ -1062,13 +788,16 @@ function reportErrorWithSettings(
 
   const span = startSpanWithSettings(settings, message, attributes, options)
 
-  recordExceptionSafely(span, normalized.recordExceptionValue, error)
+  const notes: ScrubbedNote[] = []
+  recordExceptionSafely(span, normalized.recordExceptionValue, error, notes)
   // Lower-severity logs must not trigger error capture in the browser.
   if (options.level !== undefined && options.level < Level.Error) {
+    recordScrubbedNotes(span, notes)
     span.end()
     return
   }
-  span.setStatus({ code: SpanStatusCode.ERROR, message: normalized.statusMessage })
+  setScrubbedErrorStatus(span, normalized.statusMessage, notes)
+  recordScrubbedNotes(span, notes)
   span.end()
 
   try {

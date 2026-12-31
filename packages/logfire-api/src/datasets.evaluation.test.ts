@@ -324,6 +324,33 @@ describe('hosted evaluation datasets bridge', () => {
     })
   })
 
+  it('shortens the path of a parent with a long key for serializeValue', async () => {
+    const calls: CapturedRequest[] = []
+    const client = new LogfireAPIClient({
+      apiKey: 'lf-api-key',
+      baseUrl: 'https://example.com',
+      fetch: fetchSequence(calls, [jsonResponse(hostedMetadata), jsonResponse([{ id: 'case-1' }]), jsonResponse(hostedMetadata)]),
+    })
+    const paths: string[] = []
+
+    await client.pushEvaluationDataset(
+      new Dataset({
+        cases: [new Case({ inputs: { ['k'.repeat(10_000)]: Array.from({ length: 1000 }, () => Infinity) }, name: 'long-key' })],
+        name: 'long-key',
+      }),
+      {
+        serializeValue(_value, context) {
+          paths.push(context.path)
+          return 0
+        },
+      }
+    )
+
+    expect(paths).toHaveLength(1000)
+    expect(Math.max(...paths.map((path) => path.length))).toBeLessThan(600)
+    expect(paths[999]?.endsWith('[999]')).toBe(true)
+  })
+
   it('keeps an own __proto__ key from a JSON-parsed case value', async () => {
     const calls: CapturedRequest[] = []
     const client = new LogfireAPIClient({

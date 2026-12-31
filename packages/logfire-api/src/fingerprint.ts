@@ -1,5 +1,10 @@
 import { isErrorObject } from './isErrorObject'
 import { murmurhash3x64128 } from './murmurhash'
+import { isUnreadableStack, lastFrames, MAX_SCANNED_EXCEPTION_TEXT_LENGTH } from './exceptionText'
+import { isSpacedNameFrameLine, isStackFrameLine, MAX_FRAME_LINE_LENGTH } from './stackFrames'
+
+const HEADER_SAMPLE_LENGTH = 1000
+const MAX_NAME_ENDS = 100
 
 interface StackFrame {
   fileName?: string
@@ -10,6 +15,7 @@ const V8_PATTERN_WITH_PARENS = /^\s*at\s+(.+?)\s+\((.+?):\d+:\d+\)/u
 const V8_PATTERN_NO_PARENS = /^\s*at\s+(.+?):\d+:\d+/u
 const V8_PATTERN_EVAL = /^\s*at\s+(.+?)\s+\((.+?)\)/u
 const V8_PATTERN_BARE = /^\s*at\s+(.+)/u
+const URL_FRAME_PATTERN = /@[a-z][\w+.-]*:\S*:\d+:\d+$/iu
 const FIREFOX_PATTERN = /^(.+?)@(.+?):\d+:\d+/u
 
 /**
@@ -20,26 +26,19 @@ const FIREFOX_PATTERN = /^(.+?)@(.+?):\d+:\d+/u
  * - Firefox: "functionName@file:line:col"
  */
 function parseStackFrames(stack: string | undefined, error?: Error): StackFrame[] {
-  if (stack === undefined || stack === '') {
+  if (stack === undefined || stack === '' || isUnreadableStack(stack)) {
     return []
   }
 
   const frames: StackFrame[] = []
-  const allLines = stack.split('\n')
-  // V8 puts `Error: message` on the first line, which is why it gets dropped. Firefox and
-  // Safari have no such header and start at the top frame, so dropping it there threw away
-  // the one frame that tells two otherwise identical stacks apart. The header is matched
-  // against the error's own name and message first, so a message that happens to contain a
-  // frame-shaped `x@y:1:2` cannot leak into the fingerprint as a fake frame.
-  const first = allLines[0]
-  const lines = first !== undefined && !isV8Header(first, error) && looksLikeFrame(first) ? allLines : allLines.slice(1)
+  const lines = linesAfterHeader(stack, error)
 
   for (const line of lines) {
     const withParensMatch = V8_PATTERN_WITH_PARENS.exec(line)
     const noParensMatch = V8_PATTERN_NO_PARENS.exec(line)
     const evalMatch = V8_PATTERN_EVAL.exec(line)
     const bareMatch = V8_PATTERN_BARE.exec(line)
-    const firefoxMatch = FIREFOX_PATTERN.exec(line)
+    const firefoxMatch = hasTooManyNameEnds(line) ? null : FIREFOX_PATTERN.exec(line)
 
     if (withParensMatch?.[1] !== undefined && withParensMatch[2] !== undefined) {
       frames.push({
@@ -71,22 +70,65 @@ function parseStackFrames(stack: string | undefined, error?: Error): StackFrame[
   return frames
 }
 
-/** Whether a line parses as a stack frame, so a first line that is a frame is not mistaken for a header. */
-function looksLikeFrame(line: string | undefined): boolean {
-  return line !== undefined && (V8_PATTERN_BARE.test(line) || FIREFOX_PATTERN.test(line))
+/**
+ * The lines of a stack without the error message. V8 starts a stack with the message, and a line of it
+ * such as `at noon` or `user@example.com 10:11:12` would otherwise become part of the fingerprint.
+ */
+function linesAfterHeader(stack: string, error: Error | undefined): string[] {
+  const message = error?.message ?? ''
+  if (stack.length > MAX_SCANNED_EXCEPTION_TEXT_LENGTH) {
+    return linesAfterLongHeader(stack, message)
+  }
+  if (message === '') {
+    return linesFromFirstFrame(stack.split('\n'))
+  }
+  const start = stack.startsWith(message) ? 0 : stack.indexOf(`: ${message}`)
+  const end = start <= 0 ? message.length : start + 2 + message.length
+  if (start >= 0 && !stack.slice(0, start).includes('\n') && (end === stack.length || stack[end] === '\n')) {
+    return stack.slice(end + 1).split('\n')
+  }
+  // The message is not in the stack, or it changed after the stack was captured.
+  const lines = stack.split('\n')
+  const isV8 = isV8Stack(lines)
+  return lines.filter((line) => isFrameLine(line, isV8))
 }
 
-/**
- * Whether a line is the exact V8 header, which is `Error.prototype.toString()`: the error's
- * name, then `: message` when there is one. Only the first line of a multiline message is
- * compared, because that is all the header contributes before the frames start.
- */
-function isV8Header(line: string, error: Error | undefined): boolean {
-  if (error === undefined) {
-    return false
+/** Firefox and Safari start a stack at the top frame, and V8 starts it with the name of the error. */
+function linesFromFirstFrame(lines: string[]): string[] {
+  return isFrameLine(lines[0] ?? '', isV8Stack(lines)) ? lines : lines.slice(1)
+}
+
+function isV8Stack(lines: readonly string[]): boolean {
+  return lines.some((line) => /^\s*at /u.test(line))
+}
+
+/** Only V8 puts the message in the stack. Elsewhere a line can start with any name before its location. */
+function isFrameLine(line: string, isV8: boolean): boolean {
+  return isStackFrameLine(line) || isSpacedNameFrameLine(line) || (!isV8 && !hasTooManyNameEnds(line) && URL_FRAME_PATTERN.test(line))
+}
+
+/** The patterns for Firefox and Safari try every `@` of a line as the end of a name. */
+function hasTooManyNameEnds(line: string): boolean {
+  return line.length > MAX_FRAME_LINE_LENGTH && line.split('@').length > MAX_NAME_ENDS
+}
+
+/** Compare only the ends of a long message, and read only the end of a stack that does not start with it. */
+function linesAfterLongHeader(stack: string, message: string): string[] {
+  const [first, last] = [message.slice(0, HEADER_SAMPLE_LENGTH), message.slice(-HEADER_SAMPLE_LENGTH)]
+  const nameLength = stack.startsWith(first) ? 0 : stack.slice(0, 2 * HEADER_SAMPLE_LENGTH).indexOf(`: ${first}`) + 2
+  const end = nameLength + message.length
+  const isHeader = nameLength !== 1 && !stack.slice(0, nameLength).includes('\n') && stack.startsWith(last, end - last.length)
+  if (message !== '' && !(isHeader && (end === stack.length || stack[end] === '\n'))) {
+    return lastFrames(stack)
   }
-  const message = error.message.split('\n')[0] ?? ''
-  return line === (message === '' ? error.name : `${error.name}: ${message}`)
+  // The last line can be incomplete.
+  const lines = stack
+    .slice(message === '' ? 0 : end + 1)
+    .slice(0, MAX_SCANNED_EXCEPTION_TEXT_LENGTH)
+    .split('\n')
+  const isComplete = message !== '' && stack.length - end - 1 <= MAX_SCANNED_EXCEPTION_TEXT_LENGTH
+  const complete = isComplete ? lines : [...lines.slice(0, -1), ...lastFrames(stack)]
+  return message === '' ? linesFromFirstFrame(complete) : complete
 }
 
 /**
@@ -95,14 +137,26 @@ function isV8Header(line: string, error: Error | undefined): boolean {
  * portable across different environments.
  */
 function extractModuleName(filePath: string): string {
+  // The query and the fragment of a page URL change with the visit, and can contain anything.
+  const withoutFragment = filePath.replace(/^(https?:[^#]*)#.*$/iu, '$1')
+  const path = withoutFragment.replace(/\?.*$/u, '')
   // Windows paths use backslashes, which the prefix rules below would never match.
-  return filePath
+  const moduleName = path
     .replaceAll('\\', '/')
     .replace(/^file:\/\//u, '')
     .replace(/^.*?\/node_modules\//u, '')
     .replace(/^.*?\/(src\/)/u, '$1')
-    .replace(/\.[jt]sx?$/u, '')
-    .replace(/\?.*$/u, '')
+  // The extension before a query has always been part of the fingerprint, so it stays.
+  return path === withoutFragment ? moduleName.replace(/\.[jt]sx?$/u, '') : moduleName
+}
+
+// The errors at the start of a cause chain or a list already tell two failures apart.
+export const MAX_CAUSE_DEPTH = 10
+const MAX_ERRORS = 50
+
+interface CanonicalizationState {
+  errors: number
+  seen: WeakSet<Error>
 }
 
 /**
@@ -120,10 +174,15 @@ function extractModuleName(filePath: string): string {
  * same fingerprint.
  */
 export function canonicalizeError(error: Error, seen: WeakSet<Error> = new WeakSet<Error>()): string {
-  if (seen.has(error)) {
+  return canonicalize(error, { errors: 0, seen }, 0)
+}
+
+function canonicalize(error: Error, state: CanonicalizationState, depth: number): string {
+  if (state.seen.has(error)) {
     return '[circular]'
   }
-  seen.add(error)
+  state.seen.add(error)
+  state.errors++
 
   const lines: string[] = []
 
@@ -148,10 +207,16 @@ export function canonicalizeError(error: Error, seen: WeakSet<Error> = new WeakS
   }
 
   if (error instanceof AggregateError && Array.isArray(error.errors)) {
-    const errorStrings = error.errors
-      .filter(isErrorObject)
-      .map((e) => canonicalizeError(e, seen))
-      .sort()
+    const errorStrings: string[] = []
+    for (const member of error.errors) {
+      if (state.errors >= MAX_ERRORS || depth >= MAX_CAUSE_DEPTH) {
+        break
+      }
+      if (isErrorObject(member)) {
+        errorStrings.push(canonicalize(member, state, depth + 1))
+      }
+    }
+    errorStrings.sort()
 
     if (errorStrings.length > 0) {
       lines.push('----AGGREGATE----')
@@ -159,9 +224,9 @@ export function canonicalizeError(error: Error, seen: WeakSet<Error> = new WeakS
     }
   }
 
-  if (isErrorObject(error.cause)) {
+  if (depth < MAX_CAUSE_DEPTH && isErrorObject(error.cause)) {
     lines.push('----CAUSE----')
-    lines.push(canonicalizeError(error.cause, seen))
+    lines.push(canonicalize(error.cause, state, depth + 1))
   }
 
   return lines.join('\n')

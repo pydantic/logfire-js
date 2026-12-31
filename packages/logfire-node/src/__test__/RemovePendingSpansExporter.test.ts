@@ -41,20 +41,23 @@ function exportThrough(batch: ReadableSpan[]): [string, unknown][] {
 }
 
 describe('RemovePendingSpansExporter', () => {
-  it('drops pending spans only when their final span is in the same batch', () => {
+  it('drops pending spans only when their final span is in the same batch', async () => {
     const { log, startSpan, takeBatch } = setup()
 
     const span1 = startSpan('span1')
+    await Promise.resolve()
     log('log1', span1)
     span1.end()
 
     const span2 = startSpan('span2')
+    await Promise.resolve()
     log('log2', span2)
     const batch1 = takeBatch()
     log('log3', span2)
     span2.end()
 
     const span3 = startSpan('span3')
+    await Promise.resolve()
     log('log4', span3)
     span3.end()
     const batch2 = takeBatch()
@@ -81,11 +84,13 @@ describe('RemovePendingSpansExporter', () => {
     expect(exportThrough(takeBatch())).toEqual([['GET /users', undefined]])
   })
 
-  it('keeps a pending span when only a different span with the same name finished', () => {
+  it('keeps a pending span when only a different span with the same name finished', async () => {
     const { startSpan, takeBatch } = setup()
 
     const running = startSpan('work')
-    startSpan('work').end()
+    const finished = startSpan('work')
+    await Promise.resolve()
+    finished.end()
 
     expect(exportThrough(takeBatch())).toEqual([
       ['work', 'pending_span'],

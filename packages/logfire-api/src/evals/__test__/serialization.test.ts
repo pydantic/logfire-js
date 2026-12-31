@@ -802,3 +802,33 @@ evaluators:
     expect(parseYaml(text)).toEqual(obj)
   })
 })
+
+describe('syntax errors in dataset text', () => {
+  const messageOf = (text: string, format: 'json' | 'yaml'): string => {
+    try {
+      Dataset.fromText(text, { format })
+    } catch (error) {
+      return (error as Error).message
+    }
+    return ''
+  }
+  const yaml = (key: string): string =>
+    ['name: d', 'cases:', '  - inputs:', `      ${key}: sk-1234`, `      prompt: ${'x'.repeat(31)}: y`].join('\n')
+
+  it('does not quote text that scrubbing would redact as a whole', () => {
+    expect(messageOf(yaml('api_key'), 'yaml')).toBe('bad indentation of a mapping entry (5:46)')
+    expect(messageOf('{"api_key": sk-1234}', 'json')).toBe('Dataset text is not valid JSON')
+    expect(messageOf('{"api_key": "sk-1234" "x"}', 'json')).toMatch(/^Dataset text is not valid JSON(?: \(position \d+\))?$/u)
+    expect(messageOf('password: *hunter2abc', 'yaml')).toBe('unidentified alias ... (1:22)')
+    expect(messageOf('password: !hunter2abc', 'yaml')).toMatch(/^unknown tag \.\.\. \(\d+:\d+\)$/u)
+  })
+
+  it('keeps errors that have no position', () => {
+    expect(messageOf('name: d\npassword: x\n---\nname: e', 'yaml')).toBe('expected a single document in the stream, but found more')
+  })
+
+  it('quotes other text', () => {
+    expect(messageOf(yaml('plan_no'), 'yaml')).toContain('sk-1234')
+    expect(messageOf('{"plan": sk-1234}', 'json')).toContain('sk-1234')
+  })
+})
