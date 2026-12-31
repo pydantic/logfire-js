@@ -170,6 +170,15 @@ function isOmitted(value: unknown): boolean {
   return value === undefined || typeof value === 'function' || typeof value === 'symbol'
 }
 
+function hasOmitted(map: Map<unknown, unknown>): boolean {
+  for (const value of map.values()) {
+    if (isOmitted(value)) {
+      return true
+    }
+  }
+  return false
+}
+
 /**
  * `JSON.stringify` for a value from the host, which throws `ValueTooLargeError` before it writes more than about
  * `maxBytes`, and `ValueTooDeepError` past `MAX_DEPTH`. Returns undefined for a value without JSON text.
@@ -186,23 +195,27 @@ export function boundedJson(value: unknown, maxBytes: number): string | undefine
   // The containers around the current property. `JSON.stringify` goes depth first, so this needs no entry per object.
   const parents: unknown[] = []
 
+  // Read one by one, so a large Map is not copied before its size counts.
+  function* entriesOf(map: Map<unknown, unknown>, canOmit: boolean): Generator<[string, unknown]> {
+    for (const [key, element] of map) {
+      const text = keyText(key, canOmit ? unwritten : new Budget(maxBytes))
+      unwritten.spend(canOmit ? 1 : byteLength(text) + 1)
+      yield [text, element]
+    }
+  }
+
   const toJson = (item: Map<unknown, unknown> | Set<unknown>): object => {
     let json = converted.get(item)
     if (json === undefined) {
       if (item instanceof Map) {
         // Only the last of the keys with the same text is written, and the shared budget pays for it then. Here a key
         // must fit on its own, unless its property can be left out, and the total only bounds the work.
-        const canOmit = [...item.values()].some(isOmitted)
-        json = Object.fromEntries(
-          [...item].map(([key, element]) => {
-            const text = keyText(key, canOmit ? unwritten : new Budget(maxBytes))
-            if (!canOmit) {
-              unwritten.spend(byteLength(text))
-            }
-            return [text, element]
-          })
-        ) as object
+        json = Object.fromEntries(entriesOf(item, hasOmitted(item))) as object
       } else {
+        // The shortest list has one character for each element, the commas and the brackets.
+        if (item.size * 2 + 1 > maxBytes && item.size > 0) {
+          throw new ValueTooLargeError(maxBytes)
+        }
         json = [...item]
       }
       converted.set(item, json)

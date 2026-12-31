@@ -102,6 +102,40 @@ describe('boundedJson', () => {
   })
 })
 
+describe('boundedJson for a large collection', () => {
+  test('stops reading the entries of a Map at the limit', () => {
+    let reads = 0
+    class CountingMap extends Map<unknown, unknown> {
+      override *[Symbol.iterator](): MapIterator<[unknown, unknown]> {
+        for (const entry of super.entries()) {
+          reads += 1
+          yield entry
+        }
+      }
+    }
+    const map = new CountingMap()
+    for (let i = 0; i < 5000; i += 1) {
+      map.set('k'.repeat(400) + String(i), i)
+    }
+    expect(() => boundedJson(map, 1000)).toThrow(ValueTooLargeError)
+    expect(reads).toBeLessThan(3000)
+  })
+
+  test('refuses a Set by its size without reading it', () => {
+    let read = false
+    class ReadSet extends Set<unknown> {
+      override [Symbol.iterator](): SetIterator<unknown> {
+        read = true
+        return super[Symbol.iterator]()
+      }
+    }
+    expect(() => boundedJson(new ReadSet([1, 2, 3, 4]), 8)).toThrow(ValueTooLargeError)
+    expect(read).toBe(false)
+    expect(boundedJson(new ReadSet([1, 2, 3, 4]), 9)).toBe('[1,2,3,4]')
+    expect(boundedJson(new ReadSet(), 2)).toBe('[]')
+  })
+})
+
 describe('boundedJson for a Map', () => {
   test('does not count keys that JSON leaves out', () => {
     expect(boundedJson(new Map([['long', undefined]]), 2)).toBe('{}')
