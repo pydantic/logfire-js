@@ -391,6 +391,16 @@ function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): Rrw
   }
 
   if (
+    options.maskInputs &&
+    event.type === EventType.IncrementalSnapshot &&
+    data['source'] === IncrementalSource.Scroll &&
+    typeof data['id'] === 'number' &&
+    options.findNode(data['id'])?.nodeName === 'SELECT'
+  ) {
+    return undefined
+  }
+
+  if (
     event.type === EventType.IncrementalSnapshot &&
     (data['source'] === IncrementalSource.Input || (options.maskInputs && data['source'] === IncrementalSource.MouseInteraction))
   ) {
@@ -425,11 +435,16 @@ function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): Rrw
     return event
   }
 
-  const sanitizedData = sanitizeSnapshotValue(data, options)
+  // Reuse ancestor lookups only within this batch. Controls can move or change roles between events.
+  const sanitizedData = sanitizeSnapshotValue(data, { ...options, choiceParents: new WeakMap<Element, boolean>() })
   return sanitizedData === data ? event : { ...event, data: sanitizedData }
 }
 
-function sanitizeSnapshotValue(value: unknown, options: SanitizeOptions): unknown {
+interface SnapshotOptions extends SanitizeOptions {
+  choiceParents: WeakMap<Element, boolean>
+}
+
+function sanitizeSnapshotValue(value: unknown, options: SnapshotOptions): unknown {
   if (Array.isArray(value)) {
     let changed = false
     const sanitized: unknown[] = []
@@ -478,7 +493,7 @@ function sanitizeSnapshotValue(value: unknown, options: SanitizeOptions): unknow
   return changed ? sanitized : value
 }
 
-function sanitizeAttributes(value: unknown, options: SanitizeOptions, node: Record<string, unknown>): unknown {
+function sanitizeAttributes(value: unknown, options: SnapshotOptions, node: Record<string, unknown>): unknown {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return value
   }
@@ -486,11 +501,16 @@ function sanitizeAttributes(value: unknown, options: SanitizeOptions, node: Reco
   const attributes = value as Record<string, unknown>
   const element = describeElement(node, attributes, options)
   let changed = false
+  const maskSelection = options.maskInputs && (element.tagName === 'select' || element.tagName === 'option')
   let maskedImage = false
   const sanitized: Record<string, unknown> = {}
   for (const [name, attributeValue] of Object.entries(attributes)) {
     const lowerName = name.toLowerCase()
-    if (options.maskInputs && omitChoiceState(lowerName, attributeValue, element)) {
+    if (maskSelection && (lowerName === 'value' || lowerName === 'rr_scrolltop' || lowerName === 'rr_scrollleft')) {
+      changed = true
+      continue
+    }
+    if (options.maskInputs && omitChoiceState(lowerName, attributeValue, element, options.choiceParents)) {
       changed = true
       continue
     }
@@ -507,6 +527,11 @@ function sanitizeAttributes(value: unknown, options: SanitizeOptions, node: Reco
       changed = true
     }
     sanitized[name] = next
+  }
+  // The length and even the presence of a select value can identify the selected option.
+  if (maskSelection && element.serialized) {
+    sanitized['value'] = '***'
+    changed = true
   }
   // An image can get its source from `srcset` or a `<picture>` source alone, so every serialized
   // image, and every image whose source changes, gets a placeholder `src`.

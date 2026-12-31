@@ -1,6 +1,7 @@
 const LABEL_TYPES = new Set(['button', 'reset', 'submit'])
 const CHOICE_ROLES = ['radio', 'checkbox', 'switch', 'option', 'menuitemcheckbox', 'menuitemradio']
 const CHOICE_SELECTOR = [
+  'select',
   'option',
   'input[type="radio"]',
   'input[type="checkbox"]',
@@ -36,7 +37,7 @@ export function maskFormValue(element: FormElement, maskInputs: boolean, maskTex
   return maskInputs && (tagName === 'input' || tagName === 'textarea' || tagName === 'select' || tagName === 'option')
 }
 
-export function omitChoiceState(name: string, value: unknown, element: FormElement): boolean {
+export function omitChoiceState(name: string, value: unknown, element: FormElement, parents?: WeakMap<Element, boolean>): boolean {
   if (ALWAYS_PRIVATE.has(name)) {
     return true
   }
@@ -46,7 +47,7 @@ export function omitChoiceState(name: string, value: unknown, element: FormEleme
   if (element.tagName === '') {
     return !(name === 'data-state' && (value === 'open' || value === 'closed'))
   }
-  if (element.tagName === 'option' || element.getAttribute('aria-checked') !== undefined) {
+  if (element.tagName === 'select' || element.tagName === 'option' || element.getAttribute('aria-checked') !== undefined) {
     return true
   }
   const type = element.getAttribute('type')?.toLowerCase()
@@ -67,5 +68,19 @@ export function omitChoiceState(name: string, value: unknown, element: FormEleme
   }
   // A label and its descendants can repeat the control state, while e.g.
   // dialog state removals must still reach playback.
-  return isChoiceControl(element.findNode())
+  const node = element.findNode()
+  const parent = node?.parentElement
+  if (!node || !parent || !parents || node.localName === 'label') {
+    return isChoiceControl(node)
+  }
+  // The live control may already differ from the serialized attributes.
+  if (node.matches(CHOICE_SELECTOR)) {
+    return true
+  }
+  let choice = parents.get(parent)
+  if (choice === undefined) {
+    choice = isChoiceControl(parent)
+    parents.set(parent, choice)
+  }
+  return choice
 }

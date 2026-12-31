@@ -100,8 +100,9 @@ and the text of options without explicit values. Button, submit, and reset
 input labels follow `maskAllText`, which also defaults to true.
 
 Input masking hides checked states and direct interactions with radio
-buttons, checkboxes, their labels, ARIA options, switches, and checkable menu
-items. Set `maskAllInputs: false` to record values and checked states.
+buttons, checkboxes, select controls, their labels, ARIA options, switches,
+and checkable menu items. Select and option values all appear as `***`.
+Playback can show a default option regardless of the user's selection. Set `maskAllInputs: false` to record values and checked states.
 Pointer movement and other page changes can still reveal choices.
 Use `blockSelector` to exclude sensitive sections.
 

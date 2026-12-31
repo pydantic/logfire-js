@@ -1186,3 +1186,35 @@ describe('startRecording', () => {
     )
   })
 })
+
+it('bounds ancestor searches for 5000 snapshot nodes and 1000 updates and refreshes the result each batch', () => {
+  const parent = document.createElement('div')
+  const rows = Array.from({ length: 5000 }, (_, id) => {
+    mirrorNodes.set(id, parent.appendChild(document.createElement('div')))
+    return element('div', { 'data-state': 'open' }, { id })
+  })
+  const updates = rows.slice(0, 1000).map(({ id, attributes }) => ({ id, attributes }))
+  const emitted: RrwebEvent[] = []
+  startRecordingForTest({ emit: (event) => emitted.push(event) })
+  const closest = vi.spyOn(Element.prototype, 'closest')
+  try {
+    const snapshot = { type: EventType.FullSnapshot, timestamp: 1, data: { node: { childNodes: rows } } }
+    emitFromRrweb(snapshot)
+    expect(emitted[0]).toBe(snapshot)
+    expect(closest.mock.calls.length).toBeLessThanOrEqual(2)
+    const mutation = {
+      type: EventType.IncrementalSnapshot,
+      timestamp: 2,
+      data: { source: IncrementalSource.Mutation, attributes: updates },
+    }
+    parent.setAttribute('role', 'switch')
+    emitFromRrweb(mutation)
+    expect(emitted[1]?.data).toEqual({ source: IncrementalSource.Mutation, attributes: [] })
+    parent.removeAttribute('role')
+    emitFromRrweb(mutation)
+    expect(emitted[2]?.data).toEqual(mutation.data)
+    expect(closest.mock.calls.length).toBeLessThanOrEqual(6)
+  } finally {
+    closest.mockRestore()
+  }
+})

@@ -687,3 +687,40 @@ it('removes query tails after quoted path keys, lists and numeric substitutions'
     warn.mockRestore()
   }
 })
+
+it.each(['', 'a', 'longChoice'])('hides the selected value %j and direct changes in uploaded replay', async (initial) => {
+  document.body.innerHTML =
+    '<label for="pick">Pick</label><select id="pick"><option value="">None</option><option value="a">A</option><option value="longChoice">B</option></select>'
+  const select = document.querySelector('select') as HTMLSelectElement
+  select.value = initial
+  select.scrollTop = 42
+  const { events, body } = await recordUpload(() => {
+    document.querySelector('label')?.click()
+    select.click()
+    select.value = initial === 'a' ? 'longChoice' : 'a'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+    select.setAttribute('value', 'updatedChoice')
+    select.selectedOptions[0]?.setAttribute('selected', '')
+    select.selectedOptions[0]?.setAttribute('value', 'newChoice')
+    select.dispatchEvent(new Event('scroll', { bubbles: true }))
+  })
+  expect(body.match(/"value":"[^"]*"/gu)).toEqual(Array(4).fill('"value":"***"'))
+  expect(body).not.toMatch(/Choice|rr_scrollTop|"selected"/u)
+  for (const source of [IncrementalSource.Input, IncrementalSource.MouseInteraction, IncrementalSource.Scroll]) {
+    expect(events.map((event) => event.data)).not.toContainEqual(expect.objectContaining({ source }))
+  }
+})
+
+it('preserves select changes when input masking is disabled', async () => {
+  document.body.innerHTML = '<select><option value="initialChoice">A</option><option value="nextChoice">B</option></select>'
+  const select = document.querySelector('select') as HTMLSelectElement
+  const { events, body } = await recordUpload(
+    () => {
+      select.value = 'nextChoice'
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    },
+    { maskAllInputs: false }
+  )
+  expect(body).toContain('"value":"initialChoice"')
+  expect(events.map((event) => event.data)).toContainEqual(expect.objectContaining({ source: IncrementalSource.Input, text: 'nextChoice' }))
+})
