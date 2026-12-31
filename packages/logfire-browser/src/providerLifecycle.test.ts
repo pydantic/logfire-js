@@ -1,5 +1,5 @@
-import type { Context, ContextManager, Tracer, TracerProvider } from '@opentelemetry/api'
-import { context, ROOT_CONTEXT, trace } from '@opentelemetry/api'
+import type { Context, ContextManager, Span, SpanOptions, Tracer, TracerProvider } from '@opentelemetry/api'
+import { context, INVALID_SPAN_CONTEXT, ROOT_CONTEXT, trace } from '@opentelemetry/api'
 import { resourceFromAttributes } from '@opentelemetry/resources'
 import type { Sampler, SamplingResult } from '@opentelemetry/sdk-trace-web'
 import { InMemorySpanExporter, SamplingDecision, SimpleSpanProcessor, WebTracerProvider } from '@opentelemetry/sdk-trace-web'
@@ -10,7 +10,6 @@ import {
   activateProviderGeneration,
   assertProviderLifecycleAvailable,
   beginProviderCleanup,
-  deactivateProviderDelegate,
   FAILED_CLEANUP_ERROR,
   FAILED_CONTEXT_ROLLBACK_ERROR,
   getProviderLifecycleStateForTests,
@@ -46,12 +45,10 @@ describe('provider lifecycle delegation', () => {
     const heldA = cachedGlobalTracer.startSpan('held-a')
 
     beginProviderCleanup(tokenA)
-    deactivateProviderDelegate(tokenA)
     expect(cachedGlobalTracer.startSpan('inactive').isRecording()).toBe(false)
     settleProviderCleanup(tokenA)
 
     const tokenB = activateProviderGeneration(b.provider)
-    deactivateProviderDelegate(tokenA)
     cachedGlobalTracer.startSpan('cached-b').end()
     stableTracer.startSpan('manual-b').end()
     heldA.end()
@@ -66,9 +63,39 @@ describe('provider lifecycle delegation', () => {
     expect(getProviderLifecycleStateForTests()).toMatchObject({ status: 'active', token: tokenB })
 
     beginProviderCleanup(tokenB)
-    deactivateProviderDelegate(tokenB)
     settleProviderCleanup(tokenB)
     await Promise.all([a.provider.shutdown(), b.provider.shutdown()])
+  })
+
+  it.each(['startSpan', 'startActiveSpan'] as const)(
+    'keeps the parent of another provider in %s when no configuration is active',
+    (method) => {
+      initializeProviderLifecycleGlobals()
+      const tracer = getStableBrowserTracer('retained')
+      const foreign = trace.wrapSpanContext({ spanId: '1234567890abcdef', traceFlags: 1, traceId: '1234567890abcdef1234567890abcdef' })
+      const start = (options: SpanOptions): Span =>
+        context.with(trace.setSpan(context.active(), foreign), () =>
+          method === 'startSpan' ? tracer.startSpan('inactive', options) : tracer.startActiveSpan('inactive', options, (span) => span)
+        )
+
+      expect(start({}).spanContext()).toEqual(foreign.spanContext())
+      expect(start({ root: true }).spanContext()).toEqual(INVALID_SPAN_CONTEXT)
+    }
+  )
+
+  it('does not continue the trace of an earlier configuration', async () => {
+    initializeProviderLifecycleGlobals()
+    const tracer = getStableBrowserTracer('retained')
+    const a = createRecordingProvider('A')
+    const token = activateProviderGeneration(a.provider)
+    const retired = tracer.startSpan('retired')
+    beginProviderCleanup(token)
+    settleProviderCleanup(token)
+
+    const inactive = tracer.startSpan('inactive', {}, trace.setSpan(context.active(), retired))
+
+    expect(inactive.spanContext()).toEqual(INVALID_SPAN_CONTEXT)
+    await a.provider.shutdown()
   })
 
   it('forwards tracer identity and startSpan options/context exactly', () => {
@@ -108,7 +135,6 @@ describe('provider lifecycle delegation', () => {
     )
 
     beginProviderCleanup(token)
-    deactivateProviderDelegate(token)
     const inactiveResult = tracer.startActiveSpan('inactive', { attributes: { ignored: true } }, explicitParent, (span) => {
       expect(span.isRecording()).toBe(false)
       expect(trace.getSpan(context.active())).toBe(span)
@@ -122,7 +148,7 @@ describe('provider lifecycle delegation', () => {
     await recording.provider.shutdown()
   })
 
-  it('keeps cleaning distinct from delegate deactivation and cleanup settlement', () => {
+  it('keeps cleaning distinct from cleanup settlement', () => {
     initializeProviderLifecycleGlobals()
     const token = activateProviderGeneration(createNoopProvider())
     expect(() => {
@@ -130,8 +156,7 @@ describe('provider lifecycle delegation', () => {
     }).toThrow(ACTIVE_CONFIGURATION_ERROR)
 
     beginProviderCleanup(token)
-    deactivateProviderDelegate(token)
-    expect(getProviderLifecycleStateForTests()).toMatchObject({ delegateActive: false, status: 'cleaning', token })
+    expect(getProviderLifecycleStateForTests()).toMatchObject({ status: 'cleaning', token })
     expect(() => {
       assertProviderLifecycleAvailable()
     }).toThrow(ACTIVE_CONFIGURATION_ERROR)
@@ -152,7 +177,6 @@ describe('provider lifecycle delegation', () => {
 
     const nextToken = activateProviderGeneration(createNoopProvider())
     beginProviderCleanup(nextToken)
-    deactivateProviderDelegate(nextToken)
     settleProviderCleanup(nextToken, new Error('shutdown failed'))
     expect(() => {
       assertProviderLifecycleAvailable()

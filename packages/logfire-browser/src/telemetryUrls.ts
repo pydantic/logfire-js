@@ -7,6 +7,10 @@ export interface TelemetryUrl {
   url: string
 }
 
+// Browsers limit the size of a pattern that they can run, and the instrumentations match these
+// patterns in each fetch and XHR call.
+const MAX_PATTERN_URL_LENGTH = 8_192
+
 /**
  * Build patterns for the URL forms used by browser exporters and
  * instrumentation. Exporters resolve against location.href, while browser
@@ -17,6 +21,9 @@ export function createTelemetryUrlPatterns(endpoints: readonly TelemetryUrl[]): 
 
   for (const endpoint of endpoints) {
     for (const url of resolveUrlForms(endpoint.url)) {
+      if (url.length > MAX_PATTERN_URL_LENGTH) {
+        continue
+      }
       const pattern = createEndpointPattern(endpoint.kind, url)
       patterns.set(`${pattern.source}/${pattern.flags}`, pattern)
     }
@@ -25,15 +32,32 @@ export function createTelemetryUrlPatterns(endpoints: readonly TelemetryUrl[]): 
   return [...patterns.values()]
 }
 
+/**
+ * The endpoint that a relative URL names when the application calls `configure()`. A router can
+ * change the page URL before the first export. A page URL's user name and password are left out,
+ * because `fetch` rejects a URL that has them.
+ */
+export function resolveEndpointUrl(url: string): string {
+  if (resolveUrl(url, undefined) !== undefined) {
+    return url
+  }
+  const resolved = resolveUrl(url, getLocationHref())
+  if (resolved === undefined) {
+    return url
+  }
+  resolved.username = ''
+  resolved.password = ''
+  return resolved.href
+}
+
 export function assertBrowserReplayUrl(replayUrl: string): void {
   if (replayUrl.length === 0) {
     throw markSdkInternalError(new Error('logfire-browser: sessionReplay.replayUrl must be a non-empty browser URL'))
   }
-  const bases = new Set([getLocationHref(), getDocumentBaseUri()].filter((base): base is string => base !== undefined))
-  if (bases.size === 0) {
-    bases.add('https://logfire.invalid/')
-  }
-  const resolvedUrls = [...bases].map((base) => resolveUrl(replayUrl, base))
+  // A `srcdoc` or `blob:` page has a location that no relative URL resolves against. How the page was
+  // opened does not make the option invalid.
+  const bases = [getLocationHref(), getDocumentBaseUri()].filter((base) => base !== undefined && resolveUrl('/', base) !== undefined)
+  const resolvedUrls = (bases.length === 0 ? ['https://logfire.invalid/'] : bases).map((base) => resolveUrl(replayUrl, base))
   if (resolvedUrls.some((resolved) => resolved === undefined)) {
     throw markSdkInternalError(new Error('logfire-browser: sessionReplay.replayUrl must be a valid browser URL'))
   }
@@ -56,13 +80,16 @@ export function isBrowserReplayUrlValid(replayUrl: string): boolean {
 
 function resolveUrlForms(url: string): string[] {
   const forms = new Set([url])
-  const locationUrl = resolveUrl(url, getLocationHref())
-  if (locationUrl !== undefined) {
-    forms.add(locationUrl.href)
-  }
-  const documentUrl = resolveUrl(url, getDocumentBaseUri())
-  if (documentUrl !== undefined) {
-    forms.add(documentUrl.href)
+  for (const base of [getLocationHref(), getDocumentBaseUri()]) {
+    const resolved = resolveUrl(url, base)
+    if (resolved === undefined) {
+      continue
+    }
+    forms.add(resolved.href)
+    // A relative endpoint takes the user name and password of the page URL.
+    resolved.username = ''
+    resolved.password = ''
+    forms.add(resolved.href)
   }
   return [...forms]
 }

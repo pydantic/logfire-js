@@ -3,6 +3,7 @@ import { diag } from '@opentelemetry/api'
 
 import type { BrowserSessionManager } from './browserSession'
 
+import { addListener, getDescendants, getDocumentElement, getParentNode, getVisibilityState, removeListener } from './domAccess'
 import { observeFrustrationNavigations } from './frustrationNavigation'
 import { setOwn } from './ownRecord'
 
@@ -122,7 +123,7 @@ function readStartsHidden(): boolean {
     return true
   }
   // A prerendered document is hidden until activation, and web-vitals measures it from activation.
-  return doc.visibilityState === 'hidden' && doc.prerendering !== true
+  return getVisibilityState(doc) === 'hidden' && doc.prerendering !== true
 }
 
 function whenDocumentActivated(onActivated: () => void): () => void {
@@ -134,9 +135,9 @@ function whenDocumentActivated(onActivated: () => void): () => void {
   const listener = () => {
     onActivated()
   }
-  doc.addEventListener('prerenderingchange', listener, { capture: true, once: true })
+  addListener(doc, 'prerenderingchange', listener, { capture: true, once: true })
   return () => {
-    doc.removeEventListener('prerenderingchange', listener, true)
+    removeListener(doc, 'prerenderingchange', listener, true)
   }
 }
 
@@ -187,7 +188,7 @@ function subscribeDocumentEnd(onEnd: (signal: RouteHandoffEndSignal) => boolean)
     }
   }
   const onVisibilityChange = () => {
-    if (doc.visibilityState === 'hidden') {
+    if (getVisibilityState(doc) === 'hidden') {
       end({})
     }
   }
@@ -336,7 +337,7 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
       addedBy.set(node, index)
     }
     if (node instanceof Element) {
-      for (const descendant of node.querySelectorAll('*')) {
+      for (const descendant of getDescendants(node)) {
         covered.add(descendant)
         if (!addedBy.has(descendant)) {
           addedBy.set(descendant, index)
@@ -374,8 +375,9 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
     }
   }
   const observeDom = () => {
-    const root = (globalThis as { document?: Document }).document?.documentElement
-    if (typeof MutationObserver !== 'function' || root === undefined) {
+    const doc = (globalThis as { document?: Document }).document
+    const root = doc === undefined ? null : getDocumentElement(doc)
+    if (typeof MutationObserver !== 'function' || root === null) {
       return
     }
     try {
@@ -615,7 +617,7 @@ export function startRouteHandoffs(options: RouteHandoffOptions): RouteHandoffTr
         return 0
       }
       takeDomRecords()
-      for (let node: Node | null = element; node !== null; node = node.parentNode) {
+      for (let node: Node | null = element; node !== null; node = getParentNode(node)) {
         const index = addedBy.get(node)
         if (index !== undefined) {
           return index

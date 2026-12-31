@@ -80,6 +80,9 @@ queries. Logfire removes those URL parts from the callback's result, but does no
 detect a query value that the callback copies out on its own. If a custom span
 processor edits one of these values, scrubbing checks the edited text instead.
 
+The policy also covers the standard URL attributes inside a recorded object, and
+a message whose template names a URL attribute, such as `{url.full}`.
+
 This policy preserves URL paths. Keep personal data and tokens out of paths
 and arbitrary log messages. Set
 `captureUrlQueryAndFragment: true` only when full URL capture is intended; URLs
@@ -235,14 +238,22 @@ single-page app shells that replace the whole telemetry setup. Cleanup is
 idempotent: repeated or concurrent calls share one promise and run the lifecycle
 once in this order:
 
-1. await session replay startup and stop replay when enabled
-2. close and shut down Long Animation Frame reporting when enabled
-3. unregister configured instrumentations
-4. await Web Vitals startup and shutdown when enabled
-5. force-flush and shut down metrics when configured
-6. force-flush spans
-7. shut down the tracer provider
-8. clear SDK-owned browser session state
+1. before the call returns: report the interactions and long frames observed so
+   far, stop session replay recording, unregister the instrumentations, and
+   record no new spans
+2. await the last session replay upload when enabled
+3. await Web Vitals startup and shutdown when enabled
+4. force-flush and shut down metrics when configured
+5. force-flush spans
+6. shut down the tracer provider
+7. clear SDK-owned browser session state
+8. restore the shared options, such as `scrubbing`, `minLevel`, `baggage`, and
+   `errorFingerprinting`, that were set before this configuration
+
+Spans that are open when cleanup starts are still exported if they end before
+the provider shuts down. Largest Contentful Paint, Cumulative Layout Shift, and
+Interaction to Next Paint are reported when the page is hidden, so values that
+are still held at cleanup are not reported.
 
 If any cleanup step fails, Logfire still attempts the later steps before
 returning the first failure. Later calls return the same settled cleanup promise
@@ -263,6 +274,29 @@ const cleanupB = logfire.configure({
   serviceName: 'web-app-b',
 })
 ```
+
+A new configuration for the same page continues the browser session only when it
+sends data to the same place. When the URL, Logfire token, `rum.session.storageKey`, or
+`tracePersistence.key` differs, a new session starts, and what the browser
+measured before the switch, such as the document load, its Web Vitals, and
+buffered long frames, is not sent to the new destination. With `configure()`,
+the measurements are also left out when any trace header differs, when
+`traceExporterConfig.headers` is a function, or when `traceExporterHeaders`
+returns a promise or throws during `configure()`. The same rules apply to the
+metrics URL and `metricExporterHeaders`, but only for Web Vitals metrics.
+Logfire cannot see that the account changed when a proxy sets the token or when
+you send credentials that are not Logfire tokens: give each account its own
+`rum.session.storageKey`.
+
+Trace headers from a callback are read once for each batch, and a retry sends
+the same headers. A callback that failed runs again for the retry. `configure()`
+also calls `traceExporterHeaders` and `metricExporterHeaders` once.
+
+To change the account behind a callback, await `cleanup()`, let the callback
+return the new account, and call `configure()` again. `forceFlush()` is not
+enough, because the configuration keeps the totals of its metrics and the traces
+that tail sampling still holds. Each metrics export repeats the totals since
+`configure()`.
 
 An active or still-cleaning configuration rejects another `configure()` call.
 Between generations, retained tracers create non-recording spans. A span remains

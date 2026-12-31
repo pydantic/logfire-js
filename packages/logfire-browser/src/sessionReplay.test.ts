@@ -1,5 +1,5 @@
 import { NoopScrubber } from 'logfire'
-import { diag } from '@opentelemetry/api'
+import { diag, trace } from '@opentelemetry/api'
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import { BrowserSessionManager } from './browserSession'
@@ -83,7 +83,7 @@ describe('startBrowserSessionReplay', () => {
       { load: () => ({ startSessionReplay }), replayUrl: '/logfire/replay' },
       createManager(),
       new BrowserSessionReplayState(),
-      { traceUrl: '/v1/traces', scrubber }
+      { tracer: trace.getTracer('test'), traceUrl: '/v1/traces', scrubber }
     )
     try {
       const adapter = startSessionReplay.mock.calls[0]?.[0].scrubber
@@ -107,7 +107,7 @@ describe('startBrowserSessionReplay', () => {
       { load: () => ({ startSessionReplay: () => runtime }), onError, replayUrl: '/logfire/replay' },
       createManager(),
       state,
-      { traceUrl: '/v1/traces' }
+      { tracer: trace.getTracer('test'), traceUrl: '/v1/traces' }
     )
     try {
       expect(state.getState()).toBeUndefined()
@@ -126,7 +126,7 @@ describe('startBrowserSessionReplay', () => {
       { load: () => ({ startSessionReplay: () => runtime }), replayUrl: '/logfire/replay' },
       createManager(),
       state,
-      { traceUrl: '/v1/traces' }
+      { tracer: trace.getTracer('test'), traceUrl: '/v1/traces' }
     )
     expect(replay?.getRecordingId?.()).toBe('recording-1')
     expect(state.getState()).toEqual({ active: true, mode: 'full', recordingId: 'recording-1' })
@@ -159,6 +159,7 @@ describe('startBrowserSessionReplay', () => {
       createManager(),
       state,
       {
+        tracer: trace.getTracer('test'),
         traceUrl: '/logfire/traces',
       }
     )
@@ -224,6 +225,7 @@ describe('startBrowserSessionReplay', () => {
       replayState,
       {
         metricUrl: '/logfire/metrics',
+        tracer: trace.getTracer('test'),
         traceUrl: '/logfire/traces',
       }
     )
@@ -301,6 +303,7 @@ describe('startBrowserSessionReplay', () => {
     }
 
     await startBrowserSessionReplay({ load: () => replayModule, replayUrl: '/logfire/replay' }, manager, new BrowserSessionReplayState(), {
+      tracer: trace.getTracer('test'),
       traceUrl: '/logfire/traces',
     })
 
@@ -329,6 +332,7 @@ describe('startBrowserSessionReplay', () => {
     }
 
     await startBrowserSessionReplay({ load: () => replayModule, replayUrl: '/logfire/replay' }, manager, new BrowserSessionReplayState(), {
+      tracer: trace.getTracer('test'),
       traceUrl: '/logfire/traces',
     })
 
@@ -362,6 +366,7 @@ describe('startBrowserSessionReplay', () => {
     }
 
     await startBrowserSessionReplay({ load: () => replayModule, replayUrl: '/logfire/replay' }, manager, new BrowserSessionReplayState(), {
+      tracer: trace.getTracer('test'),
       traceUrl: '/logfire/traces',
     })
     const touchCallsAfterStartup = touchSpy.mock.calls.length
@@ -397,7 +402,7 @@ describe('startBrowserSessionReplay', () => {
       { distinctId: 'anonymous', load: () => replayModule, replayUrl: '/logfire/replay' },
       manager,
       new BrowserSessionReplayState(),
-      { traceUrl: '/logfire/traces' }
+      { tracer: trace.getTracer('test'), traceUrl: '/logfire/traces' }
     )
 
     expect(replayConfig?.getDistinctId).toBeUndefined()
@@ -427,6 +432,7 @@ describe('startBrowserSessionReplay', () => {
     }
 
     await startBrowserSessionReplay({ load: () => replayModule, replayUrl: '/logfire/replay' }, manager, new BrowserSessionReplayState(), {
+      tracer: trace.getTracer('test'),
       traceUrl: '/logfire/traces',
     })
 
@@ -451,7 +457,7 @@ describe('startBrowserSessionReplay', () => {
       { getDistinctId: explicitGetDistinctId, load: () => replayModule, replayUrl: '/logfire/replay' },
       manager,
       new BrowserSessionReplayState(),
-      { traceUrl: '/logfire/traces' }
+      { tracer: trace.getTracer('test'), traceUrl: '/logfire/traces' }
     )
 
     expect(replayConfig?.getDistinctId).toBe(explicitGetDistinctId)
@@ -472,7 +478,7 @@ describe('startBrowserSessionReplay', () => {
       { load: () => replayModule, replayUrl: '/logfire/replay' },
       createManager(),
       new BrowserSessionReplayState(),
-      { traceUrl: '/logfire/traces' }
+      { tracer: trace.getTracer('test'), traceUrl: '/logfire/traces' }
     )
 
     expect(replayConfig).not.toHaveProperty('maskAllText')
@@ -501,7 +507,7 @@ describe('startBrowserSessionReplay', () => {
       },
       createManager(),
       new BrowserSessionReplayState(),
-      { traceUrl: '/logfire/traces' }
+      { tracer: trace.getTracer('test'), traceUrl: '/logfire/traces' }
     )
 
     expect(replayConfig).toMatchObject({
@@ -532,7 +538,7 @@ describe('startBrowserSessionReplay', () => {
         { load: () => replayModule, replayUrl: '/logfire/replay', ...(captureGlobalErrors === undefined ? {} : { captureGlobalErrors }) },
         createManager(),
         new BrowserSessionReplayState(),
-        { capturesGlobalErrors, traceUrl: '/logfire/traces' }
+        { capturesGlobalErrors, tracer: trace.getTracer('test'), traceUrl: '/logfire/traces' }
       )
 
       expect(replayConfig?.captureGlobalErrors).toBe(expected)
@@ -556,7 +562,7 @@ describe('startBrowserSessionReplay', () => {
       { load: () => replayModule, replayUrl: '/logfire/replay' },
       createManager(),
       replayState,
-      { traceUrl: '/logfire/traces' }
+      { tracer: trace.getTracer('test'), traceUrl: '/logfire/traces' }
     )
 
     expect(replayState.getState()).toEqual({ active: true, mode: 'full' })
@@ -589,7 +595,7 @@ describe('startBrowserSessionReplay', () => {
       { load: () => replayModule, replayUrl: '/logfire/replay' },
       createManager(),
       replayState,
-      { traceUrl: '/logfire/traces' }
+      { tracer: trace.getTracer('test'), traceUrl: '/logfire/traces' }
     )
 
     expect(replay?.mode).toBe('off')
@@ -618,7 +624,7 @@ describe('startBrowserSessionReplay', () => {
       },
       createManager(),
       replayState,
-      { traceUrl: '/logfire/traces' }
+      { tracer: trace.getTracer('test'), traceUrl: '/logfire/traces' }
     )
 
     expect(replay).toBeUndefined()
@@ -639,6 +645,7 @@ describe('startBrowserSessionReplay', () => {
 
     await expect(
       startBrowserSessionReplay({ load, onError, replayUrl }, createManager(), new BrowserSessionReplayState(), {
+        tracer: trace.getTracer('test'),
         traceUrl: '/logfire/traces',
       })
     ).resolves.toBeUndefined()
@@ -667,7 +674,7 @@ describe('startBrowserSessionReplay', () => {
         },
         createManager(),
         new BrowserSessionReplayState(),
-        { traceUrl: '/logfire/traces' }
+        { tracer: trace.getTracer('test'), traceUrl: '/logfire/traces' }
       )
     ).resolves.toBeUndefined()
     expect(diagError).toHaveBeenCalledWith(replayStartupDiagnostic, error)
@@ -698,7 +705,7 @@ describe('startBrowserSessionReplay', () => {
       },
       createManager(),
       replayState,
-      { traceUrl: '/logfire/traces' }
+      { tracer: trace.getTracer('test'), traceUrl: '/logfire/traces' }
     )
 
     expect(replay).toBeDefined()

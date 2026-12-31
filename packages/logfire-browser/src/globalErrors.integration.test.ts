@@ -6,6 +6,7 @@ import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-tr
 import { ReplayUploadError } from '@pydantic/logfire-session-replay'
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 
+import { GLOBAL_ERROR_BURST, GLOBAL_ERROR_REFILL_MS, installGlobalErrorCapture } from './globalErrors'
 import { configure, configureFrontend, error, info, Level, reportError } from './index'
 import type { LogfireConfigOptions } from './index'
 import { ACTIVE_CONFIGURATION_ERROR } from './providerLifecycle'
@@ -351,3 +352,76 @@ function dispatchRejection(reason: unknown): void {
   event.reason = reason
   window.dispatchEvent(event)
 }
+
+describe('errors that a report causes', () => {
+  it('stops reporting at once when every report causes the next error', async () => {
+    vi.useFakeTimers()
+    try {
+      let reports = 0
+      const stop = installGlobalErrorCapture({
+        isReported: () => false,
+        report: () => {
+          reports += 1
+          dispatchRejection(new Error('the exporter failed'))
+        },
+      })
+
+      dispatchRejection(new Error('first'))
+      for (let task = 0; task < 500; task += 1) {
+        vi.advanceTimersToNextTimer()
+      }
+      stop()
+
+      expect(reports).toBe(GLOBAL_ERROR_BURST)
+    } finally {
+      vi.useRealTimers()
+    }
+    await Promise.resolve()
+  })
+
+  it('reports again after the errors slow down', () => {
+    vi.useFakeTimers()
+    try {
+      let reports = 0
+      const stop = installGlobalErrorCapture({
+        isReported: () => false,
+        report: () => {
+          reports += 1
+        },
+      })
+      for (let index = 0; index < GLOBAL_ERROR_BURST + 50; index += 1) {
+        dispatchRejection(new Error('burst'))
+      }
+      vi.advanceTimersByTime(1)
+      expect(reports).toBe(GLOBAL_ERROR_BURST)
+
+      vi.advanceTimersByTime(GLOBAL_ERROR_REFILL_MS)
+      dispatchRejection(new Error('later'))
+      dispatchRejection(new Error('later still'))
+      vi.advanceTimersByTime(1)
+      stop()
+
+      expect(reports).toBe(GLOBAL_ERROR_BURST + 1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not raise an error of its own when a report throws', () => {
+    vi.useFakeTimers()
+    try {
+      const stop = installGlobalErrorCapture({
+        isReported: () => false,
+        report: () => {
+          throw new Error('the span processor failed')
+        },
+      })
+      dispatchRejection(new Error('first'))
+
+      expect(() => vi.advanceTimersByTime(1)).not.toThrow()
+      stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})

@@ -278,6 +278,11 @@ together. An older browser SDK ignores `autoStart: false` and records at once,
 and an older replay package ignores `discard` and uploads the buffered events
 as `stop()` does.
 
+If the application clears `sessionStorage` on logout, call
+`stop({ discard: true })` first, and keep the `lf_session_replay_withdrawn` key
+when you clear the rest. It tells earlier pages of the tab, which the browser
+can restore on Back, to stop recording.
+
 ## Flush and stop
 
 Use the cleanup handle returned by configuration when you need to flush or stop

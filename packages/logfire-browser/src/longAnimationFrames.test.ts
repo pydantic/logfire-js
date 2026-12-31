@@ -224,6 +224,29 @@ describe('browser long animation frame reporting', () => {
     await handle?.shutdown()
   })
 
+  it('leaves out buffered frames from before its owner', async () => {
+    let now = 500
+    const spans: TestSpan[] = []
+    const storage = new MemoryStorage()
+    const handle = startBrowserLongAnimationFrames({
+      now: () => now,
+      sessionManager: createSessionManager(storage, () => now),
+      sessionSampleRate: 1,
+      since: 500,
+      storage,
+      tracer: createTracer(spans) as never,
+    })
+    MockPerformanceObserver.instances[0]?.deliver([createFrame(400, { startTime: 499 }), createFrame(200, { startTime: 500 })])
+
+    now = 10_500
+    await vi.advanceTimersByTimeAsync(10_000)
+    await handle?.shutdown()
+
+    const frames = spans.filter(({ name }) => name === 'browser.long_animation_frame')
+    expect(frames).toHaveLength(1)
+    expect(JSON.stringify(frames)).not.toContain('499')
+  })
+
   it('reports the worst frame and an exact foreground window summary', async () => {
     let now = 0
     const spans: TestSpan[] = []

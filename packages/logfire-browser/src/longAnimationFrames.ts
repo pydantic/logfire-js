@@ -2,7 +2,8 @@ import type { Attributes, Tracer } from '@opentelemetry/api'
 import { diag } from '@opentelemetry/api'
 
 import type { BrowserSessionManager } from './browserSession'
-import type { NormalizedScriptAttributes } from './scriptAttributes'
+import { addListener, getVisibilityState, removeListener } from './domAccess'
+import type { NormalizedScriptAttributes, PageUrlPolicy } from './scriptAttributes'
 import { normalizeScriptEntry } from './scriptAttributes'
 
 const DEFAULT_BLOCKING_DURATION_THRESHOLD_MS = 100
@@ -30,6 +31,8 @@ export interface BrowserLongAnimationFramesHandle {
 interface BrowserLongAnimationFramesStartOptions extends BrowserLongAnimationFramesOptions {
   now?: () => number
   sessionManager: BrowserSessionManager
+  /** Frames from before this time belong to an earlier configuration. */
+  since?: number
   storage?: Storage | null
   timeOrigin?: number
   tracer: Tracer
@@ -138,7 +141,7 @@ class LongAnimationFrameCollector {
     this.observer = observer
     try {
       observer.observe({ type: 'long-animation-frame', buffered: true })
-      document.addEventListener('visibilitychange', this.onVisibilityChange, true)
+      addListener(document, 'visibilitychange', this.onVisibilityChange, true)
       window.addEventListener('pagehide', this.onPageHide, true)
       window.addEventListener('pageshow', this.onPageShow, true)
       this.collecting = true
@@ -219,8 +222,8 @@ class LongAnimationFrameCollector {
     const startupCandidates: FrameCandidate[] = []
     const currentWindow = this.window
     for (const entry of entries) {
-      const frame = normalizeFrame(entry)
-      if (frame === undefined) {
+      const frame = normalizeFrame(entry, this.startOptions.sessionManager.pageUrlPolicy)
+      if (frame === undefined || frame.startTime < (this.startOptions.since ?? 0)) {
         continue
       }
       const observed = this.nextObserved++
@@ -361,7 +364,7 @@ class LongAnimationFrameCollector {
     this.observer = undefined
     this.window = undefined
     this.collecting = false
-    document.removeEventListener('visibilitychange', this.onVisibilityChange, true)
+    removeListener(document, 'visibilitychange', this.onVisibilityChange, true)
     window.removeEventListener('pagehide', this.onPageHide, true)
     window.removeEventListener('pageshow', this.onPageShow, true)
   }
@@ -426,7 +429,7 @@ function setScriptAttributes(attributes: Attributes, prefix: string, script: Nor
   }
 }
 
-function normalizeFrame(value: unknown): NormalizedFrame | undefined {
+function normalizeFrame(value: unknown, pageUrlPolicy: PageUrlPolicy | undefined): NormalizedFrame | undefined {
   if (typeof value !== 'object' || value === null) {
     return undefined
   }
@@ -444,7 +447,7 @@ function normalizeFrame(value: unknown): NormalizedFrame | undefined {
   const styleAndLayoutDuration =
     isFiniteNonNegative(frame.styleAndLayoutStart) && frame.styleAndLayoutStart > 0 ? Math.max(0, frameEnd - frame.styleAndLayoutStart) : 0
   const scripts = Array.isArray(frame.scripts)
-    ? frame.scripts.map((script) => normalizeScriptEntry(script)).filter((script) => script !== undefined)
+    ? frame.scripts.map((script) => normalizeScriptEntry(script, pageUrlPolicy)).filter((script) => script !== undefined)
     : []
   return {
     blockingDuration: frame.blockingDuration,
@@ -549,5 +552,5 @@ function isFiniteNonNegative(value: unknown): value is number {
 }
 
 function isDocumentVisible(): boolean {
-  return document.visibilityState === 'visible'
+  return getVisibilityState(document) === 'visible'
 }

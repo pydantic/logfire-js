@@ -4,6 +4,7 @@ import type { BrowserFrustrationOptions } from './interactionFrustration'
 
 import { setOwn } from './ownRecord'
 import { PageRouteHistory } from './pageRoutes'
+import type { TelemetryOwner } from './telemetryOwner'
 
 export const BROWSER_SESSION_ACTIVITY_WRITE_DELAY_MS = 1_000
 const MAX_SESSION_ATTRIBUTES = 20
@@ -76,6 +77,9 @@ export interface BrowserSessionState {
   startedAt: number
   lastActivityAt: number
   sessionAttributes?: BrowserSessionAttributes
+  /** The destinations that the session belongs to, as fingerprints. A record from an earlier version has none. */
+  destination?: string
+  replayDestination?: string
 }
 
 export interface RUMOptions {
@@ -96,6 +100,8 @@ export interface RUMOptions {
 }
 
 export interface BrowserSessionManagerOptions extends BrowserSessionOptions {
+  /** Internal. A stored session with another destination is not continued. */
+  owner?: Pick<TelemetryOwner, 'destination' | 'replayDestination'> | undefined
   /**
    * Internal injection point for tests and unusual embedding environments.
    */
@@ -293,6 +299,10 @@ export class BrowserSessionManager {
   private memorySession: BrowserSessionState | undefined
   private pendingSession: BrowserSessionState | undefined
   private persistenceTimer: ReturnType<typeof setTimeout> | undefined
+  private closed = false
+  private readonly owner: BrowserSessionManagerOptions['owner']
+  private runningCallback = false
+  private startingSession: BrowserSessionState | undefined
 
   constructor(options: BrowserSessionManagerOptions = {}) {
     this.generateId = options.generateId ?? generateBrowserSessionId
@@ -307,6 +317,32 @@ export class BrowserSessionManager {
     this.storage = options.storage === undefined ? getDefaultSessionStorage() : options.storage
     this.storageKey = options.storageKey ?? DEFAULT_BROWSER_SESSION_OPTIONS.storageKey
     this.urlAttributes = options.urlAttributes
+    this.owner = options.owner
+  }
+
+  /**
+   * Ends the manager with its configuration. A late timer of an instrumentation can still reach it,
+   * and must not run the application's callbacks or write over the next configuration's session.
+   */
+  close(): void {
+    this.flushPendingStorage()
+    this.closed = true
+  }
+
+  /**
+   * Runs one of the application's callbacks. Every span start calls them, except for a span that one
+   * of them starts, which gets no values from them.
+   */
+  private runCallback<T>(callback: () => T): T | undefined {
+    if (this.runningCallback || this.closed) {
+      return undefined
+    }
+    this.runningCallback = true
+    try {
+      return callback()
+    } finally {
+      this.runningCallback = false
+    }
   }
 
   getSession(): BrowserSessionState {
@@ -334,6 +370,9 @@ export class BrowserSessionManager {
   }
 
   touch(): BrowserSessionState {
+    if (this.startingSession !== undefined) {
+      return this.startingSession
+    }
     const now = this.now()
     const session = this.getSessionAt(now)
     const touchedSession = { ...session, lastActivityAt: now }
@@ -363,13 +402,37 @@ export class BrowserSessionManager {
       return undefined
     }
 
-    if (typeof this.urlAttributes === 'function') {
-      return this.urlAttributes(url)
+    const { urlAttributes } = this
+    if (typeof urlAttributes === 'function') {
+      return this.runCallback(() => urlAttributes(url))
     }
 
+    // The path of a `data:` page is the whole document, so only its scheme is reported.
+    if (!url.pathname.startsWith('/')) {
+      return { full: url.protocol }
+    }
     return {
       full: `${url.origin}${url.pathname}`,
       path: url.pathname,
+    }
+  }
+
+  /**
+   * The application's `urlAttributes` for a page URL that another source recorded, such as an
+   * instrumentation. It returns `undefined` for a URL to leave out. There is no policy when the
+   * application did not set the option.
+   */
+  get pageUrlPolicy(): ((url: URL) => string | undefined) | undefined {
+    if (this.urlAttributes === undefined) {
+      return undefined
+    }
+    return (url) => {
+      try {
+        const full: unknown = this.getUrlAttributes(url)?.full
+        return typeof full === 'string' ? full : undefined
+      } catch {
+        return undefined
+      }
     }
   }
 
@@ -379,9 +442,12 @@ export class BrowserSessionManager {
    * after a later navigation can use the route of its own navigation.
    */
   getRouteName(currentUrl?: URL): string | undefined {
+    if (this.runningCallback || this.closed) {
+      return undefined
+    }
     let routeName: string | undefined
     try {
-      const value: unknown = this.routeNameCallback?.()
+      const value: unknown = this.runCallback(() => this.routeNameCallback?.())
       routeName = typeof value === 'string' ? value : undefined
     } catch {
       routeName = undefined
@@ -416,7 +482,7 @@ export class BrowserSessionManager {
 
   getUser(): BrowserUser | undefined {
     try {
-      return normalizeBrowserUser(this.userCallback?.())
+      return normalizeBrowserUser(this.runCallback(() => this.userCallback?.()))
     } catch {
       return undefined
     }
@@ -427,7 +493,10 @@ export class BrowserSessionManager {
       id: this.generateId(),
       lastActivityAt: now,
       startedAt: now,
-      ...(this.sessionAttributesCallback === undefined ? {} : { sessionAttributes: this.captureSessionAttributes() }),
+      ...this.ownerFields(),
+    }
+    if (this.sessionAttributesCallback !== undefined) {
+      session.sessionAttributes = this.captureSessionAttributes(session)
     }
     this.flushPendingStorage()
     this.writeSession(session)
@@ -435,6 +504,12 @@ export class BrowserSessionManager {
   }
 
   private getSessionAt(now: number): BrowserSessionState {
+    if (this.startingSession !== undefined) {
+      return this.startingSession
+    }
+    if (this.closed && this.memorySession !== undefined) {
+      return this.memorySession
+    }
     if (this.memorySession !== undefined && !this.isExpired(this.memorySession, now)) {
       return this.memorySession
     }
@@ -457,6 +532,9 @@ export class BrowserSessionManager {
         if (value !== null) {
           const parsedValue: unknown = JSON.parse(value)
           if (isBrowserSessionState(parsedValue)) {
+            if (!this.ownsSession(parsedValue)) {
+              return undefined
+            }
             const session = this.prepareStoredSession(parsedValue)
             this.setMemorySession(session)
             if (hasOwn(parsedValue, 'sessionAttributes') || this.sessionAttributesCallback !== undefined) {
@@ -483,15 +561,35 @@ export class BrowserSessionManager {
     return this.memorySession
   }
 
-  private captureSessionAttributes(): BrowserSessionAttributes {
+  private captureSessionAttributes(session: BrowserSessionState): BrowserSessionAttributes {
+    // A span that the callback starts belongs to the session that is starting.
+    this.startingSession = session
     try {
-      return normalizeBrowserSessionAttributes(this.sessionAttributesCallback?.())
+      return normalizeBrowserSessionAttributes(this.runCallback(() => this.sessionAttributesCallback?.()))
     } catch {
       return Object.freeze({})
+    } finally {
+      this.startingSession = undefined
     }
   }
 
-  private prepareStoredSession(session: BrowserSessionState): BrowserSessionState {
+  private ownsSession(session: BrowserSessionState): boolean {
+    const matches = (stored: string | undefined, current: string | undefined) =>
+      stored === undefined || current === undefined || stored === current
+    return (
+      matches(session.destination, this.owner?.destination) &&
+      // An application turns replay on and off for one session, for example after consent.
+      matches(session.replayDestination, this.owner?.replayDestination)
+    )
+  }
+
+  private ownerFields(): Pick<BrowserSessionState, 'destination' | 'replayDestination'> {
+    const { destination, replayDestination } = this.owner ?? {}
+    return { ...(destination === undefined ? {} : { destination }), ...(replayDestination === undefined ? {} : { replayDestination }) }
+  }
+
+  private prepareStoredSession(stored: BrowserSessionState): BrowserSessionState {
+    const session = { ...stored, ...this.ownerFields() }
     if (hasOwn(session, 'sessionAttributes')) {
       return {
         ...session,
@@ -501,7 +599,7 @@ export class BrowserSessionManager {
     if (this.sessionAttributesCallback !== undefined) {
       return {
         ...session,
-        sessionAttributes: this.captureSessionAttributes(),
+        sessionAttributes: this.captureSessionAttributes(session),
       }
     }
     return session
@@ -509,7 +607,7 @@ export class BrowserSessionManager {
 
   private writeSession(session: BrowserSessionState): boolean {
     this.setMemorySession(session)
-    if (this.storage === null) {
+    if (this.storage === null || this.closed) {
       return false
     }
 
@@ -523,6 +621,9 @@ export class BrowserSessionManager {
   }
 
   private scheduleWrite(session: BrowserSessionState): void {
+    if (this.closed) {
+      return
+    }
     this.pendingSession = session
     if (this.persistenceTimer !== undefined) {
       return
@@ -555,14 +656,17 @@ export class BrowserSessionManager {
 
 let configuredBrowserSessionManager: BrowserSessionManager | undefined
 
-export function configureBrowserSession(session: RUMOptions['session'] | undefined): BrowserSessionManager | undefined {
+export function configureBrowserSession(
+  session: RUMOptions['session'] | undefined,
+  owner?: BrowserSessionManagerOptions['owner']
+): BrowserSessionManager | undefined {
   configuredBrowserSessionManager?.flushPendingStorage()
   if (session === undefined || session === false) {
     configuredBrowserSessionManager = undefined
     return undefined
   }
 
-  const manager = new BrowserSessionManager(session === true ? {} : session)
+  const manager = new BrowserSessionManager({ ...(session === true ? {} : session), owner })
   configuredBrowserSessionManager = manager
   return manager
 }
@@ -572,8 +676,8 @@ export function getBrowserSessionId(): string | undefined {
 }
 
 export function clearConfiguredBrowserSession(manager: BrowserSessionManager): void {
+  manager.close()
   if (configuredBrowserSessionManager === manager) {
-    manager.flushPendingStorage()
     configuredBrowserSessionManager = undefined
   }
 }

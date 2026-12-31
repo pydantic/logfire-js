@@ -16,13 +16,21 @@
  */
 
 /*
- * Modified by Pydantic. `buildSelector` is adapted from `src/lib/getSelector.ts`
- * of web-vitals 6.2.2, which does not export it. The change: the walk can treat
- * an element with a generated id as an element with no id, and it reports
- * whether it did so.
+ * Modified by Pydantic. `getSelector` is adapted from `src/lib/getSelector.ts`
+ * of web-vitals 6.2.2, which does not export it. The changes: the walk can treat
+ * an element with a generated id as an element with no id. It reads the DOM through `domAccess.ts`, so page markup
+ * cannot change its path. A very long id or class list is left out.
  */
 
+import { getClassNames, getElementId, getNodeName, getNodeType, getParentNode } from './domAccess'
+
 const MAX_LENGTH = 100
+
+/**
+ * web-vitals keeps the target of every layout shift in a session window, so
+ * text of any length must not reach it. Longer text is page content, not a name.
+ */
+export const MAX_NAME_LENGTH = 1_000
 
 /**
  * Ids that a framework or component library generates at render time. Each
@@ -48,60 +56,46 @@ export function isGeneratedId(id: unknown): boolean {
 }
 
 function getName(node: Node): string {
-  const name = node.nodeName
-  return node.nodeType === 1 ? name.toLowerCase() : name.toUpperCase().replace(/^#/u, '')
+  const name = getNodeName(node)
+  return getNodeType(node) === 1 ? name.toLowerCase() : name.toUpperCase().replace(/^#/u, '')
 }
 
-interface BuiltSelector {
-  selector: string
-  skippedGeneratedId: boolean
-}
-
-function buildSelector(start: Node | null, skipGeneratedIds: boolean): BuiltSelector {
-  let node = start
-  let selector = ''
-  let skippedGeneratedId = false
-
-  try {
-    while (node?.nodeType !== 9) {
-      const element = node as Element
-      let id = element.id
-      if (skipGeneratedIds && isGeneratedId(id)) {
-        skippedGeneratedId = true
-        id = ''
-      }
-      // A text node has no classList.
-      const classNames = (element.classList as DOMTokenList | undefined) ?? []
-      const part = id ? `#${id}` : [getName(element), ...Array.from(classNames).sort()].join('.')
-      if (selector.length + part.length > MAX_LENGTH - 1) {
-        return { selector: selector || part, skippedGeneratedId }
-      }
-      selector = selector ? `${part}>${selector}` : part
-      if (id) {
-        break
-      }
-      node = element.parentNode
-    }
-  } catch {
-    // The walk ends here for a node outside a document, as it does in web-vitals.
-  }
-  return { selector, skippedGeneratedId }
+function nameWithClasses(node: Node, isElement: boolean): string {
+  const name = getName(node)
+  const part = [name, ...(isElement ? getClassNames(node as Element).sort() : [])].join('.')
+  return part.length > MAX_NAME_LENGTH ? name : part
 }
 
 /**
  * The selector that web-vitals generates for a node. With `skipGeneratedIds`,
  * a generated id does not end the walk.
  */
-export function getSelector(node: Node | null, skipGeneratedIds = false): string {
-  return buildSelector(node, skipGeneratedIds).selector
-}
+export function getSelector(start: Node | null, skipGeneratedIds = false): string {
+  let node = start
+  let selector = ''
 
-/**
- * A selector with no generated id in it. It returns `undefined` when the walk
- * meets no generated id, so web-vitals builds the selector and the value stays
- * the same as without this function.
- */
-export function generateStableSelector(node: Node | null): string | undefined {
-  const { selector, skippedGeneratedId } = buildSelector(node, true)
-  return skippedGeneratedId && selector !== '' ? selector : undefined
+  try {
+    while (node !== null && getNodeType(node) !== 9) {
+      const isElement = getNodeType(node) === 1
+      let id = isElement ? getElementId(node as Element) : ''
+      if (id.length > MAX_NAME_LENGTH) {
+        id = ''
+      }
+      if (skipGeneratedIds && isGeneratedId(id)) {
+        id = ''
+      }
+      const part = id ? `#${id}` : nameWithClasses(node, isElement)
+      if (selector.length + part.length > MAX_LENGTH - 1) {
+        return selector || part
+      }
+      selector = selector ? `${part}>${selector}` : part
+      if (id) {
+        break
+      }
+      node = getParentNode(node)
+    }
+  } catch {
+    // The walk ends here for a node outside a document, as it does in web-vitals.
+  }
+  return selector
 }

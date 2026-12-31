@@ -1,4 +1,4 @@
-import { SpanStatusCode } from '@opentelemetry/api'
+import { SpanKind, SpanStatusCode } from '@opentelemetry/api'
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-web'
 import { Level, SpanLevel } from 'logfire'
 import type { TailSamplingSpanInfo } from 'logfire'
@@ -21,7 +21,18 @@ describe('keepFailedTraces', () => {
   })
 })
 
-function spanInfo(level: number, statusCode: SpanStatusCode, attributes: Record<string, number>): TailSamplingSpanInfo {
-  const span = { attributes: { 'logfire.level_num': level, ...attributes }, status: { code: statusCode } } as unknown as ReadableSpan
+it('does not read a response status from a span that is not a request', () => {
+  const attributes = { 'http.response.status_code': 500, 'http.status_code': 500 }
+
+  expect(keepFailedTraces(spanInfo(Level.Info, SpanStatusCode.UNSET, attributes, SpanKind.INTERNAL))).toBe(0)
+})
+
+function spanInfo(
+  level: number,
+  statusCode: SpanStatusCode,
+  attributes: Record<string, number>,
+  kind = SpanKind.CLIENT
+): TailSamplingSpanInfo {
+  const span = { kind, attributes: { 'logfire.level_num': level, ...attributes }, status: { code: statusCode } } as unknown as ReadableSpan
   return { context: null, duration: 0, event: 'end', level: SpanLevel.fromSpan(span), span }
 }

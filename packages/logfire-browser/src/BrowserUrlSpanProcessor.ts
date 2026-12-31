@@ -32,6 +32,8 @@ const REDACTED = '[REDACTED]'
 const MARKER_PREFIX = '[Scrubbed due to '
 const ATTR_SCRUBBED = 'logfire.scrubbed'
 const ATTR_EXCEPTION_STACKTRACE = 'exception.stacktrace'
+// JSON with the message and stack of each report evaluator that threw.
+const ATTR_EVALUATOR_FAILURES = 'logfire.experiment.report_evaluator_failures'
 const URL_TEXT_ATTRIBUTES = new Set(['exception.message', 'http.status_text', ATTR_EXCEPTION_STACKTRACE])
 
 // A suffix rule rather than a fixed list, so a new URL attribute such as `web_vital.lcp.url` cannot
@@ -61,7 +63,7 @@ function sanitizeExceptionJson(value: string): string {
       if (sanitizeText(key) !== key) {
         return undefined
       }
-      return typeof item === 'string' ? sanitizeText(item, key === 'stacktrace') : item
+      return typeof item === 'string' ? sanitizeText(item, key === 'stacktrace' || key === 'error_stacktrace') : item
     })
     return JSON.stringify(sanitized)
   } catch {
@@ -71,7 +73,7 @@ function sanitizeExceptionJson(value: string): string {
 }
 
 function containsExceptionJson(key: string, value: string): boolean {
-  if (key === 'exception.cause') {
+  if (key === 'exception.cause' || key === ATTR_EVALUATOR_FAILURES) {
     return true
   }
   return (key === 'logfire.json_schema' || key === ATTR_SCRUBBED) && value.includes('exception.cause')
@@ -104,12 +106,108 @@ function sanitizeTextAttribute(key: string, value: string): string {
   return containsExceptionJson(key, value) ? sanitizeExceptionJson(value) : sanitizeText(value, key === ATTR_EXCEPTION_STACKTRACE)
 }
 
-function sanitizeUrlAttribute(value: string): string {
+// `logfire` records a `URL` object as JSON text. Its quotes would make the URL look relative, and the
+// message has the URL without them.
+function unquoteUrl(recorded: string): string {
+  if (!recorded.startsWith('"')) {
+    return recorded
+  }
+  try {
+    return String(JSON.parse(recorded))
+  } catch {
+    // Text that the application quoted itself, or a value that OpenTelemetry truncated.
+    return withoutOuterQuotes(recorded)
+  }
+}
+
+function withoutOuterQuotes(text: string): string {
+  return text.replace(/^"|"$/gu, '')
+}
+
+function sanitizeUrlAttribute(recorded: string): string {
+  const value = unquoteUrl(recorded)
   // The logfire API scrubs attributes before a span starts, and parsing its marker would encode it.
   return value.startsWith(MARKER_PREFIX) ? sanitizeTextUrl(sanitizeText(value)) : sanitizeUrl(value)
 }
 
+const REMOVED_URL_KEYS = new Set(['url.query', 'url.fragment'])
+const NESTED_URL_PATTERN = /"(http\.url|url\.full|http\.target|http\.referrer|url\.query|url\.fragment)"\s*:\s*"((?:[^"\\]|\\.)*)/gu
+
+/** For text that is not complete JSON, such as a message or a value that OpenTelemetry truncated. */
+function sanitizeQuotedUrls(text: string): string {
+  return text.replace(NESTED_URL_PATTERN, (_match, key: string, value: string) => {
+    return `"${key}":"${REMOVED_URL_KEYS.has(key) ? REDACTED : sanitizeUrlAttribute(value)}`
+  })
+}
+
+/**
+ * `logfire` serializes objects before a span starts. The scrubber leaves the standard URL keys to
+ * this policy at every depth, so it has to reach them there too.
+ */
+function sanitizeNestedUrls(value: string): string {
+  if (!/^[[{]/u.test(value) || value.search(NESTED_URL_PATTERN) === -1) {
+    return value
+  }
+  try {
+    return JSON.stringify(
+      JSON.parse(value, (key, item: unknown) => {
+        if (REMOVED_URL_KEYS.has(key)) {
+          return undefined
+        }
+        if (!URL_ATTRIBUTE_KEYS.has(key)) {
+          return item
+        }
+        return typeof item === 'string' ? sanitizeUrlAttribute(item) : undefined
+      })
+    )
+  } catch {
+    return sanitizeQuotedUrls(value)
+  }
+}
+
+// The formatter shortens a value of about 2,000 characters.
+const MAX_WHOLE_VALUE_LENGTH = 1_000
+const MIN_DISTINCT_LENGTH = 4
+
+/** The message repeats the value of each attribute that its template names. */
+function sanitizeMessage(attributes: Attributes): void {
+  const message = attributes['logfire.msg']
+  const template = attributes['logfire.msg_template']
+  if (typeof message !== 'string' || typeof template !== 'string') {
+    return
+  }
+  const repeated = Object.entries(attributes)
+    .filter((entry): entry is [string, string] => {
+      const [key, value] = entry
+      return typeof value === 'string' && value !== '' && (isUrlAttribute(key) || REMOVED_URL_KEYS.has(key)) && template.includes(`{${key}`)
+    })
+    // The message has a `URL` object as text, and a string as it was recorded.
+    .flatMap(([key, value]) => [...new Set([unquoteUrl(value), withoutOuterQuotes(value)])].map((copy) => [key, copy] as const))
+    .filter(([, value]) => value !== '')
+    // A full URL first, because it can contain the query that another field repeats.
+    .sort(([, a], [, b]) => b.length - a.length)
+  let sanitized = sanitizeQuotedUrls(message)
+  for (const [key, value] of repeated) {
+    const replacement = REMOVED_URL_KEYS.has(key) ? REDACTED : sanitizeUrlAttribute(value)
+    if (value.length > MAX_WHOLE_VALUE_LENGTH && !message.includes(value)) {
+      // Part of the value is in the message, and where it starts and ends is unknown.
+      attributes['logfire.msg'] = template
+      return
+    }
+    sanitized =
+      value.length < MIN_DISTINCT_LENGTH
+        ? // A query such as `e` is also a part of ordinary words.
+          sanitized
+            .split(/(\w+)/u)
+            .map((part) => (part === value ? replacement : part))
+            .join('')
+        : sanitized.replaceAll(value, () => replacement)
+  }
+  attributes['logfire.msg'] = repeated.length === 0 ? sanitized : sanitizeText(sanitized)
+}
+
 function sanitizeAttributes(attributes: Attributes): void {
+  sanitizeMessage(attributes)
   for (const key of Object.keys(attributes)) {
     const value = attributes[key]
     if (isUrlAttribute(key)) {
@@ -123,6 +221,8 @@ function sanitizeAttributes(attributes: Attributes): void {
       }
     } else if (typeof value === 'string' && (URL_TEXT_ATTRIBUTES.has(key) || containsExceptionJson(key, value))) {
       attributes[key] = rewrite(attributes, key, value, (text) => sanitizeTextAttribute(key, text))
+    } else if (typeof value === 'string' && !key.startsWith('logfire.msg')) {
+      attributes[key] = sanitizeNestedUrls(value)
     }
   }
   Reflect.deleteProperty(attributes, 'url.query')

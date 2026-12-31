@@ -20,6 +20,32 @@ const ATTR_USER_NAME = 'user.name'
 const LONG_ANIMATION_FRAME_TRACER_NAME = 'logfire-long-animation-frames'
 const MAIN_THREAD_WINDOW_SPAN_NAME = 'browser.main_thread_window'
 const WEB_VITALS_TRACER_NAME = 'logfire-web-vitals'
+const USER_INTERACTION_TRACER_NAME = '@opentelemetry/instrumentation-user-interaction'
+const DOCUMENT_LOAD_TRACER_NAME = '@opentelemetry/instrumentation-document-load'
+const DOCUMENT_SPAN_NAMES = new Set(['documentLoad', 'documentFetch'])
+const URL_ATTRIBUTES = ['http.url', 'url.full']
+
+// Kept apart from the span, because an application can set the same keys itself.
+const sdkIdentityAttributes = new WeakMap<object, Attributes>()
+
+/** Whether `key` still has the value that the SDK's own session or replay state gave it. */
+export function isSdkIdentityAttribute(span: Pick<ReadableSpan, 'attributes'>, key: string): boolean {
+  const recorded = sdkIdentityAttributes.get(span.attributes)
+  return recorded !== undefined && Object.hasOwn(recorded, key) && recorded[key] === span.attributes[key]
+}
+
+function setIdentityAttributes(span: Span, attributes: Attributes): void {
+  span.setAttributes(attributes)
+  sdkIdentityAttributes.set(span.attributes, attributes)
+}
+
+/** Whether the URL of the span is the URL of the page, which these instrumentations read from `location`. */
+function reportsPageUrl({ instrumentationScope, name }: ReadableSpan): boolean {
+  return (
+    instrumentationScope.name === USER_INTERACTION_TRACER_NAME ||
+    (instrumentationScope.name === DOCUMENT_LOAD_TRACER_NAME && DOCUMENT_SPAN_NAMES.has(name))
+  )
+}
 
 function getCurrentUrl(): URL | undefined {
   const maybeGlobal = globalThis as {
@@ -125,20 +151,42 @@ export class BrowserSessionSpanProcessor implements SpanProcessor {
     return Promise.resolve()
   }
 
-  onEnd(_span: ReadableSpan): void {
-    return undefined
+  onEnd(span: ReadableSpan): void {
+    const { pageUrlPolicy } = this.sessionManager
+    if (pageUrlPolicy === undefined || !reportsPageUrl(span)) {
+      return
+    }
+    for (const key of URL_ATTRIBUTES) {
+      const value = span.attributes[key]
+      if (typeof value !== 'string') {
+        continue
+      }
+      let url: URL
+      try {
+        url = new URL(value)
+      } catch {
+        // The application replaced the URL with text of its own.
+        continue
+      }
+      const reported = pageUrlPolicy(url)
+      if (reported === undefined) {
+        Reflect.deleteProperty(span.attributes, key)
+      } else {
+        span.attributes[key] = reported
+      }
+    }
   }
 
   onStart(span: Span, parentContext: Context): void {
     const interaction = parentContext.getValue(INTERACTION_CONTEXT) as Attributes | undefined
     if (interaction !== undefined) {
-      span.setAttributes(interaction)
+      setIdentityAttributes(span, interaction)
       return
     }
     const isPeriodicMainThreadWindow =
       span.instrumentationScope.name === LONG_ANIMATION_FRAME_TRACER_NAME && span.name === MAIN_THREAD_WINDOW_SPAN_NAME
     const session = isPeriodicMainThreadWindow ? this.sessionManager.getSession() : this.sessionManager.touch()
-    span.setAttributes(getIdentityAttributes(this.sessionManager, this.replayState, session))
+    setIdentityAttributes(span, getIdentityAttributes(this.sessionManager, this.replayState, session))
 
     // Web Vital callbacks can run after a later navigation. Their reporter
     // applies the metric's navigation URL instead of callback-time page state.

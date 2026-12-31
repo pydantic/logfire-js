@@ -1,5 +1,6 @@
+import type { Tracer } from '@opentelemetry/api'
 import { diag } from '@opentelemetry/api'
-import { ATTRIBUTES_SDK_INTERNAL_KEY, markSdkInternalError, warning } from 'logfire'
+import { ATTRIBUTES_SDK_INTERNAL_KEY, Level, logfireApiConfig, markSdkInternalError, serializeAttributes } from 'logfire'
 
 import type { BaseScrubber } from 'logfire'
 import type { BrowserSessionManager, BrowserUser } from './browserSession'
@@ -220,6 +221,8 @@ interface BrowserSessionReplayTelemetryOptions {
   /** Whether replay was stopped while the package loaded, in which case it must not start. */
   isStopped?: () => boolean
   metricUrl?: BrowserMetricsOptions['metricUrl'] | undefined
+  /** Belongs to the configuration, so it reports an upload that fails while the configuration shuts down. */
+  tracer: Tracer
   traceUrl: string
 }
 
@@ -229,6 +232,25 @@ function assertReplayConfigAssignable(_value: ReplayConfigAssignable): void {
   return undefined
 }
 assertReplayConfigAssignable(true)
+
+// Shared with `@pydantic/logfire-session-replay`, which writes the same mark once it runs.
+const REPLAY_RECORDING_STORAGE_KEY = 'lf_session_replay_recording'
+const REPLAY_WITHDRAWAL_STORAGE_KEY = 'lf_session_replay_withdrawn'
+
+/**
+ * Leaves the mark of withdrawn consent when the replay package has not started and cannot do it.
+ * The browser can restore an earlier page of the tab whose recorder still runs. That recorder stops
+ * when the mark changed. A tab that never recorded has no such page, and nothing is stored.
+ */
+export function markReplayWithdrawal(): void {
+  try {
+    if (sessionStorage.getItem(REPLAY_RECORDING_STORAGE_KEY) !== null) {
+      sessionStorage.setItem(REPLAY_WITHDRAWAL_STORAGE_KEY, `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`)
+    }
+  } catch {
+    // Without storage, the application has to stop each page itself.
+  }
+}
 
 export async function startBrowserSessionReplay(
   options: BrowserSessionReplayOptions,
@@ -360,7 +382,7 @@ function createReplayConfig(
     // import that would eagerly bundle rrweb. Do not include the payload or cause.
     try {
       if (error instanceof Error && error.name === 'ReplayUploadError' && 'reason' in error && 'sessionId' in error && 'seq' in error) {
-        warning('Session replay upload was not confirmed', {
+        reportUploadWarning(telemetryOptions.tracer, {
           [ATTRIBUTES_SDK_INTERNAL_KEY]: true,
           'replay.upload.reason': error.reason,
           'replay.recording_id': error.sessionId,
@@ -380,6 +402,24 @@ function createReplayConfig(
   }
 
   return config
+}
+
+const UPLOAD_WARNING = 'Session replay upload was not confirmed'
+
+function reportUploadWarning(tracer: Tracer, attributes: Record<string, unknown>): void {
+  if (logfireApiConfig.minLevel !== undefined && logfireApiConfig.minLevel > Level.Warning) {
+    return
+  }
+  const span = tracer.startSpan(UPLOAD_WARNING, {
+    attributes: {
+      ...serializeAttributes(attributes),
+      'logfire.level_num': Level.Warning,
+      'logfire.msg': UPLOAD_WARNING,
+      'logfire.msg_template': UPLOAD_WARNING,
+      'logfire.span_type': 'log',
+    },
+  })
+  span.end()
 }
 
 /**

@@ -121,6 +121,18 @@ export class DocumentHideChunkingExporter implements SpanExporter {
   private sendPending(): void {
     const pending = this.pending
     this.pending = []
+    try {
+      this.sendNewestFirst(pending)
+    } catch {
+      // Serializing the merged spans to measure them failed on one of them. Each batch then goes
+      // alone, so only the batch with that span fails.
+      for (const { spans, resultCallback } of pending) {
+        this.send(spans, resultCallback)
+      }
+    }
+  }
+
+  private sendNewestFirst(pending: PendingExport[]): void {
     const settle = (result: ExportResult) => {
       for (const { resultCallback } of pending) {
         resultCallback(result)
@@ -163,13 +175,20 @@ export class DocumentHideChunkingExporter implements SpanExporter {
 
   private send(spans: ReadableSpan[], resultCallback: (result: ExportResult) => void, persist = true): void {
     this.exportsInFlight += 1
-    this.inner.export(
-      spans,
-      (result) => {
-        this.exportsInFlight -= 1
-        resultCallback(result)
-      },
-      { persist }
-    )
+    let settled = false
+    const settle = (result: ExportResult) => {
+      if (settled) {
+        return
+      }
+      settled = true
+      this.exportsInFlight -= 1
+      resultCallback(result)
+    }
+    try {
+      this.inner.export(spans, settle, { persist })
+    } catch (error) {
+      // The OTLP exporter serializes inside `export` and throws for a span it cannot serialize.
+      settle({ code: ExportResultCode.FAILED, error: error instanceof Error ? error : new Error(String(error)) })
+    }
   }
 }

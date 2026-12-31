@@ -35,11 +35,109 @@ describe('BrowserUrlSpanProcessor', () => {
     ['https://user:password@/reset?token=secret', '[REDACTED]'],
     ['/reset?token=secret#fragment', '/reset'],
     ['reset?token=secret', '/reset'],
+    ['"https://user:password@example.com/reset?token=secret"', 'https://example.com/reset'],
+    ['"https://user:password@example.com/reset?token=sec', 'https://example.com/reset'],
+    ['"https://user:password@example.com/a\\q?token=secret"', 'https://example.com/a/q'],
     ['https://logfire.invalid/reset?secret', 'https://logfire.invalid/reset'],
   ])('sanitizes URL %s', (input, expected) => {
     const span = { attributes: { 'http.url': input }, events: [], links: [] } as unknown as ReadableSpan
     new BrowserUrlSpanProcessor().onEnd(span)
     expect(span.attributes).toEqual({ 'http.url': expected })
+  })
+
+  it('applies the policy to a URL that the message repeats', () => {
+    const url = 'https://user:pass@shop.example/callback?code=K7Q2#token=T9'
+    const attributes = {
+      'logfire.msg': `landed on ${url} with code=K7Q2 from /start?code=K7Q2`,
+      'logfire.msg_template': 'landed on {url.full} with {url.query} from {http.target}',
+      'http.target': '/start?code=K7Q2',
+      'url.full': url,
+      'url.query': 'code=K7Q2',
+    }
+    const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(span.attributes['logfire.msg']).toBe('landed on https://shop.example/callback with [REDACTED] from /start')
+  })
+
+  it('keeps a message whose template names no URL attribute', () => {
+    const attributes = { 'logfire.msg': 'see https://shop.example/?page=2', 'logfire.msg_template': 'see {link}' }
+    const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(span.attributes['logfire.msg']).toBe('see https://shop.example/?page=2')
+  })
+
+  it('applies the policy to URL attributes inside serialized objects', () => {
+    const request = { headers: [{ 'http.referrer': 'https://a.example/?q=1' }], link: 'https://a.example/?q=1', 'url.full': '/a?code=K7Q2' }
+    const attributes = {
+      request: JSON.stringify({ request, 'url.query': 'code=K7Q2' }),
+      cut: '{"url.full":"https://a.example/?code=K7',
+      other: '{ "id": 1 }',
+    }
+    const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(JSON.parse(attributes.request)).toEqual({
+      request: { headers: [{ 'http.referrer': 'https://a.example/' }], link: 'https://a.example/?q=1', 'url.full': '/a' },
+    })
+    expect(attributes.cut).toBe('{"url.full":"https://a.example/')
+    expect(attributes.other).toBe('{ "id": 1 }')
+  })
+
+  it.each([
+    [
+      'any .url attribute',
+      'Page {page.url}',
+      { 'page.url': 'https://h.example/p?ref=z#f' },
+      'Page https://h.example/p?ref=z#f',
+      'Page https://h.example/p',
+    ],
+    ['a URL object', 'go {url.full}', { 'url.full': '"myapp://callback?code=K7Q2"' }, 'go myapp://callback?code=K7Q2', 'go [REDACTED]'],
+    [
+      'a URL object with a backslash',
+      'go {url.full}',
+      { 'url.full': JSON.stringify('myapp:a\\b?code=K7Q2') },
+      'go myapp:a\\b?code=K7Q2',
+      'go [REDACTED]',
+    ],
+    [
+      'a quoted string with a backslash',
+      'go {url.full}',
+      { 'url.full': JSON.stringify('myapp:a\\b?code=K7Q2') },
+      `go ${JSON.stringify('myapp:a\\b?code=K7Q2')}`,
+      'go "[REDACTED]"',
+    ],
+    ['an empty quoted value', 'go {url.full} now', { 'url.full': '""' }, 'go  now', 'go  now'],
+    ['a one-letter query', 'Q {url.query} items in queue', { 'url.query': 'e' }, 'Q e items in queue', 'Q [REDACTED] items in queue'],
+    ['a shortened value', 'Q {url.query}', { 'url.query': 'a'.repeat(3_000) }, `Q ${'a'.repeat(900)}...`, 'Q {url.query}'],
+    [
+      'quoted JSON',
+      '[fetcher] got {body}',
+      {},
+      '[fetcher] got {"url.full":"/p?q=1"} status 500',
+      '[fetcher] got {"url.full":"/p"} status 500',
+    ],
+  ])('keeps the rest of a message that repeats %s', (_name, template, values, message, expected) => {
+    const attributes = { ...values, 'logfire.msg': message, 'logfire.msg_template': template }
+    const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(attributes['logfire.msg']).toBe(expected)
+    expect(attributes['logfire.msg_template']).toBe(template)
+  })
+
+  it('removes queries from the stacks of failed report evaluators', () => {
+    const key = 'logfire.experiment.report_evaluator_failures'
+    const stack = 'Error: failed\n    at run (https://shop.example/app.js?invite=K7Q2:3:7)'
+    const attributes = {
+      [key]: JSON.stringify([{ error_message: 'failed at https://a.example/?q=1', error_stacktrace: stack, name: 'n' }]),
+    }
+    const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(JSON.parse(attributes[key])).toEqual([
+      {
+        error_message: 'failed at https://a.example/',
+        error_stacktrace: 'Error: failed\n    at run (https://shop.example/app.js:3:7)',
+        name: 'n',
+      },
+    ])
   })
 
   it('sanitizes resource timing event URLs and referrers', () => {

@@ -596,6 +596,8 @@ describe('browser configureFrontend', () => {
         reportAllChanges: true,
         metrics: true,
         metricRecorder: mocks.browserMetricsRecorders[0],
+        owner: { active: true, metricsSince: 0, since: 0 },
+        routeHandoffs: undefined,
         sessionManager: expect.any(Object) as unknown,
         tracer: expect.any(Object) as unknown,
       },
@@ -1519,11 +1521,11 @@ describe('browser span processors', () => {
     expect(mocks.lifecycleEvents).toEqual(['providerCreate', 'instrumentationFactory'])
     expect(mocks.registerInstrumentationCalls[0]).toEqual({
       instrumentations: [preconstructedInstrumentation],
-      tracerProvider: getLatestWebTracerProvider(),
+      tracerProvider: expect.any(Object) as unknown,
     })
     expect(mocks.registerInstrumentationCalls[1]).toEqual({
       instrumentations: [factoryInstrumentation],
-      tracerProvider: getLatestWebTracerProvider(),
+      tracerProvider: expect.any(Object) as unknown,
     })
   })
 
@@ -1548,7 +1550,7 @@ describe('browser span processors', () => {
 
     expect(mocks.registerInstrumentationCalls.at(-1)).toEqual({
       instrumentations: [goodInstrumentation],
-      tracerProvider: getLatestWebTracerProvider(),
+      tracerProvider: expect.any(Object) as unknown,
     })
     expect(coreSpanStart).toHaveBeenCalledTimes(1)
     expect(diagError).toHaveBeenCalledWith('logfire-browser: failed to start configured browser instrumentation group', factoryError)
@@ -1578,7 +1580,7 @@ describe('browser span processors', () => {
     expect(disable).toHaveBeenCalledTimes(1)
     expect(mocks.registerInstrumentationCalls.at(-1)).toEqual({
       instrumentations: [goodInstrumentation],
-      tracerProvider: getLatestWebTracerProvider(),
+      tracerProvider: expect.any(Object) as unknown,
     })
     expect(coreSpanStart).toHaveBeenCalledTimes(1)
     expect(diagError).toHaveBeenCalledWith('logfire-browser: failed to start configured browser instrumentation group', registrationError)
@@ -1612,7 +1614,7 @@ describe('browser span processors', () => {
     ).toBe(true)
     expect(mocks.registerInstrumentationCalls[1]).toEqual({
       instrumentations: mocks.autoInstrumentations,
-      tracerProvider: getLatestWebTracerProvider(),
+      tracerProvider: expect.any(Object) as unknown,
     })
   })
 
@@ -1930,6 +1932,55 @@ describe('browser Web Vitals config', () => {
     const call = mocks.webVitalsStartCalls[0] as { tracer: { name: string } }
     expect({ tracerName: call.tracer.name }).toEqual({ tracerName: 'logfire-web-vitals' })
     expect(mocks.lifecycleEvents).toEqual(['providerCreate', 'webVitalsStart'])
+  })
+
+  it.each([
+    ['the same account', 'north', true],
+    ['another account', 'south', false],
+  ])('decides whether earlier Web Vitals go to metrics with %s', async (_name, next, kept) => {
+    const start = (account: string) =>
+      configure({
+        metrics: { metricExporterHeaders: () => ({ account }), metricUrl: 'http://localhost:8989/client-metrics' },
+        rum: { webVitals: { metrics: true } },
+        traceUrl: 'http://localhost:8989/client-traces',
+      })
+    cleanup = start('north')
+    await waitForConfigureMicrotasks()
+    await cleanup()
+
+    cleanup = start(next)
+    await waitForConfigureMicrotasks()
+
+    const { owner } = mocks.webVitalsStartCalls.at(-1) as { owner: { metricsSince: number; since: number } }
+    expect(owner.since).toBe(0)
+    expect(owner.metricsSince === 0).toBe(kept)
+  })
+
+  it.each([
+    ['resolves', async () => Promise.resolve({ account: 'north' })],
+    ['rejects', async () => Promise.reject(new Error('no token'))],
+  ])('leaves earlier Web Vitals out of metrics when a header promise %s, also with a replaced global Promise', async (_name, headers) => {
+    const start = () =>
+      configure({
+        metrics: { metricExporterHeaders: headers, metricUrl: 'http://localhost:8989/client-metrics' },
+        rum: { webVitals: { metrics: true } },
+        traceUrl: 'http://localhost:8989/client-traces',
+      })
+    // Zone.js does the same.
+    vi.stubGlobal('Promise', class extends Promise<unknown> {})
+    try {
+      cleanup = start()
+      await waitForConfigureMicrotasks()
+      await cleanup()
+      cleanup = start()
+      await waitForConfigureMicrotasks()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+
+    const { owner } = mocks.webVitalsStartCalls.at(-1) as { owner: { metricsSince: number; since: number } }
+    expect(owner.since).toBe(0)
+    expect(owner.metricsSince).toBeGreaterThan(0)
   })
 
   it('passes Web Vitals options through to startup', () => {

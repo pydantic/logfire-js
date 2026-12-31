@@ -1,11 +1,13 @@
 /* eslint-disable @typescript-eslint/unbound-method */
 import type { Context } from '@opentelemetry/api'
-import { ROOT_CONTEXT } from '@opentelemetry/api'
+import { createTraceState, ROOT_CONTEXT, trace } from '@opentelemetry/api'
 import type { ReadableSpan, Span, SpanProcessor } from '@opentelemetry/sdk-trace-web'
 import { InMemorySpanExporter, SimpleSpanProcessor, WebTracerProvider } from '@opentelemetry/sdk-trace-web'
 import { configureLogfireApi, TailSamplingProcessor } from 'logfire'
 import { describe, expect, it, vi } from 'vite-plus/test'
 
+import { BrowserSessionManager } from './browserSession'
+import { BrowserSessionSpanProcessor } from './BrowserSessionSpanProcessor'
 import { HttpSpanNameProcessor, InteractionSpanNameProcessor, LogfireSpanProcessor } from './LogfireSpanProcessor'
 
 function makeWrapped(): SpanProcessor & { started: Span[] } {
@@ -103,6 +105,23 @@ describe('HttpSpanNameProcessor', () => {
       expect(span.attributes['url.template']).toBeUndefined()
       expect(span.attributes['logfire.msg']).toBe('GET /api/thing')
     }
+  })
+
+  it.each([
+    ['a rewritten URL', { 'url.full': 'https://example.com/shares/-' }, 'GET /shares/-'],
+    ['one rewritten copy of the URL', { 'http.url': 'https://example.com/shares/-' }, 'GET /shares/-'],
+    ['a URL that is no longer a URL', { 'url.full': '[hidden]' }, 'GET'],
+    ['a message from the application', { 'logfire.msg': 'share opened', 'url.full': 'https://example.com/shares/-' }, 'share opened'],
+    ['no rewrite', {}, 'GET /shares/abc123'],
+  ])('follows %s at the end of the span', (_, changes, message) => {
+    const processor = new HttpSpanNameProcessor()
+    const span = makeSpan({ 'http.request.method': 'GET', 'url.full': 'https://example.com/shares/abc123' })
+
+    processor.onStart(span, ROOT_CONTEXT)
+    Object.assign(span.attributes, changes)
+    processor.onEnd(span)
+
+    expect(span.attributes['logfire.msg']).toBe(message)
   })
 
   it('leaves spans without a method alone', () => {
@@ -219,6 +238,18 @@ describe('InteractionSpanNameProcessor', () => {
 
     expect(span.name).toBe('click')
     expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"] → /projects/123')
+  })
+
+  it('follows an XPath that is rewritten after the start', () => {
+    const processor = new InteractionSpanNameProcessor()
+    const span = makeSpan({ event_type: 'click', target_xpath: '//*[@id="jane"]' }, 'click')
+
+    processor.onStart(span, ROOT_CONTEXT)
+    span.updateName('Navigation: /projects/123')
+    span.attributes['target_xpath'] = '//button'
+    processor.onEnd(span)
+
+    expect(span.attributes['logfire.msg']).toBe('click //button → /projects/123')
   })
 
   it('passes other renames of an interaction span through', () => {
@@ -425,15 +456,13 @@ describe('InteractionSpanNameProcessor', () => {
 })
 
 describe('LogfireSpanProcessor', () => {
-  it('scrubs spans before export but keeps the SDK session and URL attributes', () => {
+  it('scrubs spans before export but keeps the browser URL attributes', () => {
     const wrapped = makeWrapped()
     const processor = new LogfireSpanProcessor(wrapped, false)
     const span = {
       attributes: {
-        'session.id': 'session-1',
         'logfire.session.tier': 'paid',
         'logfire.session.password': 'hunter2',
-        'logfire.session_replay.id': 'recording-1',
         'logfire.page.url.full': 'https://app.example.com/?page_secret=kept',
         'web_vital.lcp.url': 'https://cdn.example.com/a.jpg?secret=kept',
         'web_vital.lcp.landing_route': '/auth/callback',
@@ -452,10 +481,8 @@ describe('LogfireSpanProcessor', () => {
     processor.onEnd(span)
 
     expect(span.attributes).toEqual({
-      'session.id': 'session-1',
       'logfire.session.tier': 'paid',
       'logfire.session.password': "[Scrubbed due to 'password']",
-      'logfire.session_replay.id': 'recording-1',
       'logfire.page.url.full': 'https://app.example.com/?page_secret=kept',
       'web_vital.lcp.url': 'https://cdn.example.com/a.jpg?secret=kept',
       'web_vital.lcp.landing_route': '/auth/callback',
@@ -473,13 +500,12 @@ describe('LogfireSpanProcessor', () => {
     expect(wrapped.onEnd).toHaveBeenCalledWith(span)
   })
 
-  it('keeps application-declared safe keys alongside the SDK session attributes', () => {
+  it('keeps application-declared safe keys', () => {
     configureLogfireApi({ scrubbing: { safeKeyPrefixes: ['app.checkout.'], safeKeys: ['app.result'] } })
     try {
       const processor = new LogfireSpanProcessor(makeWrapped(), false)
       const span = {
         attributes: {
-          'session.id': 'session-1',
           'app.result': 'success_authenticated',
           'app.checkout.step': 'bootstrap_auth_dependency',
           'app.label': 'auth_ok',
@@ -493,12 +519,47 @@ describe('LogfireSpanProcessor', () => {
       processor.onEnd(span)
 
       expect(span.attributes).toEqual({
-        'session.id': 'session-1',
         'app.result': 'success_authenticated',
         'app.checkout.step': 'bootstrap_auth_dependency',
         'app.label': "[Scrubbed due to 'auth']",
         'logfire.scrubbed': JSON.stringify([{ matched_substring: 'auth', path: ['attributes', 'app.label'] }]),
       })
+    } finally {
+      configureLogfireApi({ scrubbing: {} })
+    }
+  })
+
+  it('keeps the session id that the SDK set and scrubs one that the application set', () => {
+    const exporter = new InMemorySpanExporter()
+    const sessionManager = new BrowserSessionManager({ generateId: () => 'sdk-session', storage: null })
+    const provider = new WebTracerProvider({
+      spanProcessors: [new BrowserSessionSpanProcessor(sessionManager), new LogfireSpanProcessor(new SimpleSpanProcessor(exporter), false)],
+    })
+    const tracer = provider.getTracer('app')
+
+    tracer.startSpan('from the SDK').end()
+    const replaced = tracer.startSpan('from the application')
+    replaced.setAttributes({ 'logfire.session_replay.id': 'app-recording', 'session.id': 'app-session' })
+    replaced.end()
+
+    expect(
+      exporter.getFinishedSpans().map(({ attributes }) => [attributes['session.id'], attributes['logfire.session_replay.id']])
+    ).toEqual([
+      ['sdk-session', undefined],
+      ["[Scrubbed due to 'session']", "[Scrubbed due to 'session']"],
+    ])
+  })
+
+  it('scrubs the XPath in the message when the event type is scrubbed too', () => {
+    configureLogfireApi({ scrubbing: { extraPatterns: ['tap', 'jane'] } })
+    try {
+      const attributes: Record<string, unknown> = { event_type: 'card-tap', target_xpath: '//*[@id="jane"]' }
+      const span = Object.assign(makeSpan(attributes, 'card-tap'), { events: [], links: [], status: { code: 0 } })
+      new InteractionSpanNameProcessor().onStart(span, ROOT_CONTEXT)
+
+      new LogfireSpanProcessor(makeWrapped(), false).onEnd(span)
+
+      expect(attributes['logfire.msg']).toBe("[Scrubbed due to 'tap'] [Scrubbed due to 'jane']")
     } finally {
       configureLogfireApi({ scrubbing: {} })
     }
@@ -532,5 +593,35 @@ describe('LogfireSpanProcessor', () => {
 
     expect(span.name).toBe('click')
     expect(span.attributes).toEqual({ event_type: 'click', target_xpath: '//button[1]' })
+  })
+})
+
+describe('console output', () => {
+  it('leaves out the trace state of the span, its parent, and its links', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const provider = new WebTracerProvider({
+      spanProcessors: [new LogfireSpanProcessor(new SimpleSpanProcessor(new InMemorySpanExporter()), true)],
+    })
+    const upstream = {
+      isRemote: true,
+      spanId: '1234567890abcdef',
+      traceFlags: 1,
+      traceId: '1234567890abcdef1234567890abcdef',
+      traceState: createTraceState('vendor=opaque-value'),
+    }
+    try {
+      provider
+        .getTracer('test')
+        .startSpan('child', { links: [{ context: upstream }] }, trace.setSpanContext(ROOT_CONTEXT, upstream))
+        .end()
+
+      const printed = log.mock.calls[0]?.at(-1) as Record<string, unknown>
+      const expected = { isRemote: true, spanId: '1234567890abcdef', traceFlags: 1, traceId: '1234567890abcdef1234567890abcdef' }
+      expect(printed['parentSpanContext']).toEqual(expected)
+      expect(printed['links']).toEqual([{ context: expected }])
+      expect(printed).not.toHaveProperty('traceState')
+    } finally {
+      log.mockRestore()
+    }
   })
 })

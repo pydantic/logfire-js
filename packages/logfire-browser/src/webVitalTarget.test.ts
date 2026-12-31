@@ -56,6 +56,18 @@ describe('generateComponentTarget', () => {
     expect(generateComponentTarget(element('target'))).toBe(`component:${'n'.repeat(90)}`)
   })
 
+  it('scrubs the whole name before it limits the target', () => {
+    render(`<div data-logfire-component="correct horse ${'n'.repeat(100)} password" data-test="target"></div>`)
+
+    expect(generateComponentTarget(element('target'))).toBe("[Scrubbed due to 'password']")
+  })
+
+  it('does not use a name of more than 1,000 characters', () => {
+    render(`<div data-logfire-component="${'n'.repeat(1001)}" data-test="target"></div>`)
+
+    expect(generateComponentTarget(element('target'))).toBeUndefined()
+  })
+
   it.each([
     ['an element with no named ancestor', '<div id="app"><p data-test="target"></p></div>'],
     ['a blank name', '<div data-logfire-component="   "><p data-test="target"></p></div>'],
@@ -101,10 +113,10 @@ describe('generateDefaultTarget', () => {
     expect(generateDefaultTarget(element('target'))).toBe('component:Card List\nhtml>body>div')
   })
 
-  it('returns undefined for an element with no named ancestor', () => {
+  it('returns the selector for an element with no named ancestor', () => {
     render('<div id=":r1:"><p data-test="target"></p></div>')
 
-    expect(generateDefaultTarget(element('target'))).toBeUndefined()
+    expect(generateDefaultTarget(element('target'))).toBe('#:r1:>p')
   })
 })
 
@@ -125,10 +137,10 @@ describe('generateStableDefaultTarget', () => {
     expect(generateStableDefaultTarget(element('target'))).toBe('#app>div.card>p')
   })
 
-  it('returns undefined when the selector holds no generated id', () => {
+  it('returns the selector when it holds no generated id', () => {
     render('<main id="app"><p data-test="target"></p></main>')
 
-    expect(generateStableDefaultTarget(element('target'))).toBeUndefined()
+    expect(generateStableDefaultTarget(element('target'))).toBe('#app>p')
   })
 })
 

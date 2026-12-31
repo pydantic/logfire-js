@@ -606,4 +606,41 @@ describe('BrowserSessionSpanProcessor', () => {
       'session.id': 'session-1',
     })
   })
+
+  it.each(['getRouteName', 'getSessionAttributes', 'getUser', 'urlAttributes'] as const)(
+    'does not run the callbacks again for a span that %s starts',
+    (name) => {
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('https://app.example/a') })
+      const nested: Record<string, unknown>[] = []
+      let calls = 0
+      const callback = () => {
+        calls += 1
+        // Bounds the test, because the processor reports no error from a callback.
+        if (calls > 10) {
+          return {}
+        }
+        for (let log = 0; log < 2; log += 1) {
+          const span = createSpan()
+          startSpan(processor, span)
+          nested.push(span.attributes)
+        }
+        return {}
+      }
+      let nextId = 0
+      const processor = createProcessor({
+        generateId: () => {
+          nextId += 1
+          return `session-${String(nextId)}`
+        },
+        [name]: callback,
+      })
+      const outer = createSpan()
+
+      startSpan(processor, outer)
+
+      expect(calls).toBe(1)
+      expect(nested.map((attributes) => attributes['session.id'])).toEqual(['session-1', 'session-1'])
+      expect(outer.attributes['session.id']).toBe('session-1')
+    }
+  )
 })

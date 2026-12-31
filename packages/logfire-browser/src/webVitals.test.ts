@@ -101,7 +101,8 @@ const mocks = vi.hoisted(() => {
   }
 })
 
-vi.mock('@opentelemetry/api', () => ({
+vi.mock('@opentelemetry/api', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   diag: {
     error: (...args: unknown[]) => {
       mocks.diagErrors.push(args)
@@ -223,12 +224,12 @@ describe('browser Web Vitals reporting', () => {
       expect(mocks.registrations[name]).toHaveLength(1)
     }
     expect(getRegistration('LCP').options).toEqual({
-      generateTarget,
+      generateTarget: expect.any(Function) as unknown,
       reportAllChanges: true,
       reportSoftNavs: true,
     })
     expect(getRegistration('INP').options).toEqual({
-      generateTarget,
+      generateTarget: expect.any(Function) as unknown,
       includeProcessedEventEntries: true,
       reportAllChanges: true,
       reportSoftNavs: true,
@@ -268,7 +269,17 @@ describe('browser Web Vitals reporting', () => {
     const { generateTarget: registered } = getRegistration('LCP').options as { generateTarget: (node: unknown) => string | undefined }
     expect(registered(null)).toBe('custom-target')
     expect(registered(generatedIdNode)).toBe('div.card')
-    expect(registered(stableIdNode)).toBeUndefined()
+    expect(registered(stableIdNode)).toBe('#app')
+  })
+
+  it('uses its own selector where a custom generateTarget returns undefined without stableSelectors', async () => {
+    const node = { classList: ['card'], id: '', nodeName: 'DIV', nodeType: 1, parentNode: { nodeType: 9 } }
+
+    await startWebVitals({ generateTarget: () => undefined })
+
+    const { generateTarget: registered } = getRegistration('LCP').options as { generateTarget: (node: unknown) => string | undefined }
+    expect(registered(node)).toBe('div.card')
+    expect(registered(null)).toBeUndefined()
   })
 
   it('warns when a later startup changes stableSelectors', async () => {
@@ -370,6 +381,43 @@ describe('browser Web Vitals reporting', () => {
 
     await handle.shutdown()
     expect(metricRecorder.shutdown).toHaveBeenCalledTimes(1)
+  })
+
+  it('drops a metric whose navigation started before the current owner', async () => {
+    const metricRecorder = createMetricRecorder()
+    const lcp = createMetric('LCP', { resourceLoadDelay: 10, resourceLoadDuration: 20, target: '#hero img', timeToFirstByte: 40 })
+    await startWebVitals({ metricRecorder, owner: { active: true, since: 500 } })
+
+    report('LCP', { ...lcp, navigationStartTime: 0 })
+    report('LCP', { ...lcp, navigationStartTime: 499 })
+    expect(metricRecorder.record).not.toHaveBeenCalled()
+    expect(mocks.spans).toEqual([])
+
+    report('LCP', { ...lcp, navigationStartTime: 500 })
+    expect(metricRecorder.record).toHaveBeenCalledTimes(1)
+    expect(mocks.spans).toHaveLength(1)
+  })
+
+  it('keeps a metric from before a change of the metric account out of the recorder only', async () => {
+    const metricRecorder = createMetricRecorder()
+    const lcp = createMetric('LCP', { resourceLoadDelay: 10, resourceLoadDuration: 20, target: '#hero img', timeToFirstByte: 40 })
+    await startWebVitals({ metricRecorder, owner: { active: true, metricsSince: 500, since: 0 } })
+
+    report('LCP', { ...lcp, navigationStartTime: 0 })
+    expect(metricRecorder.record).not.toHaveBeenCalled()
+    expect(mocks.spans).toHaveLength(1)
+
+    report('LCP', { ...lcp, navigationStartTime: 500 })
+    expect(metricRecorder.record).toHaveBeenCalledTimes(1)
+    expect(mocks.spans).toHaveLength(2)
+  })
+
+  it('does not take over reporting when its owner shut down before this module loaded', async () => {
+    const metricRecorder = createMetricRecorder()
+    await startWebVitals({ metricRecorder, owner: { active: false, since: 0 } }, createTracer('closed'))
+
+    expect(metricRecorder.shutdown).toHaveBeenCalledTimes(1)
+    expect(mocks.registrations.LCP).toHaveLength(0)
   })
 
   it('uses the latest metric recorder when duplicate startup is requested', async () => {

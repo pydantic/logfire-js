@@ -1,3 +1,5 @@
+import { diag } from '@opentelemetry/api'
+
 export interface GlobalErrorCaptureOptions {
   /** Whether the application already reported this error value through `reportError()`. */
   isReported: (error: unknown) => boolean
@@ -6,6 +8,13 @@ export interface GlobalErrorCaptureOptions {
 
 export const UNCAUGHT_ERROR_MESSAGE = 'Uncaught error'
 export const UNHANDLED_REJECTION_MESSAGE = 'Unhandled promise rejection'
+
+/**
+ * Limits how often uncaught errors are reported, whatever their source. The burst lets a page report
+ * every error of an ordinary failure.
+ */
+export const GLOBAL_ERROR_BURST = 100
+export const GLOBAL_ERROR_REFILL_MS = 1_000
 
 /**
  * Reports uncaught errors and unhandled promise rejections through `reportError()`.
@@ -19,11 +28,36 @@ export function installGlobalErrorCapture(options: GlobalErrorCaptureOptions): (
     return () => undefined
   }
   const pending = new Set<ReturnType<typeof setTimeout>>()
+  let available = GLOBAL_ERROR_BURST
+  let refilledAt = performance.now()
+  let warned = false
+  const takeReport = () => {
+    const now = performance.now()
+    const refill = Math.max(0, Math.floor((now - refilledAt) / GLOBAL_ERROR_REFILL_MS))
+    if (refill > 0) {
+      available = Math.min(GLOBAL_ERROR_BURST, available + refill)
+      refilledAt += refill * GLOBAL_ERROR_REFILL_MS
+    }
+    if (available > 0) {
+      available -= 1
+      return true
+    }
+    if (!warned) {
+      warned = true
+      diag.warn('logfire-browser: too many uncaught errors; the SDK reports one each second until they slow down')
+    }
+    return false
+  }
   const reportLater = (message: string, error: unknown) => {
     const timer = setTimeout(() => {
       pending.delete(timer)
-      if (!options.isReported(error)) {
+      if (options.isReported(error) || !takeReport()) {
+        return
+      }
+      try {
         options.report(message, error)
+      } catch (reportError) {
+        diag.error('logfire-browser: failed to report an uncaught error', reportError)
       }
     }, 0)
     pending.add(timer)

@@ -112,6 +112,18 @@ logfire.configureFrontend({
 })
 ```
 
+The callback also applies to the page URL that click and document-load spans
+carry in `http.url` or `url.full`, and to the URL of an inline script in
+`web_vital.inp.script.source_url` and the Long Animation Frame
+`script.source_url` attributes. With `urlAttributes: false` these attributes are
+left out. A callback that returns no `full` value leaves them out as well. A page
+that has no path of its own, such as a `data:` page, reports only its scheme.
+
+The `rum.session` callbacks run at the start of every span. A span that starts
+while one of them runs, such as a log inside `getRouteName`, gets no values from
+the callbacks. Do not log from a promise or timer that a callback starts: each
+of those logs calls the callback again.
+
 Call `getBrowserSessionId()` after configuring `rum.session` when another
 browser integration needs the SDK-owned session id before the first span.
 

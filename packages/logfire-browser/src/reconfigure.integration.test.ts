@@ -1,0 +1,516 @@
+/** @vitest-environment jsdom */
+/* eslint-disable import/first */
+import type { ReadableSpan } from '@opentelemetry/sdk-trace-web'
+import { logfireApiConfig } from 'logfire'
+import { afterEach, beforeEach, expect, it, vi } from 'vite-plus/test'
+
+type Headers = Record<string, string>
+
+const exporters = vi.hoisted(() => ({
+  hold: undefined as Promise<void> | undefined,
+  retries: false,
+  sent: [] as { attributes: Record<string, unknown>; authorization: string | undefined; name: string }[],
+}))
+
+// Like the browser build of the OTLP exporter, it asks for the headers again for a retry.
+vi.mock('@opentelemetry/exporter-trace-otlp-http', () => ({
+  OTLPTraceExporter: class {
+    private readonly headers: () => Promise<Headers>
+
+    constructor(config: { headers: () => Promise<Headers> }) {
+      this.headers = config.headers
+    }
+
+    export(spans: ReadableSpan[], resultCallback: (result: { code: number }) => void): void {
+      const send = async () => {
+        let headers = await this.headers()
+        await exporters.hold
+        if (exporters.retries) {
+          headers = await this.headers()
+        }
+        const authorization = headers['Authorization']
+        exporters.sent.push(...spans.map(({ attributes, name }) => ({ attributes, authorization, name })))
+        resultCallback({ code: 0 })
+      }
+      send().catch(() => {
+        resultCallback({ code: 1 })
+      })
+    }
+
+    async shutdown(): Promise<void> {
+      return Promise.resolve()
+    }
+  },
+}))
+
+const resolvedMetricUrls = vi.hoisted(() => [] as string[])
+vi.mock('./browserMetrics', () => ({
+  startBrowserMetrics: async (options: { metricUrl: string }) => {
+    resolvedMetricUrls.push(options.metricUrl)
+    return Promise.reject(new Error('not used in this test'))
+  },
+}))
+
+import { configure, configureFrontend, forceFlush, getBrowserSessionId, info, startSpan } from './index'
+import type { BrowserConfigureHandle, FrontendConfigOptions, LogfireConfigOptions } from './index'
+import { resetProviderLifecycleForTests } from './providerLifecycle'
+import type { BrowserSessionReplayModule, BrowserSessionReplayPackageConfig } from './sessionReplay'
+
+let cleanup: BrowserConfigureHandle | undefined
+
+beforeEach(() => {
+  sessionStorage.clear()
+  exporters.hold = undefined
+  exporters.retries = false
+  exporters.sent.length = 0
+  resolvedMetricUrls.length = 0
+})
+
+afterEach(async () => {
+  for (const name of ['addEventListener', 'removeEventListener']) {
+    Reflect.deleteProperty(document, name)
+  }
+  await cleanup?.().catch(() => undefined)
+  cleanup = undefined
+  resetProviderLifecycleForTests()
+  document.body.replaceChildren()
+  vi.restoreAllMocks()
+})
+
+function frontend(token: string, options: Partial<FrontendConfigOptions> = {}): FrontendConfigOptions {
+  return {
+    autoInstrumentations: false,
+    baseUrl: 'https://logfire.example',
+    rum: { webVitals: false },
+    metrics: { metricReaders: [] },
+    token,
+    ...options,
+  }
+}
+
+function proxy(options: Partial<LogfireConfigOptions> = {}): LogfireConfigOptions {
+  return { captureGlobalErrors: false, traceUrl: 'https://proxy.example/traces', ...options }
+}
+
+async function nextTask(): Promise<void> {
+  await new Promise((resolve) => {
+    setTimeout(resolve, 0)
+  })
+}
+
+it('uploads the last spans with the token that configureFrontend() received', async () => {
+  const options = frontend('pylf_v1_us_north')
+  cleanup = configureFrontend(options)
+  info('north record')
+
+  options.token = 'pylf_v1_us_south'
+  await cleanup()
+
+  expect(exporters.sent.map(({ authorization, name }) => [name, authorization])).toEqual([['north record', 'Bearer pylf_v1_us_north']])
+})
+
+it('sends a retry with the headers of the first attempt', async () => {
+  let account = 'north'
+  let release: (() => void) | undefined
+  exporters.retries = true
+  exporters.hold = new Promise((resolve) => {
+    release = resolve
+  })
+  cleanup = configure(proxy({ traceExporterHeaders: () => ({ Authorization: account }) }))
+  info('north record')
+
+  const flushed = forceFlush()
+  await nextTask()
+  account = 'south'
+  release?.()
+  await flushed
+
+  expect(exporters.sent.map(({ authorization, name }) => [name, authorization])).toEqual([['north record', 'north']])
+})
+
+it('records nothing after cleanup() starts, while an open span still exports', async () => {
+  let stopReplay: (() => void) | undefined
+  cleanup = configure(
+    proxy({
+      sessionReplay: {
+        load: () =>
+          replayModule({
+            stop: async () =>
+              new Promise<void>((resolve) => {
+                stopReplay = resolve
+              }),
+          }),
+        replayUrl: '/replay',
+      },
+    })
+  )
+  await nextTask()
+  const open = startSpan('open span')
+
+  const cleaned = cleanup()
+  info('record of the next account')
+  open.end()
+  await nextTask()
+  stopReplay?.()
+  await cleaned
+
+  expect(exporters.sent.map(({ name }) => name)).toEqual(['open span'])
+})
+
+it.each([
+  ['another token', frontend('pylf_v1_us_south'), true],
+  ['a token that starts with the first one', frontend('pylf_v1_us_north-2'), true],
+  ['the same token', frontend('pylf_v1_us_north'), false],
+  ['another storage key', frontend('pylf_v1_us_north', { rum: { session: { storageKey: 'south' }, webVitals: false } }), true],
+])('decides whether a configuration with %s continues the session', async (_, next, startsNew) => {
+  const first = frontend('pylf_v1_us_north', { rum: { session: true, webVitals: false } })
+  cleanup = configureFrontend(first)
+  const session = getBrowserSessionId()
+  expect(session).toBeTypeOf('string')
+  await cleanup()
+
+  cleanup = configureFrontend({ ...next, rum: { session: true, ...next.rum } })
+
+  expect(getBrowserSessionId() !== session).toBe(startsNew)
+})
+
+it('keeps the session when only a header without a Logfire token changes', async () => {
+  const options = (value: string) => proxy({ rum: { session: true }, traceExporterConfig: { headers: { 'X-CSRF': value } } })
+  cleanup = configure(options('first'))
+  const session = getBrowserSessionId()
+  await cleanup()
+
+  cleanup = configure(options('second'))
+
+  expect(getBrowserSessionId()).toBe(session)
+})
+
+it('applies the URL policy of configureFrontend() to every copy of a recorded URL', async () => {
+  const url = 'https://user:pass@shop.example/callback?code=K7Q2#token=T9'
+  cleanup = configureFrontend(frontend('pylf_v1_us_north'))
+  info('landed on {url.full}', { 'url.full': url })
+  info('landed on {url.full}', { 'url.full': new URL(url) })
+  info('request {request}', { request: JSON.stringify({ 'url.full': url }) })
+  info('nested', { request: { 'url.full': url } })
+  await cleanup()
+
+  expect(exporters.sent.map(({ attributes }) => attributes['logfire.msg'])).toEqual([
+    'landed on https://shop.example/callback',
+    'landed on https://shop.example/callback',
+    'request {"url.full":"https://shop.example/callback"}',
+    'nested',
+  ])
+  expect(JSON.stringify(exporters.sent)).not.toMatch(/K7Q2|T9|user:pass/u)
+})
+
+it('does not call a replay token callback before replay starts', () => {
+  const token = vi.fn<() => string>(() => 'replay-token')
+  cleanup = configure(
+    proxy({ rum: { session: true }, sessionReplay: { autoStart: false, load: () => replayModule({}), replayUrl: '/replay', token } })
+  )
+
+  expect(token).not.toHaveBeenCalled()
+})
+
+it('sends buffered spans when the page closes while cleanup waits for replay', async () => {
+  let finishStop: (() => void) | undefined
+  const stop = async () =>
+    new Promise<void>((resolve) => {
+      finishStop = resolve
+    })
+  cleanup = configure(proxy({ rum: { session: true }, sessionReplay: { load: () => replayModule({ stop }), replayUrl: '/replay' } }))
+  await nextTask()
+  info('last record')
+
+  const cleaned = cleanup()
+  try {
+    window.dispatchEvent(new Event('pagehide'))
+    await nextTask()
+
+    expect(exporters.sent.map(({ name }) => name)).toEqual(['last record'])
+  } finally {
+    finishStop?.()
+    await cleaned
+  }
+})
+
+it('restores the shared options that a configuration set, except those that changed since then', async () => {
+  const before = { baggage: logfireApiConfig.baggage, minLevel: logfireApiConfig.minLevel, scrubber: logfireApiConfig.scrubber }
+  cleanup = configure(proxy({ baggage: { spanAttributes: ['tenant'] }, minLevel: 'warning', scrubbing: false }))
+  logfireApiConfig.minLevel = 9
+  await cleanup()
+
+  expect(logfireApiConfig.scrubber).toBe(before.scrubber)
+  expect(logfireApiConfig.baggage).toBe(before.baggage)
+  expect(logfireApiConfig.minLevel).toBe(9)
+  logfireApiConfig.minLevel = before.minLevel
+})
+
+it('starts and stops on a page whose markup shadows the listener methods of the document', async () => {
+  const stop = vi.fn<() => Promise<void>>(async () => Promise.resolve())
+  Object.defineProperty(document, 'addEventListener', { configurable: true, value: document.createElement('img') })
+  Object.defineProperty(document, 'removeEventListener', { configurable: true, value: document.createElement('img') })
+
+  cleanup = configure(
+    proxy({ scrubbing: { extraPatterns: ['orchid'] }, sessionReplay: { load: () => replayModule({ stop }), replayUrl: '/replay' } })
+  )
+  info('flower', { note: 'one orchid please' })
+  await nextTask()
+  await expect(cleanup()).resolves.toBeUndefined()
+
+  expect(stop).toHaveBeenCalledTimes(1)
+  expect(exporters.sent.map(({ attributes }) => attributes['note'])).toEqual(["[Scrubbed due to 'orchid']"])
+})
+
+it('flushes a click span whose event is still being dispatched', async () => {
+  cleanup = configure(proxy({ autoInstrumentations: true }))
+  const button = document.body.appendChild(document.createElement('button'))
+  let flushed: Promise<void> | undefined
+  button.addEventListener('click', () => {
+    flushed = forceFlush()
+  })
+
+  button.click()
+  await flushed
+
+  expect(exporters.sent.map(({ name }) => name)).toContain('click')
+})
+
+it('does not report the page load to a second destination', async () => {
+  const getEntriesByType = performance.getEntriesByType.bind(performance)
+  vi.spyOn(performance, 'getEntriesByType').mockImplementation((type) =>
+    type === 'navigation'
+      ? [{ fetchStart: 1, loadEventEnd: 9, name: location.href, responseEnd: 4 } as unknown as PerformanceNavigationTiming]
+      : getEntriesByType(type)
+  )
+  const load = async (token: string) => {
+    cleanup = configureFrontend(frontend(token, { autoInstrumentations: true }))
+    await nextTask()
+    await nextTask()
+    await cleanup()
+  }
+  await load('pylf_v1_us_north')
+  await load('pylf_v1_us_south')
+
+  const loads = exporters.sent.filter(({ name }) => name === 'documentLoad').map(({ authorization }) => authorization)
+  expect(loads).toEqual(['Bearer pylf_v1_us_north'])
+})
+
+it('keeps a session in place when an instrumentation starts a span after cleanup', async () => {
+  let calls = 0
+  const getUser = () => {
+    calls += 1
+    return { id: 'north-user' }
+  }
+  const late: { startSpan?: () => void } = {}
+  cleanup = configure(
+    proxy({
+      instrumentations: [
+        {
+          disable: () => undefined,
+          enable: () => undefined,
+          getConfig: () => ({}),
+          instrumentationName: 'late',
+          instrumentationVersion: '1',
+          setConfig: () => undefined,
+          setMeterProvider: () => undefined,
+          setTracerProvider: (provider) => {
+            late.startSpan = () => {
+              provider.getTracer('late').startSpan('late').end()
+            }
+          },
+        },
+      ],
+      rum: { session: { getUser } },
+    })
+  )
+  await cleanup()
+  const callsAfterCleanup = calls
+
+  late.startSpan?.()
+
+  expect(calls).toBe(callsAfterCleanup)
+})
+
+it.each([
+  ['warning', ['Session replay upload was not confirmed']],
+  ['error', []],
+] as const)('reports an upload that fails during cleanup when minLevel is %s', async (minLevel, expected) => {
+  cleanup = configure(
+    proxy({
+      minLevel,
+      rum: { session: true },
+      sessionReplay: {
+        load: () => ({
+          startSessionReplay: (config: BrowserSessionReplayPackageConfig) =>
+            replayRuntime({
+              stop: async () => {
+                config.onError?.(
+                  Object.assign(new Error('upload failed'), {
+                    name: 'ReplayUploadError',
+                    reason: 'network',
+                    seq: 1,
+                    sessionId: 'recording',
+                  })
+                )
+                return Promise.resolve()
+              },
+            }),
+        }),
+        replayUrl: '/replay',
+      },
+    })
+  )
+  await nextTask()
+  await cleanup()
+
+  expect(exporters.sent.map(({ name }) => name)).toEqual(expected)
+})
+
+it('starts one replay when a session callback calls start() again', async () => {
+  const startSessionReplay = vi.fn<BrowserSessionReplayModule['startSessionReplay']>(() => replayRuntime())
+  const holder: { handle?: BrowserConfigureHandle } = {}
+  const handle = configure(
+    proxy({
+      rum: {
+        session: {
+          getSessionAttributes: () => {
+            holder.handle?.sessionReplay?.start().catch(() => undefined)
+            return {}
+          },
+        },
+      },
+      sessionReplay: { autoStart: false, load: () => ({ startSessionReplay }), replayUrl: '/replay' },
+    })
+  )
+  cleanup = handle
+  holder.handle = handle
+
+  await handle.sessionReplay?.start()
+  await nextTask()
+
+  expect(startSessionReplay).toHaveBeenCalledTimes(1)
+})
+
+it.each([
+  ['before start()', false, true, true],
+  ['while the package loads', true, true, true],
+  ['in a tab that never recorded', true, false, true],
+  ['without discard', true, true, false],
+])('remembers withdrawn consent %s', async (_name, autoStart, recorded, discard) => {
+  if (recorded) {
+    sessionStorage.setItem('lf_session_replay_recording', '{}')
+  }
+  const startSessionReplay = vi.fn<BrowserSessionReplayModule['startSessionReplay']>(() => replayRuntime())
+  let finishLoad: ((module: BrowserSessionReplayModule) => void) | undefined
+  const load = async () =>
+    new Promise<BrowserSessionReplayModule>((resolve) => {
+      finishLoad = resolve
+    })
+  cleanup = configure(proxy({ rum: { session: true }, sessionReplay: { autoStart, load, replayUrl: '/replay' } }))
+
+  const stopped = cleanup.sessionReplay?.stop({ discard })
+  const mark = sessionStorage.getItem('lf_session_replay_withdrawn')
+  finishLoad?.({ startSessionReplay })
+  await stopped
+
+  expect(mark !== null).toBe(recorded && discard)
+  expect(startSessionReplay).not.toHaveBeenCalled()
+})
+
+it('leaves a new mark for each withdrawal', async () => {
+  sessionStorage.setItem('lf_session_replay_recording', '{}')
+  const withdraw = async () => {
+    cleanup = configure(
+      proxy({ rum: { session: true }, sessionReplay: { autoStart: false, load: () => replayModule({}), replayUrl: '/replay' } })
+    )
+    await cleanup.sessionReplay?.stop({ discard: true })
+    await cleanup()
+    return sessionStorage.getItem('lf_session_replay_withdrawn')
+  }
+
+  const marks = new Set([await withdraw(), await withdraw()])
+
+  expect(marks.size).toBe(2)
+  expect(marks.has(null)).toBe(false)
+})
+
+it('leaves the mark to a replay that already runs', async () => {
+  sessionStorage.setItem('lf_session_replay_recording', '{}')
+  const stop = vi.fn<(options?: { discard?: boolean }) => Promise<void>>(async () => Promise.resolve())
+  cleanup = configure(proxy({ rum: { session: true }, sessionReplay: { load: () => replayModule({ stop }), replayUrl: '/replay' } }))
+  await nextTask()
+
+  await cleanup.sessionReplay?.stop({ discard: true })
+
+  expect(stop).toHaveBeenCalledWith({ discard: true })
+  expect(sessionStorage.getItem('lf_session_replay_withdrawn')).toBeNull()
+})
+
+it('discards a replay at once when a callback stops it during startup, before an earlier flush()', async () => {
+  const calls: string[] = []
+  const holder: { handle?: BrowserConfigureHandle } = {}
+  let stopped: Promise<void> | undefined
+  const handle = configure(
+    proxy({
+      sessionReplay: {
+        autoStart: false,
+        load: () => ({
+          startSessionReplay: (config: BrowserSessionReplayPackageConfig) => {
+            config.getSessionId?.()
+            stopped = holder.handle?.sessionReplay?.stop({ discard: true })
+            return replayRuntime({
+              flush: async () => {
+                calls.push('flush')
+                return Promise.resolve()
+              },
+              stop: async (options) => {
+                calls.push(options?.discard === true ? 'discard' : 'stop')
+                return Promise.resolve()
+              },
+            })
+          },
+        }),
+        replayUrl: '/replay',
+      },
+    })
+  )
+  cleanup = handle
+  holder.handle = handle
+  const started = handle.sessionReplay?.start()
+  const flushed = handle.sessionReplay?.flush()
+  await Promise.all([started, flushed])
+  await stopped
+
+  expect(calls[0]).toBe('discard')
+})
+
+it('sends metrics to the endpoint that a relative URL named when the application configured it', async () => {
+  const href = location.href
+  try {
+    history.replaceState(null, '', '/shop/')
+    cleanup = configure(proxy({ metrics: { metricUrl: 'telemetry/metrics' }, rum: { session: true, webVitals: { metrics: true } } }))
+    history.replaceState(null, '', '/login/form/')
+
+    await vi.waitFor(() => {
+      expect(resolvedMetricUrls).toEqual([new URL('/shop/telemetry/metrics', href).href])
+    })
+  } finally {
+    history.replaceState(null, '', href)
+  }
+})
+
+function replayRuntime(overrides: Partial<ReturnType<BrowserSessionReplayModule['startSessionReplay']>> = {}) {
+  return {
+    flush: async () => Promise.resolve(),
+    getSessionId: () => 'recording',
+    mode: 'full' as const,
+    recording: true,
+    stop: async () => Promise.resolve(),
+    ...overrides,
+  }
+}
+
+function replayModule(overrides: Parameters<typeof replayRuntime>[0]): BrowserSessionReplayModule {
+  return { startSessionReplay: () => replayRuntime(overrides) }
+}

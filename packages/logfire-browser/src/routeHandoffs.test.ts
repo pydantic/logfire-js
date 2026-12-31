@@ -588,6 +588,33 @@ describe('route clock LCP ownership by the page that added the element', () => {
     status.remove()
   })
 
+  it('ends the search for the page of an element when markup shadows the document properties', () => {
+    const image = document.body.appendChild(document.createElement('img'))
+    // jsdom reads this property itself, so the test shadows it only for the walk.
+    let reads = 0
+    Object.defineProperty(document, 'documentElement', { configurable: true, value: image })
+    try {
+      const harness = createHarness()
+      Object.defineProperty(document, 'parentNode', {
+        configurable: true,
+        get: () => {
+          reads += 1
+          // Bounds the test.
+          if (reads > 1_000) {
+            throw new Error('the walk does not end')
+          }
+          return document.body
+        },
+      })
+      expect(harness.tracker?.pageThatAdded(document.body)).toBe(0)
+      expect(reads).toBe(0)
+    } finally {
+      Reflect.deleteProperty(document, 'documentElement')
+      Reflect.deleteProperty(document, 'parentNode')
+      image.remove()
+    }
+  })
+
   it('keeps the document clock for a paint after a Back or Forward press', () => {
     const harness = createHarness()
     harness.navigate('/projects/1', 600)
