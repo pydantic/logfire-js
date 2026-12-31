@@ -30,6 +30,7 @@ interface ActiveExport {
   done: Promise<void>
 }
 
+type ResolveBatchHeaders = (spans?: ReadableSpan[]) => Promise<Record<string, string>>
 type ExporterFactory = (headers: () => Promise<Record<string, string>>, url: string) => SpanExporter
 type ExporterConfig = NonNullable<ConstructorParameters<typeof OTLPTraceExporter>[0]> & { url: string }
 
@@ -42,7 +43,7 @@ export class RecoveringSpanExporter implements SpanExporter {
   private readonly identities = new Map<string, Promise<TraceExportStorage | undefined>>()
   private readonly url: string
   private readonly config: ExporterConfig
-  private readonly resolveHeaders: () => Promise<Record<string, string>>
+  private readonly resolveHeaders: ResolveBatchHeaders
   private readonly persistence: BrowserTracePersistenceOptions
   private readonly locks: LockManager | undefined
   private readonly lockWaits = new Set<AbortController>()
@@ -59,7 +60,7 @@ export class RecoveringSpanExporter implements SpanExporter {
   constructor(
     createExporter: ExporterFactory,
     config: ExporterConfig,
-    resolveHeaders: () => Promise<Record<string, string>>,
+    resolveHeaders: ResolveBatchHeaders,
     persistence: BrowserTracePersistenceOptions = {}
   ) {
     this.config = config
@@ -167,7 +168,7 @@ export class RecoveringSpanExporter implements SpanExporter {
       }
       return
     }
-    const { headers, storage } = await this.headers()
+    const { headers, storage } = await this.headers(spans)
     let savedKey: string | undefined
     if (persist && storage !== undefined) {
       try {
@@ -236,8 +237,8 @@ export class RecoveringSpanExporter implements SpanExporter {
     return this.ownerReady
   }
 
-  private async headers(): Promise<{ headers: Record<string, string>; storage: TraceExportStorage | undefined }> {
-    const headers = { ...(await this.resolveHeaders()) }
+  private async headers(spans?: ReadableSpan[]): Promise<{ headers: Record<string, string>; storage: TraceExportStorage | undefined }> {
+    const headers = { ...(await this.resolveHeaders(spans)) }
     const signature = JSON.stringify([this.url, this.persistence.key ?? '', [...new Headers(headers).entries()].sort()])
     let identity = this.identities.get(signature)
     if (identity === undefined) {

@@ -243,8 +243,7 @@ describe('browser long animation frame reporting', () => {
     await handle?.shutdown()
 
     const frames = spans.filter(({ name }) => name === 'browser.long_animation_frame')
-    expect(frames).toHaveLength(1)
-    expect(JSON.stringify(frames)).not.toContain('499')
+    expect(frames.map(({ attributes }) => attributes['browser.long_animation_frame.blocking_duration'])).toEqual([200])
   })
 
   it('reports the worst frame and an exact foreground window summary', async () => {

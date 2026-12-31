@@ -4,6 +4,7 @@ import type { BrowserFrustrationOptions } from './interactionFrustration'
 
 import { setOwn } from './ownRecord'
 import { PageRouteHistory } from './pageRoutes'
+import { claimSession, isSessionOfUnknownOwner } from './telemetryOwner'
 import type { TelemetryOwner } from './telemetryOwner'
 
 export const BROWSER_SESSION_ACTIVITY_WRITE_DELAY_MS = 1_000
@@ -101,7 +102,7 @@ export interface RUMOptions {
 
 export interface BrowserSessionManagerOptions extends BrowserSessionOptions {
   /** Internal. A stored session with another destination is not continued. */
-  owner?: Pick<TelemetryOwner, 'destination' | 'replayDestination'> | undefined
+  owner?: Pick<TelemetryOwner, 'destination' | 'opaque' | 'replayDestination'> | undefined
   /**
    * Internal injection point for tests and unusual embedding environments.
    */
@@ -281,6 +282,11 @@ function normalizeBrowserUser(value: unknown): BrowserUser | undefined {
   }
 }
 
+// Enough for the spans of an ordinary task, and few enough to run without a long pause.
+const MAX_CALLBACK_CALLS_IN_TASK = 5_000
+// Most tasks start only a few spans and need no timer to find out when they end.
+const CALLS_BEFORE_TASK_TIMER = 100
+
 export class BrowserSessionManager {
   private readonly generateId: () => string
   private readonly routeNameCallback: BrowserSessionOptions['getRouteName'] | undefined
@@ -302,6 +308,8 @@ export class BrowserSessionManager {
   private closed = false
   private readonly owner: BrowserSessionManagerOptions['owner']
   private runningCallback = false
+  private recentCalls = 0
+  private readonly valuesInTask = new Map<string, unknown>()
   private startingSession: BrowserSessionState | undefined
 
   constructor(options: BrowserSessionManagerOptions = {}) {
@@ -331,18 +339,45 @@ export class BrowserSessionManager {
 
   /**
    * Runs one of the application's callbacks. Every span start calls them, except for a span that one
-   * of them starts, which gets no values from them.
+   * of them starts, which gets no values from them. A callback that logs from a promise starts such a
+   * span later, before the browser can do anything else, so the calls in one task are limited. After
+   * the limit, the last value for the same `key` is used again.
    */
-  private runCallback<T>(callback: () => T): T | undefined {
+  private runCallback<T>(callback: () => T, key?: string): T | undefined {
     if (this.runningCallback || this.closed) {
       return undefined
     }
+    if (key !== undefined) {
+      if (this.recentCalls >= MAX_CALLBACK_CALLS_IN_TASK && this.valuesInTask.has(key)) {
+        return this.valuesInTask.get(key) as T | undefined
+      }
+      this.countCall(key)
+    }
     this.runningCallback = true
     try {
-      return callback()
+      const value = callback()
+      if (key !== undefined && this.valuesInTask.has(key)) {
+        this.valuesInTask.set(key, value)
+      }
+      return value
     } finally {
       this.runningCallback = false
     }
+  }
+
+  private countCall(key: string): void {
+    this.recentCalls += 1
+    if (this.recentCalls < CALLS_BEFORE_TASK_TIMER) {
+      return
+    }
+    if (this.recentCalls === CALLS_BEFORE_TASK_TIMER) {
+      setTimeout(() => {
+        this.recentCalls = 0
+        this.valuesInTask.clear()
+      }, 0)
+    }
+    // A callback that throws has no value, and must not run without limit either.
+    this.valuesInTask.set(key, undefined)
   }
 
   getSession(): BrowserSessionState {
@@ -404,7 +439,7 @@ export class BrowserSessionManager {
 
     const { urlAttributes } = this
     if (typeof urlAttributes === 'function') {
-      return this.runCallback(() => urlAttributes(url))
+      return this.runCallback(() => urlAttributes(url), `url ${url.href}`)
     }
 
     // The path of a `data:` page is the whole document, so only its scheme is reported.
@@ -447,7 +482,7 @@ export class BrowserSessionManager {
     }
     let routeName: string | undefined
     try {
-      const value: unknown = this.runCallback(() => this.routeNameCallback?.())
+      const value: unknown = this.runCallback(() => this.routeNameCallback?.(), `route ${currentUrl?.href ?? ''}`)
       routeName = typeof value === 'string' ? value : undefined
     } catch {
       routeName = undefined
@@ -482,7 +517,7 @@ export class BrowserSessionManager {
 
   getUser(): BrowserUser | undefined {
     try {
-      return normalizeBrowserUser(this.runCallback(() => this.userCallback?.()))
+      return normalizeBrowserUser(this.runCallback(() => this.userCallback?.(), 'user'))
     } catch {
       return undefined
     }
@@ -576,6 +611,10 @@ export class BrowserSessionManager {
   private ownsSession(session: BrowserSessionState): boolean {
     const matches = (stored: string | undefined, current: string | undefined) =>
       stored === undefined || current === undefined || stored === current
+    // Without a session in memory, this manager did not write the stored one.
+    if (this.owner !== undefined && this.memorySession === undefined && isSessionOfUnknownOwner(session.id, this.owner)) {
+      return false
+    }
     return (
       matches(session.destination, this.owner?.destination) &&
       // An application turns replay on and off for one session, for example after consent.
@@ -643,6 +682,9 @@ export class BrowserSessionManager {
     this.memorySession = session
     if (!changed) {
       return
+    }
+    if (this.owner !== undefined) {
+      claimSession(session.id, this.owner)
     }
     for (const listener of this.sessionChangeListeners) {
       try {

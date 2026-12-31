@@ -227,23 +227,278 @@ function isChangedByPolicy(key: string, value: unknown): boolean {
   return typeof value === 'string' && urlPolicy(key, value)(value) !== value
 }
 
+function endsWithKey(path: string, keys: ReadonlySet<string>): boolean {
+  return [...keys].some((key) => path === key || path.endsWith(`.${key}`))
+}
+
+// A copy of the page location or of a `URL` object has these names.
+const REMOVED_URL_PARTS = new Set([...REMOVED_URL_KEYS, 'url.search', 'url.hash', 'url.searchParams', 'url.username', 'url.password'])
+const WALKED_URL_KEYS = new Set([...URL_ATTRIBUTE_KEYS, 'url.href'])
+
+/** Whether the names that lead to a value inside an object spell a URL attribute, such as `url` and `full`. */
+function isUrlPath(path: string): boolean {
+  return isUrlAttribute(path) || endsWithKey(path, WALKED_URL_KEYS)
+}
+
+interface Template {
+  /** The names of the fields, between the texts. */
+  fields: string[]
+  texts: string[]
+}
+
+/** Reads a template as the formatter does. */
+function parseTemplate(template: string): Template {
+  const fields: string[] = []
+  const texts: string[] = []
+  let text = ''
+  let end = 0
+  for (const match of template.matchAll(/\{\{|\}\}|\{([^{}:]*)(?::[^{}]*)?\}/gu)) {
+    text += template.slice(end, match.index)
+    end = match.index + match[0].length
+    const [token, name] = match
+    if (name === undefined) {
+      text += token.charAt(0)
+    } else {
+      fields.push(name.replace(/=$/u, ''))
+      texts.push(name.endsWith('=') ? text + name : text)
+      text = ''
+    }
+  }
+  texts.push(text + template.slice(end))
+  return { fields, texts }
+}
+
+/** The value that a field such as `{url.full}` reads from inside an object, which the attribute holds as JSON text. */
+function readWalkedValue(attributes: Attributes, name: string): unknown {
+  const [first = '', ...steps] = name.split('.')
+  try {
+    let value: unknown = JSON.parse(String(attributes[first]))
+    for (const step of steps) {
+      if (typeof value !== 'object' || value === null || !Object.hasOwn(value, step)) {
+        return undefined
+      }
+      value = (value as Record<string, unknown>)[step]
+    }
+    return value
+  } catch {
+    return undefined
+  }
+}
+
+// The formatter cuts the middle out of a value of more than 2,000 characters.
+const LONGEST_MESSAGE_VALUE = 2_000
+// A cut value is a little shorter, and more so when the cut is next to a surrogate pair.
+const SHORTEST_CUT_MESSAGE = 1_990
+const KEPT_VALUE_END = 998
+
+function printValue(value: unknown): string {
+  const text = Array.isArray(value)
+    ? value.map((item: unknown) => (item === null ? '' : printValue(item))).join(',')
+    : typeof value === 'object' && value !== null
+      ? '[object Object]'
+      : String(value)
+  return text.length > LONGEST_MESSAGE_VALUE ? `${text.slice(0, KEPT_VALUE_END)}...${text.slice(-KEPT_VALUE_END)}` : text
+}
+
+/** The values that the attributes show for a field. */
+function recordedValues(attributes: Attributes, name: string): unknown[] {
+  // Another span processor can have added the attribute after the formatter read from inside the object.
+  const values = [readWalkedValue(attributes, name)]
+  if (Object.hasOwn(attributes, name)) {
+    const value = attributes[name]
+    values.push(value)
+    if (typeof value === 'string' && /^["[{]/u.test(value)) {
+      try {
+        values.push(JSON.parse(value))
+      } catch {
+        // Ordinary text can start with a bracket or a quote.
+      }
+    }
+  }
+  return values.filter((value) => value !== undefined)
+}
+
+const REMOVED_PART_MARK = /[?#@]/u
+const OPAQUE_URL_START = /\s{0,9}[a-z][\d+.a-z-]{0,30}:(?!\/\/)/iuy
+// Long values that repeat a short pattern compare slowly, and this runs on the main thread of a page.
+const LONGEST_COMPARISON = 50_000_000
+
+/** What can stand in the place of a field: one of the texts, or other text up to a character of `endsBefore`. */
+interface FieldText {
+  endsBefore?: RegExp | undefined
+  isUrl?: boolean
+  texts: readonly string[]
+}
+
+/** Keeps all positions that the text so far can end at, so the time does not depend on how many ways there are to read the message. */
+function readsAs(message: string, parts: readonly FieldText[]): boolean {
+  const compared = parts.flatMap(({ texts }) => texts).reduce((sum, { length }) => sum + length, 0)
+  if (compared * message.length > LONGEST_COMPARISON) {
+    return false
+  }
+  let ends = new Uint8Array(message.length + 1)
+  ends[0] = 1
+  for (const { endsBefore, isUrl = false, texts } of parts) {
+    const next = new Uint8Array(message.length + 1)
+    let isInOther = false
+    for (let position = 0; position <= message.length; position += 1) {
+      if (ends[position] === 1) {
+        for (const text of texts) {
+          if (message.startsWith(text, position)) {
+            next[position + text.length] = 1
+          }
+        }
+        OPAQUE_URL_START.lastIndex = position
+        isInOther ||= endsBefore !== undefined && !(isUrl && OPAQUE_URL_START.test(message))
+      }
+      if (isInOther) {
+        next[position] = 1
+        isInOther = endsBefore?.test(message.charAt(position)) === false
+      }
+    }
+    ends = next
+  }
+  return ends[message.length] === 1
+}
+
+function isWalkedUrlField(attributes: Attributes, name: string): boolean {
+  return isWalkedUrl(name) && (!Object.hasOwn(attributes, name) || readWalkedValue(attributes, name) !== undefined)
+}
+
+/** What a field under a URL name can print without a part that the policy removes. */
+function cleanUrlPrints(attributes: Attributes, name: string): string[] {
+  const values = recordedValues(attributes, name)
+  // The print of an object says nothing about the URL in it.
+  if (values.some(holdsObject)) {
+    return []
+  }
+  const walked = isWalkedUrlChanged(name, attributes) ? [readWalkedValue(attributes, name)] : []
+  return values.filter((value) => !walked.includes(value)).map(printValue)
+}
+
+/**
+ * Whether the message reads as the template with a value in the place of each field, where a value is
+ * either the recorded one or has no sign of a URL part that the policy removes. The recorded value of
+ * another field explains such a sign only in the place of that field, because scrubbing can have
+ * changed what the message shows.
+ */
+function showsNoRemovedPart(message: string, { fields, texts }: Template, attributes: Attributes): boolean {
+  let run = 0
+  const runs = fields.map((_, index) => (index > 0 && texts[index] !== '' ? (run += 1) : run))
+  const urlRuns = new Set(runs.filter((_, index) => isWalkedUrlField(attributes, fields[index] ?? '')))
+  const parts = fields.map((name, index): FieldText => {
+    if (isWalkedUrlField(attributes, name)) {
+      // The part that the formatter cuts out of a URL can be the one with the sign, and an object such as
+      // `URLSearchParams` prints a text that its JSON does not have.
+      const allowsOther = message.length < SHORTEST_CUT_MESSAGE && !isRemovedPath(name) && !holdsObject(readWalkedValue(attributes, name))
+      return { endsBefore: allowsOther ? REMOVED_PART_MARK : undefined, isUrl: true, texts: cleanUrlPrints(attributes, name) }
+    }
+    // Without text between two values, a part of the URL could be taken for the other value.
+    const touchesUrl = urlRuns.has(runs[index] ?? 0) && runs.filter((other) => other === runs[index]).length > 1
+    const prints = touchesUrl ? [] : recordedValues(attributes, name).map(printValue)
+    return { endsBefore: REMOVED_PART_MARK, texts: prints.filter((print) => REMOVED_PART_MARK.test(print)) }
+  })
+  return readsAs(message, withTexts(parts, texts))
+}
+
+const NOTHING = /(?!)/u
+
+/**
+ * Whether each URL field shows exactly its recorded value, set off by spaces or punctuation. Then the
+ * signs in the rest of the message belong to other fields, such as an `Error`, whose text the attributes
+ * do not have.
+ */
+function showsRecordedUrls(message: string, { fields, texts }: Template, attributes: Attributes): boolean {
+  const parts = fields.map((name, index): FieldText => {
+    if (!isWalkedUrlField(attributes, name)) {
+      const values = recordedValues(attributes, name)
+      return { endsBefore: values.some(holdsObject) ? NOTHING : REMOVED_PART_MARK, texts: values.map(printValue) }
+    }
+    const before = texts[index] ?? ''
+    const after = texts[index + 1] ?? ''
+    const isSetOff =
+      (before === '' ? index === 0 : /[\s"'([]$/u.test(before)) &&
+      (after === '' ? index === fields.length - 1 : /^(?:[\s"')\]]|[,.:;]\s)/u.test(after))
+    const isJudged = isSetOff && !isRemovedPath(name)
+    // The text of another field can contain the recorded URL, next to a URL that shows more than that.
+    return { texts: isJudged ? cleanUrlPrints(attributes, name).filter((print) => print !== '' && message.split(print).length === 2) : [] }
+  })
+  return readsAs(message, withTexts(parts, texts))
+}
+
+function withTexts(parts: readonly FieldText[], texts: readonly string[]): FieldText[] {
+  return texts.flatMap((text, index) => [...(index === 0 ? [] : parts.slice(index - 1, index)), { texts: [text] }])
+}
+
+function showsRecordedValues(message: string, { fields, texts }: Template, attributes: Attributes): boolean {
+  const prints = fields.map((name) => recordedValues(attributes, name).at(-1))
+  return (
+    !prints.includes(undefined) &&
+    message === texts.map((text, index) => `${index === 0 ? '' : printValue(prints[index - 1])}${text}`).join('')
+  )
+}
+
+function holdsObject(value: unknown): boolean {
+  return Array.isArray(value) ? value.some(holdsObject) : typeof value === 'object' && value !== null
+}
+
+function walkedPaths(name: string): string[] {
+  const steps = name.split('.')
+  return steps.map((_, index) => steps.slice(0, index + 1).join('.')).slice(1)
+}
+
+function isWalkedUrl(name: string): boolean {
+  return walkedPaths(name).some((path) => isUrlPath(path) || endsWithKey(path, REMOVED_URL_PARTS))
+}
+
+function isRemovedPath(name: string): boolean {
+  return walkedPaths(name).some((path) => endsWithKey(path, REMOVED_URL_PARTS))
+}
+
+/** Whether a field reads a value from inside an object under a URL name, and the policy removes a part of it. */
+function isWalkedUrlChanged(name: string, attributes: Attributes): boolean {
+  const value = readWalkedValue(attributes, name)
+  if (!isWalkedUrl(name) || value === undefined || value === null) {
+    return false
+  }
+  if (isRemovedPath(name)) {
+    return value !== ''
+  }
+  const isChanged = isUrlPath(name) ? hasRemovedPart : (text: string) => sanitizeTextUnderUrlName(text) !== text
+  const values: unknown[] = Array.isArray(value) ? value.flat(Number.POSITIVE_INFINITY) : [value]
+  return values.some((item) => typeof item === 'string' && isChanged(item.replace(/\[Scrubbed due to '[^'?#@]*'\]/gu, '')))
+}
+
 /**
  * The message repeats the value of each field in its template. The text around a value can make it
  * ambiguous where the value ends, so a message with a value that the policy changes becomes its template.
+ * Only at the start of a span is the message certain to come from the template.
  */
-function sanitizeMessage(attributes: Attributes): void {
-  const template = attributes['logfire.msg_template']
-  if (typeof attributes['logfire.msg'] !== 'string' || typeof template !== 'string') {
+function sanitizeMessage(attributes: Attributes, isStart: boolean): void {
+  const text = attributes['logfire.msg_template']
+  const message = attributes['logfire.msg']
+  if (typeof message !== 'string' || typeof text !== 'string' || message === text) {
     return
   }
-  // As in the formatter, `{{` is a literal brace.
-  for (const [, field = ''] of template.matchAll(/\{\{|\{([^{}:]*)/gu)) {
-    const name = field.replace(/=$/u, '')
-    const key = Object.hasOwn(attributes, name) ? name : (name.split('.', 1)[0] ?? '')
-    if (Object.hasOwn(attributes, key) && isChangedByPolicy(key, attributes[key])) {
-      attributes['logfire.msg'] = template
-      return
+  const template = parseTemplate(text)
+  const isChanged = template.fields.some((name) => {
+    if (Object.hasOwn(attributes, name)) {
+      return isChangedByPolicy(name, attributes[name])
     }
+    const first = name.split('.', 1)[0] ?? ''
+    return (
+      Object.hasOwn(attributes, first) && (isChangedByPolicy(first, attributes[first]) || (isStart && isWalkedUrlChanged(name, attributes)))
+    )
+  })
+  // Scrubbing can have cleaned a recorded URL and left the message as it was.
+  const isUnclear = () =>
+    isStart &&
+    template.fields.some((name) => isWalkedUrlField(attributes, name)) &&
+    !showsRecordedValues(message, template, attributes) &&
+    !showsNoRemovedPart(message, template, attributes) &&
+    !showsRecordedUrls(message, template, attributes)
+  if (isChanged || isUnclear()) {
+    attributes['logfire.msg'] = text
   }
 }
 
@@ -252,8 +507,8 @@ function isExemptFromPolicy(key: string, value: string): boolean {
   return key === 'logfire.msg' || key === 'logfire.msg_template' || (key === 'logfire.json_schema' && !containsExceptionJson(key, value))
 }
 
-function sanitizeAttributes(attributes: Attributes): void {
-  sanitizeMessage(attributes)
+function sanitizeAttributes(attributes: Attributes, isStart = false): void {
+  sanitizeMessage(attributes, isStart)
   for (const key of Object.keys(attributes)) {
     const value = attributes[key]
     if (typeof value !== 'string') {
@@ -465,7 +720,7 @@ export function scrubOriginalValues(span: ReadableSpan, scrub: Scrub): void {
 /** Remove URL credentials, queries, and fragments, including those in stack traces, before downstream processors export them. */
 export class BrowserUrlSpanProcessor implements SpanProcessor {
   onStart(span: Span, _parentContext: Context): void {
-    sanitizeAttributes(span.attributes)
+    sanitizeAttributes(span.attributes, true)
   }
 
   onEnd(span: ReadableSpan): void {

@@ -122,7 +122,11 @@ that has no path of its own, such as a `data:` page, reports only its scheme.
 The `rum.session` callbacks run at the start of every span. A span that starts
 while one of them runs, such as a log inside `getRouteName`, gets no values from
 the callbacks. Do not log from a promise or timer that a callback starts: each
-of those logs calls the callback again.
+of those logs calls the callback again. From a promise, one span can then cause
+thousands of logs, and the page does not respond until they are recorded. After
+5,000 calls of these callbacks in one browser task, the SDK uses the values from
+earlier in that task. A background tab can take longer to notice that a task
+ended. From a timer, the logs do not stop.
 
 Call `getBrowserSessionId()` after configuring `rum.session` when another
 browser integration needs the SDK-owned session id before the first span.
