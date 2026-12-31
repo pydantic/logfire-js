@@ -10,8 +10,8 @@ export interface CollectedRequest {
 
 export interface LoopbackCollector {
   close: () => Promise<void>
-  /** Leaves every request unanswered until the returned function is called. */
-  hold: () => () => void
+  /** Leaves every request, or every request to `path`, unanswered until the returned function is called. */
+  hold: (path?: string) => () => void
   requests: CollectedRequest[]
   /** Whether an upload to `path` contains `text`: protobuf keeps strings as plain UTF-8. */
   received: (path: string, text: string) => boolean
@@ -29,7 +29,7 @@ export function clearTelemetryEnv(): void {
 
 export async function startCollector(): Promise<LoopbackCollector> {
   const requests: CollectedRequest[] = []
-  let held: Promise<void> | undefined
+  let held: { path: string | undefined; released: Promise<void> } | undefined
   const server = createServer((request, response) => {
     const chunks: Buffer[] = []
     request.on('data', (chunk: Buffer) => {
@@ -38,10 +38,10 @@ export async function startCollector(): Promise<LoopbackCollector> {
     request.on('end', () => {
       requests.push({ body: Buffer.concat(chunks).toString('utf8'), headers: request.headers, path: request.url ?? '' })
       const answer = () => response.writeHead(200).end()
-      if (held === undefined) {
+      if (held === undefined || (held.path !== undefined && held.path !== request.url)) {
         answer()
       } else {
-        held.then(answer, answer)
+        held.released.then(answer, answer)
       }
     })
   })
@@ -56,11 +56,12 @@ export async function startCollector(): Promise<LoopbackCollector> {
         })
         server.closeAllConnections()
       }),
-    hold: () => {
+    hold: (path) => {
       let release!: () => void
-      held = new Promise((resolve) => {
+      const released = new Promise<void>((resolve) => {
         release = resolve
       })
+      held = { path, released }
       return () => {
         held = undefined
         release()
