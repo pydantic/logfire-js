@@ -142,12 +142,16 @@ function hasRemovedPart(recorded: string): boolean {
 
 /**
  * A list or an object under a URL name can hold other data next to its URLs. Text with spaces is not
- * a URL, and the text policy leaves out URLs that are relative or have the scheme of an application.
+ * a URL, and the text policy leaves out URLs that have the scheme of an application.
  */
 function sanitizeTextUnderUrlName(value: string): string {
+  // The text policy also normalizes a URL, which hides nothing.
+  if (!/[?#@]|data:/iu.test(value)) {
+    return value
+  }
   const text = sanitizeText(value)
-  const colon = text.indexOf(':')
-  const canHoldRemovedPart = /[?#]/u.test(text) || (colon !== -1 && text.includes('@', colon))
+  const scheme = text.indexOf(':')
+  const canHoldRemovedPart = scheme !== -1 && (/[?#]/u.test(text) || text.includes('@', scheme))
   return canHoldRemovedPart && !/\s/u.test(text) ? sanitizeUrlAttribute(value) : text
 }
 

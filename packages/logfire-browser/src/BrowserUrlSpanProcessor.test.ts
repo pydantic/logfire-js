@@ -100,7 +100,8 @@ describe('BrowserUrlSpanProcessor', () => {
 
   it.each([
     ['values that are not text', { 'avatar.url': null, 'retry.url': 3, 'has.url': false, 'url.full': '' }],
-    ['a list', { 'page.url': ['/a', 'https://a.example/b', 7, null, 'user:42'] }],
+    ['short text', { 'avatar.url': { alt: 'Ready?', color: '#ff0000', lang: 'C#' } }],
+    ['a list', { 'page.url': ['/a', '/ü', 'https://a.example', 'https://a.example/b', 7, null, 'user:42'] }],
     ['an object', { 'avatar.url': { alt: 'Is this ok? yes', size: { width: 64 }, small: 'https://a.example/s' } }],
     ['empty containers', { 'http.referrer': {}, 'page.url': [] }],
   ])('keeps %s under a URL name inside serialized objects', (_name, value) => {
@@ -126,14 +127,14 @@ describe('BrowserUrlSpanProcessor', () => {
   it('applies the policy to the text inside a list or an object under a URL name', () => {
     const request = JSON.stringify({
       'avatar.url': { alt: 'Why? See https://u:p@a.example/?q=1', small: 'https://a.example/s?q=1', sizes: [{ large: '/l#top' }] },
-      'page.url': ['/a?q=1', 'next?q=1', 'myapp://open?q=1', 'myapp://u:p@open/a', 'https:u:p@a.example/b', 5],
+      'page.url': ['#token=K7Q2', '?q=1', '/a?q=1', 'next?q=1', 'myapp://open?q=1', 'myapp://u:p@open/a', 'https:u:p@a.example/b', 5],
     })
     const attributes = { 'logfire.msg': 'rendered', 'logfire.msg_template': 'sent {request}', request }
     const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
     new BrowserUrlSpanProcessor().onEnd(span)
     expect(JSON.parse(attributes.request)).toEqual({
       'avatar.url': { alt: 'Why? See https://a.example/', small: 'https://a.example/s', sizes: [{ large: '/l' }] },
-      'page.url': ['/a', 'next', '[REDACTED]', '[REDACTED]', 'https://a.example/b', 5],
+      'page.url': ['', '', '/a', 'next', '[REDACTED]', '[REDACTED]', 'https://a.example/b', 5],
     })
     expect(attributes['logfire.msg']).toBe('sent {request}')
   })
