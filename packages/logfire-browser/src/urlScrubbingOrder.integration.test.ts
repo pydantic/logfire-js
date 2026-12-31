@@ -162,10 +162,10 @@ it('does not copy text matched only in a removed query into the marker or the no
   span.end()
 
   const [result] = await finish()
-  expect(result?.status.message).toBe("[Scrubbed due to '[REDACTED]']")
+  expect(result?.status.message).toBe("[Scrubbed due to 'custom pattern']")
   expect(result?.events[0]?.attributes).toEqual({
-    'exception.message': "[Scrubbed due to '[REDACTED]']",
-    'http.status_text': "[Scrubbed due to 'tok_def']",
+    'exception.message': "[Scrubbed due to 'custom pattern']",
+    'http.status_text': "[Scrubbed due to 'custom pattern']",
   })
   expect(JSON.stringify(result)).not.toContain('tok_abc')
 })
@@ -175,7 +175,7 @@ it('masks text matched only in a removed query in attributes scrubbed at creatio
   reportError('load failed', failure('GET https://api.example/x?k=tok_abc failed'))
 
   const [result] = await finish()
-  expect(result?.attributes['exception.message']).toBe("[Scrubbed due to '[REDACTED]']")
+  expect(result?.attributes['exception.message']).toBe("[Scrubbed due to 'custom pattern']")
   expect(JSON.stringify(result)).not.toContain('tok_abc')
 })
 
@@ -202,7 +202,7 @@ it.each([
 
   const [result] = await finish()
   expect(JSON.stringify(result)).not.toContain('abc')
-  expect(result?.events[0]?.attributes['exception.message']).toContain("[Scrubbed due to '[REDACTED]']")
+  expect(result?.events[0]?.attributes['exception.message']).toContain("[Scrubbed due to 'custom pattern']")
 })
 
 it('strips URLs from the notes about a JSON error message', async () => {

@@ -1,18 +1,24 @@
-import type { ReadableSpan } from '@opentelemetry/sdk-trace-base'
+import type { ReadableSpan, SpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { beforeEach, describe, expect, test, vi } from 'vite-plus/test'
 
+import type { ScrubbedNote } from './AttributeScrubber'
 import { ATTRIBUTES_SCRUBBED_KEY } from './constants'
 import {
+  beginScrubbedSpan,
   copyScrubbedAttributes,
   recordScrubbedAttributes,
+  recordScrubbedAttributesOnStart,
+  recordScrubbedException,
   scrubbedSpanCopy,
   scrubLogRecordForExport,
   scrubSpanForExport,
+  setScrubbedErrorStatus,
 } from './exportScrubbing'
 import type { ScrubbableLogRecord } from './exportScrubbing'
 import { logfireFormatWithExtras } from './formatter'
 import { configureLogfireApi, logfireApiConfig } from './logfireApiConfig'
+import { PendingSpanProcessor } from './PendingSpanProcessor'
 import { serializeAttributes } from './serializeAttributes'
 
 function fakeSpan(fields: Partial<Pick<ReadableSpan, 'attributes' | 'events' | 'links'>>): ReadableSpan {
@@ -179,7 +185,6 @@ describe('scrubSpanForExport', () => {
     expect(span.attributes['exception.stacktrace']).toBe(
       [
         "[Scrubbed due to 'Auth']",
-        "[Scrubbed due to 'password']",
         '    at login (https://app.example/auth.js:1:2)',
         '    at https://app.example/auth.js:3:4',
         '    at Array.forEach (<anonymous>)',
@@ -500,4 +505,58 @@ describe('scrubLogRecordForExport', () => {
     expect(setAttribute).not.toHaveBeenCalled()
     expect(setBody).not.toHaveBeenCalled()
   })
+})
+
+test('lists the attributes of a starting span once, however many spans are replayed', () => {
+  let reads = 0
+  const attributes = new Proxy(
+    { a: 1 },
+    {
+      ownKeys: (target) => {
+        reads++
+        return Reflect.ownKeys(target)
+      },
+    }
+  )
+  beginScrubbedSpan(attributes)
+  for (let index = 0; index < 100; index++) {
+    recordScrubbedAttributesOnStart({ attributes: {} })
+  }
+  recordScrubbedAttributes(undefined, attributes)
+  expect(reads).toBe(1)
+})
+
+test('does not scrub an exception again that the API scrubbed before the pending copy was made', async () => {
+  const callback = vi.fn<() => null>(() => null)
+  configureLogfireApi({ scrubbing: { callback } })
+  const exporter = new InMemorySpanExporter()
+  const simple = new SimpleSpanProcessor(exporter)
+  const primary: SpanProcessor = {
+    forceFlush: async () => simple.forceFlush(),
+    onEnd: (span) => {
+      scrubSpanForExport(span)
+      simple.onEnd(span)
+    },
+    onStart: () => undefined,
+    shutdown: async () => simple.shutdown(),
+  }
+  const provider = new BasicTracerProvider({ spanProcessors: [primary, new PendingSpanProcessor(primary)] })
+  const span = provider.getTracer('test').startSpan('work')
+  const notes: ScrubbedNote[] = []
+  recordScrubbedException(span, { message: 'password abc' }, notes, (scrubbed) => {
+    span.recordException({ message: scrubbed?.message ?? '' })
+  })
+  setScrubbedErrorStatus(span, 'password abc', notes)
+  await Promise.resolve()
+  span.end()
+
+  expect(exporter.getFinishedSpans()).toHaveLength(2)
+  expect(callback).toHaveBeenCalledTimes(2)
+})
+
+test('does not scrub a span name that repeats a scrubbed destination', () => {
+  const span = { ...fakeSpan({ attributes: { 'messaging.destination.name': 'auth-events' } }), name: 'send auth-events' } as ReadableSpan
+  scrubSpanForExport(span)
+  expect(span.attributes['messaging.destination.name']).toBe("[Scrubbed due to 'auth']")
+  expect(span.name).toBe('send auth-events')
 })
