@@ -119,8 +119,9 @@ export interface BrowserSessionReplayOptions {
    *
    * Replay cannot recognize a request that continues after the function returns,
    * such as a token refresh in the background. Add its address to
-   * `ignoreUrlPatterns`, or an idle page can keep uploading. This applies to
-   * `headers` too.
+   * `ignoreUrlPatterns`, or an idle page can keep uploading. With version 0.16.0
+   * or earlier of the replay package, add the address of every request that the
+   * function makes. This applies to `headers` too.
    */
   token?: string | (() => MaybePromise<string>)
   /**

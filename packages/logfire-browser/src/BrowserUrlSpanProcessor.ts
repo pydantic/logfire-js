@@ -367,10 +367,13 @@ function isWalkedUrlField(attributes: Attributes, name: string): boolean {
 
 /** What a field under a URL name can print without a part that the policy removes. */
 function cleanUrlPrints(attributes: Attributes, name: string): string[] {
+  const values = recordedValues(attributes, name)
+  // The print of an object says nothing about the URL in it.
+  if (values.some(holdsObject)) {
+    return []
+  }
   const walked = isWalkedUrlChanged(name, attributes) ? [readWalkedValue(attributes, name)] : []
-  return recordedValues(attributes, name)
-    .filter((value) => !walked.includes(value))
-    .map(printValue)
+  return values.filter((value) => !walked.includes(value)).map(printValue)
 }
 
 /**
@@ -416,8 +419,7 @@ function showsRecordedUrls(message: string, { fields, texts }: Template, attribu
     const isSetOff =
       (before === '' ? index === 0 : /[\s"'([]$/u.test(before)) &&
       (after === '' ? index === fields.length - 1 : /^(?:[\s"')\]]|[,.:;]\s)/u.test(after))
-    // The print of an object says nothing about the URL in it.
-    const isJudged = isSetOff && !isRemovedPath(name) && !recordedValues(attributes, name).some(holdsObject)
+    const isJudged = isSetOff && !isRemovedPath(name)
     // The text of another field can contain the recorded URL, next to a URL that shows more than that.
     return { texts: isJudged ? cleanUrlPrints(attributes, name).filter((print) => print !== '' && message.split(print).length === 2) : [] }
   })

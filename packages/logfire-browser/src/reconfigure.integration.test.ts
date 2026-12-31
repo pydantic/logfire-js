@@ -411,8 +411,10 @@ it('judges the nested URL of the application when the SDK adds an attribute with
   expect(exporters.sent.map(({ attributes }) => attributes['logfire.msg'])).toEqual([template])
 })
 
-it('does not take the print of another object for the print of a URL object', async () => {
-  const template = '{state} {request.url} {data} {error}'
+it.each([
+  ['{state} {request.url} {data} {error}', 'a?b'],
+  ['{state} {page.url.params} {data} {error}', 'offline'],
+])('does not take the print of another object in %s for the print of a URL object', async (template, error) => {
   class Address {
     readonly path = '/cb'
     toString() {
@@ -420,7 +422,13 @@ it('does not take the print of another object for the print of a URL object', as
     }
   }
   cleanup = configureFrontend(frontend('pylf_v1_us_north'))
-  info(template, { data: {}, error: new Error('offline'), request: { url: new Address() }, state: {} })
+  info(template, {
+    data: {},
+    error: new Error(error),
+    page: { url: { params: new URLSearchParams({ page: 'K7Q2' }) } },
+    request: { url: new Address() },
+    state: {},
+  })
   await cleanup()
 
   expect(exporters.sent.map(({ attributes }) => attributes['logfire.msg'])).toEqual([template])

@@ -332,7 +332,9 @@ these requests out, add the token URL to the `ignoreUrls` option of
 The same applies to the `headers` and `token` callbacks of session replay. Replay
 also records the requests of all these callbacks, and a recorded request can start
 an upload that needs headers again. If a callback leaves requests running after it
-returns, add their address to `sessionReplay.ignoreUrlPatterns` as well.
+returns, add their address to `sessionReplay.ignoreUrlPatterns` as well. With
+`@pydantic/logfire-session-replay` 0.16.0 or earlier, do this for every request
+that these callbacks make.
 
 To change the account behind a callback, await `cleanup()`, let the callback
 return the new account, and call `configure()` again. `forceFlush()` is not
