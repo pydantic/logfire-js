@@ -299,12 +299,17 @@ it.each([
   expect(exporters.sent.map((span) => span.attributes['logfire.msg'])).toEqual([`opened ${field}`])
 })
 
+/** A value that the message shows in another way than the attribute, as scrubbing can cause. */
+function recordedAs(recorded: string, shown: string) {
+  return { toJSON: () => recorded, toString: () => shown }
+}
+
 it.each([
   ['{url.full}', { url: { full: 'https://shop.example/cb' } }, 'https://shop.example/cb'],
   ['{http.method}', { http: { method: 'GET', url: '/cb?page=2' } }, 'GET'],
   ['{http.url}', { http: { url: null } }, 'null'],
   ['{page.url.title}', { page: { url: { title: 'What is new?' } } }, 'What is new?'],
-  ['{url.full}', { url: { full: 'https://shop.example/password/a' } }, 'https://shop.example/password/a'],
+  ['{url.full}', { url: { full: recordedAs("[Scrubbed due to 'password']", '/a') } }, '/a'],
   ['{url.full}#{id}', { id: 3, url: { full: '/a' } }, '/a#3'],
   ['{url.full}? {id}', { id: 3, url: { full: '/a' } }, '/a? 3'],
   ['{url.full} {email}', { email: 'a@b.example', url: { full: '/a' } }, '/a a@b.example'],
@@ -365,12 +370,12 @@ it.each([
 })
 
 it.each([
-  ['{api.key} {items.0.1.url}', 'a?b'],
-  ['{api.key}{items.0.1.url}', '?'],
-  ['{items.0.1.url}{api.key}{id}', '?'],
-])('does not take a value that %s does not show for the sign in a URL', async (template, key) => {
+  ['{note.text} {request.url}', 'a?b'],
+  ['{note.text}{request.url}', '?'],
+  ['{request.url}{note.text}{id}', '?'],
+])('does not take a value that %s does not show for the sign in a URL', async (template, text) => {
   cleanup = configureFrontend(frontend('pylf_v1_us_north'))
-  info(template, { api: { key }, id: 7, items: [['session', { url: 'https://shop.example/cb?page=K7Q2' }]] })
+  info(template, { id: 7, note: { text: recordedAs(text, 'other') }, request: { url: recordedAs('/cb', '/cb?page=K7Q2') } })
   await cleanup()
 
   expect(exporters.sent.map(({ attributes }) => attributes['logfire.msg'])).toEqual([template])
