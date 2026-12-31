@@ -77,6 +77,9 @@ export default instrumentWorker(handler, {
 })
 ```
 
+Email handler spans follow the same rule. Select message headers with
+`handlers.email.captureHeaders`, which records them as `email.header.<name>`.
+
 Logfire scrubbing still helps redact sensitive attributes before export, but it
 is a backstop. Prefer explicit header capture over capturing every header.
 

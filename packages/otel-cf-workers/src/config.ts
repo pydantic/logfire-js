@@ -64,6 +64,9 @@ function resolveConfig(supplied: TraceConfig, spanProcessors: SpanProcessor[]): 
       captureHeaders: supplied.fetch?.captureHeaders ?? {},
     },
     handlers: {
+      email: {
+        captureHeaders: supplied.handlers?.email?.captureHeaders ?? false,
+      },
       fetch: {
         acceptTraceContext: supplied.handlers?.fetch?.acceptTraceContext ?? true,
         captureHeaders: supplied.handlers?.fetch?.captureHeaders ?? {},

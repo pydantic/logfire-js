@@ -7,7 +7,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ActiveConfigPropagator } from '../src/propagator'
 import { instrument } from '../src/sdk'
 import type { TraceConfig } from '../src/types'
-import { COLLECTOR_URL, FakeNetwork, sendRequest, urlOf } from './harness'
+import { COLLECTOR_URL, createExecutionContext, FakeNetwork, handlerOf, sendRequest, urlOf } from './harness'
 
 const network = new FakeNetwork()
 
@@ -27,6 +27,44 @@ beforeAll(async () => {
 
 beforeEach(() => {
   network.reset()
+})
+
+describe('email handler headers', () => {
+  const message = {
+    from: 'sender@example.com',
+    headers: new Headers({
+      'DKIM-Signature': 'v=1; b=abc',
+      'Message-Id': '<1@example.com>',
+      Subject: 'Hello',
+      'X-Ticket': '42',
+    }),
+    to: 'support@example.com',
+  }
+
+  async function exportedAttributes(handlers?: TraceConfig['handlers']): Promise<Record<string, unknown> | undefined> {
+    const ctx = createExecutionContext()
+    const handler = instrument({ email: () => undefined }, { ...config, ...(handlers === undefined ? {} : { handlers }) })
+    await handlerOf(handler, 'email')(message, {}, ctx)
+    await ctx.settled()
+    return network.uploadedSpans()[0]?.attributes
+  }
+
+  it('are not captured by default', async () => {
+    expect(await exportedAttributes()).toEqual({
+      'faas.trigger': 'other',
+      'messaging.destination.name': 'support@example.com',
+      'rpc.message.id': '<1@example.com>',
+    })
+  })
+
+  it('are captured when selected', async () => {
+    const attributes = await exportedAttributes({ email: { captureHeaders: ['Subject', 'x-ticket'] } })
+
+    expect(Object.entries(attributes ?? {}).filter(([key]) => key.startsWith('email.header.'))).toEqual([
+      ['email.header.subject', 'Hello'],
+      ['email.header.x-ticket', '42'],
+    ])
+  })
 })
 
 describe('fetch handler span name', () => {

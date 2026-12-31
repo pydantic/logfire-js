@@ -251,6 +251,23 @@ const handlers = {
 }
 ```
 
+#### Email Handler
+
+Message headers are not captured by default. Select the ones to record as
+`email.header.<name>` attributes with `handlers.email.captureHeaders`, which
+accepts the same selectors:
+
+```typescript
+const handlers = {
+  email: {
+    captureHeaders: ['subject', 'x-ticket-id'],
+  },
+}
+```
+
+Email headers can hold personal data, signatures, and reply tokens, so set the
+selector to `true` only when you intentionally want all of them.
+
 ### PostProcessor
 
 The PostProcessor function is called just before exporting the spans and allows you to make any changes to the spans before sending this. For example to remove entire spans, or to remove or redact security or privacy sensitive data.

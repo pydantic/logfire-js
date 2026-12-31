@@ -1,6 +1,7 @@
 import type { TextMapPropagator } from '@opentelemetry/api'
 import type { IdGenerator, ReadableSpan, Sampler, SpanExporter, SpanProcessor } from '@opentelemetry/sdk-trace-base'
 import type { OTLPExporterConfig } from './exporter.js'
+import type { EmailHandlerConfig } from './instrumentation/email.js'
 import type { FetchHandlerConfig, FetcherConfig } from './instrumentation/fetch.js'
 import type { TailSampleFn } from './sampling.js'
 import type { InstrumentationScope } from '@opentelemetry/core'
@@ -18,7 +19,10 @@ export type {
   HeaderCaptureSelector,
 } from './instrumentation/fetch.js'
 
+export type { EmailHandlerConfig } from './instrumentation/email.js'
+
 export interface HandlerConfig {
+  email?: EmailHandlerConfig
   fetch?: FetchHandlerConfig
 }
 

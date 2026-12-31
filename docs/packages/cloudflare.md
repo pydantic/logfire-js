@@ -144,6 +144,28 @@ constructor work the same way.
   calls `this.fetch()` or `this.alarm()` records that work inside its own span
   instead of a separate `fetch` or `alarm` span.
 
+## Header Capture
+
+Request, response, and email message headers are not captured as span attributes
+by default. Select the ones you need:
+
+```ts
+export default instrument(handler, {
+  service: { name: 'checkout-worker' },
+  fetch: {
+    captureHeaders: { request: ['x-request-id'] },
+  },
+  handlers: {
+    email: { captureHeaders: ['subject'] },
+    fetch: { captureHeaders: { response: ['cache-control'] } },
+  },
+})
+```
+
+A selector is a list of header names, a function, or `true` for every header.
+Email headers are recorded as `email.header.<name>`. Scrubbing still applies to
+captured headers, but it is a backstop: prefer selecting single headers.
+
 ## Tail Workers
 
 The package also supports Cloudflare Tail Worker flows:
