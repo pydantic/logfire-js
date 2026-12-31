@@ -24,7 +24,7 @@ export async function exportTailEventsToLogfire(
   }
 
   try {
-    return await fetch(`${url}/v1/traces`, {
+    const response = await fetch(`${url}/v1/traces`, {
       body: JSON.stringify(traceEntry),
       headers: {
         Authorization: token,
@@ -32,7 +32,15 @@ export async function exportTailEventsToLogfire(
         'User-Agent': `${USER_AGENT} ${OTLP_EXPORTER_USER_AGENT}`,
       },
       method: 'POST',
+      // The endpoint is configured explicitly, so a redirect is a configuration mistake that should be visible.
+      redirect: 'manual',
     })
+    if (response.status >= 300 && response.status < 400) {
+      console.warn(
+        `Logfire responded with a redirect (statusCode: ${String(response.status)}), which is not followed. Set LOGFIRE_BASE_URL to the final URL.`
+      )
+    }
+    return response
   } catch (e) {
     console.error(e)
     return undefined

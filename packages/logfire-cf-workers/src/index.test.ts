@@ -122,6 +122,7 @@ describe('User-Agent', () => {
         'User-Agent': `${USER_AGENT} ${OTLP_EXPORTER_USER_AGENT}`,
       },
       method: 'POST',
+      redirect: 'manual',
     })
   })
 })
