@@ -285,6 +285,9 @@ it.each([
   ['{page.url.searchParams}', { page: { url: { searchParams: new URLSearchParams({ page: 'K7Q2' }) } } }],
   ['{page.url.search.page}', { page: { url: { search: { page: 'K7Q2' } } } }],
   ['{url.full}', { url: { full: "https://shop.example/cb?page=K7Q2&n=[Scrubbed due to 'x']" } }],
+  ['{url.username}', { url: { username: 'K7Q2' } }],
+  ['{data} {page.url.query2}', { data: {}, page: { url: { query2: new URLSearchParams({ page: 'K7Q2' }) } } }],
+  ['{page.url.list}', { page: { url: { list: [new URLSearchParams({ page: 'K7Q2' })] } } }],
   ['{page.url.hash}', { page: { url: { hash: '#K7Q2' } } }],
   ['{page.url.raw}', { page: { url: { raw: 'https://shop.example/cb?page=K7Q2' } } }],
   ['{pages.0.url}', { pages: [{ url: 'https://shop.example/cb?page=K7Q2' }] }],
@@ -310,6 +313,10 @@ it.each([
     { email: 'a@b.example', none: null, tags: ['a', 'b'], time: 1.234, url: { full: '/a' } },
     'a@b.example /a 1.2 null a,b',
   ],
+  ['{request.url} {time:.1f}', { request: { url: 'https://esm.example/@scope/pkg' }, time: 1.234 }, 'https://esm.example/@scope/pkg 1.2'],
+  ['{request.url} {to} {time:.1f}', { request: { url: '/send' }, time: 1.234, to: ['a@b.example'] }, '/send a@b.example 1.2'],
+  ['{request.url} {note} {none}', { none: null, note: '[urgent] ok?', request: { url: '/a' } }, '/a [urgent] ok? null'],
+  ['{request.url} {time:.1f} {text}', { request: { url: '/a' }, text: 'b'.repeat(1990), time: 1.234 }, `/a 1.2 ${'b'.repeat(1990)}`],
   ['{page.url.time:.1f}', { page: { url: { time: 1.234 } } }, '1.2'],
   ['{page.url.title}', { page: { url: { title: '#1 product' } } }, '#1 product'],
   ['{url.port}', { url: { full: 'https://shop.example/cb?page=2', port: 8443 } }, '8443'],
@@ -346,6 +353,28 @@ it.each([
 
   expect(exporters.sent).toHaveLength(1)
   expect(String(exporters.sent[0]?.attributes['logfire.msg'])).not.toContain('K7Q2')
+})
+
+it.each([
+  ['{api.key} {items.0.1.url}', 'a?b'],
+  ['{api.key}{items.0.1.url}', '?'],
+  ['{items.0.1.url}{api.key}{id}', '?'],
+])('does not take a value that %s does not show for the sign in a URL', async (template, key) => {
+  cleanup = configureFrontend(frontend('pylf_v1_us_north'))
+  info(template, { api: { key }, id: 7, items: [['session', { url: 'https://shop.example/cb?page=K7Q2' }]] })
+  await cleanup()
+
+  expect(exporters.sent.map(({ attributes }) => attributes['logfire.msg'])).toEqual([template])
+})
+
+it('reads a message in linear time', () => {
+  cleanup = configureFrontend(frontend('pylf_v1_us_north'))
+  const names = Array.from({ length: 40 }, (_, index) => `f${String(index)}`)
+  const values = Object.fromEntries(names.map((name) => [name, { toString: () => 'a'.repeat(1900) }]))
+  const start = performance.now()
+  info(`{request.url}${names.map((name) => `{${name}}`).join('')}`, { ...values, request: { url: '/a' } })
+
+  expect(performance.now() - start).toBeLessThan(2_000)
 })
 
 const cleaned: [string, (value: string) => string][] = [

@@ -111,9 +111,10 @@ export interface BrowserSessionReplayOptions {
    * A function is read at each upload, after the events were recorded. Replay
    * cannot tell a new account from a refreshed token. So when the token depends
    * on the account, also return an id from `rum.session.getUser` (or from
-   * `getDistinctId`, when `getUser` is not set) that changes with the account,
-   * not later than the token. Otherwise stop replay before the account changes.
-   * Stop it before a sign-out too: a sign-out keeps the recorded events.
+   * `getDistinctId`, when `getUser` is not set) that changes at the same time as
+   * the token. Otherwise await `stop()` before the token changes, because the
+   * last upload reads it too. Do so before a sign-out as well: a sign-out keeps
+   * the recorded events. Replay starts again only with a new `configure()`.
    */
   token?: string | (() => MaybePromise<string>)
   /**

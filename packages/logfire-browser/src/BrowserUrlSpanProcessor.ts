@@ -232,7 +232,7 @@ function endsWithKey(path: string, keys: ReadonlySet<string>): boolean {
 }
 
 // A copy of the page location or of a `URL` object has these names.
-const REMOVED_URL_PARTS = new Set([...REMOVED_URL_KEYS, 'url.search', 'url.hash', 'url.searchParams'])
+const REMOVED_URL_PARTS = new Set([...REMOVED_URL_KEYS, 'url.search', 'url.hash', 'url.searchParams', 'url.username', 'url.password'])
 const WALKED_URL_KEYS = new Set([...URL_ATTRIBUTE_KEYS, 'url.href'])
 
 /** Whether the names that lead to a value inside an object spell a URL attribute, such as `url` and `full`. */
@@ -292,41 +292,94 @@ const SHORTEST_CUT_MESSAGE = 1_990
 const KEPT_VALUE_END = 998
 
 function printValue(value: unknown): string {
-  const text = String(value)
+  const text = Array.isArray(value)
+    ? value.map((item: unknown) => (item === null ? '' : printValue(item))).join(',')
+    : typeof value === 'object' && value !== null
+      ? '[object Object]'
+      : String(value)
   return text.length > LONGEST_MESSAGE_VALUE ? `${text.slice(0, KEPT_VALUE_END)}...${text.slice(-KEPT_VALUE_END)}` : text
 }
 
-/** Whether the message is the template with the recorded values, and nothing else. */
+/** What the formatter can have printed for a field, as far as the attributes show it. */
+function recordedPrints(attributes: Attributes, name: string): string[] {
+  // Another span processor can have added the attribute after the formatter read from inside the object.
+  const values = [readWalkedValue(attributes, name)]
+  const value = attributes[name]
+  if (Object.hasOwn(attributes, name)) {
+    values.push(value)
+    if (typeof value === 'string' && value.startsWith('[')) {
+      try {
+        values.push(JSON.parse(value))
+      } catch {
+        // Ordinary text can start with a bracket.
+      }
+    }
+  }
+  return values.filter((item) => item !== undefined).map(printValue)
+}
+
+const REMOVED_PART_MARK = /[?#@]/u
+const OPAQUE_URL_START = /\s{0,9}[a-z][\d+.a-z-]{0,30}:(?!\/\/)/iuy
+
+/**
+ * Whether the message reads as the template with a value in the place of each field, where a value is
+ * either the recorded one or has no sign of a URL part that the policy removes. The recorded value of
+ * another field explains such a sign only in the place of that field, because scrubbing can have
+ * changed what the message shows. Each step keeps all positions that the text so far can end at, so
+ * the time does not depend on how many ways there are to read the message.
+ */
+function showsNoRemovedPart(message: string, { fields, texts }: Template, attributes: Attributes): boolean {
+  let ends = new Uint8Array(message.length + 1)
+  ends[0] = 1
+  const stepOver = (options: readonly string[], allowsOther: boolean, isUrl: boolean) => {
+    const next = new Uint8Array(message.length + 1)
+    let isInOther = false
+    for (let position = 0; position <= message.length; position += 1) {
+      if (ends[position] === 1) {
+        for (const option of options) {
+          if (message.startsWith(option, position)) {
+            next[position + option.length] = 1
+          }
+        }
+        OPAQUE_URL_START.lastIndex = position
+        isInOther ||= allowsOther && !(isUrl && OPAQUE_URL_START.test(message))
+      }
+      if (isInOther) {
+        next[position] = 1
+        isInOther = !REMOVED_PART_MARK.test(message.charAt(position))
+      }
+    }
+    ends = next
+  }
+
+  stepOver([texts[0] ?? ''], false, false)
+  for (const [index, name] of fields.entries()) {
+    const isUrl = isWalkedUrl(name) && !Object.hasOwn(attributes, name)
+    let prints = recordedPrints(attributes, name)
+    const touchesField = (index > 0 && texts[index] === '') || (index < fields.length - 1 && texts[index + 1] === '')
+    if (touchesField && !isUrl) {
+      // Without text between two values, a part of the URL could be taken for the other value.
+      prints = prints.filter((print) => !REMOVED_PART_MARK.test(print))
+    }
+    // The part that the formatter cuts out of a URL can be the one with the sign, and an object such as
+    // `URLSearchParams` prints a text that its JSON does not have.
+    const allowsOther =
+      !isUrl || (message.length < SHORTEST_CUT_MESSAGE && !isRemovedPath(name) && !holdsObject(readWalkedValue(attributes, name)))
+    stepOver(prints, allowsOther, isUrl)
+    stepOver([texts[index + 1] ?? ''], false, false)
+  }
+  return ends[message.length] === 1
+}
+
 function showsRecordedValues(message: string, { fields, texts }: Template, attributes: Attributes): boolean {
-  const values = fields.map((name) => (Object.hasOwn(attributes, name) ? attributes[name] : readWalkedValue(attributes, name)))
+  const prints = fields.map((name) => recordedPrints(attributes, name).at(-1))
   return (
-    !values.includes(undefined) &&
-    message === texts.map((text, index) => (index === 0 ? '' : printValue(values[index - 1])) + text).join('')
+    !prints.includes(undefined) && message === texts.map((text, index) => `${index === 0 ? '' : String(prints[index - 1])}${text}`).join('')
   )
 }
 
-/** The text that a field outside a URL name adds to the message, as far as the attribute shows it. */
-function readOtherText(attributes: Attributes, name: string): string {
-  const isKey = Object.hasOwn(attributes, name)
-  if (!isKey && isWalkedUrl(name)) {
-    return ''
-  }
-  const value = isKey ? attributes[name] : readWalkedValue(attributes, name)
-  // An object is recorded as JSON text and does not print like that.
-  return typeof value === 'string' && !/^\s*[[{]/u.test(value) ? value : ''
-}
-
-/** Whether the message can have a URL part that the policy removes and that comes from a field under a URL name. */
-function canHoldRemovedPart(message: string, { fields, texts }: Template, attributes: Attributes): boolean {
-  // The part that the formatter cuts out can be the one with the mark.
-  if (message.length >= SHORTEST_CUT_MESSAGE) {
-    return true
-  }
-  const others = [...texts, ...fields.map((name) => readOtherText(attributes, name))]
-  return ['?', '#', '@', 'data:'].some((mark) => {
-    const count = (text: string) => text.toLowerCase().split(mark).length - 1
-    return count(message) > others.reduce((sum, text) => sum + count(text), 0)
-  })
+function holdsObject(value: unknown): boolean {
+  return Array.isArray(value) ? value.some(holdsObject) : typeof value === 'object' && value !== null
 }
 
 function walkedPaths(name: string): string[] {
@@ -338,30 +391,22 @@ function isWalkedUrl(name: string): boolean {
   return walkedPaths(name).some((path) => isUrlPath(path) || endsWithKey(path, REMOVED_URL_PARTS))
 }
 
-/** Whether a field reads a value from inside an object under a URL name, and the message shows a part of it that the policy removes. */
-function showsWalkedUrlPart(name: string, message: string, template: Template, attributes: Attributes): boolean {
-  if (!isWalkedUrl(name)) {
-    return false
-  }
+function isRemovedPath(name: string): boolean {
+  return walkedPaths(name).some((path) => endsWithKey(path, REMOVED_URL_PARTS))
+}
+
+/** Whether a field reads a value from inside an object under a URL name, and the policy removes a part of it. */
+function isWalkedUrlChanged(name: string, attributes: Attributes): boolean {
   const value = readWalkedValue(attributes, name)
-  if (value === null) {
+  if (!isWalkedUrl(name) || value === undefined || value === null) {
     return false
   }
-  const isRemoved = walkedPaths(name).some((path) => endsWithKey(path, REMOVED_URL_PARTS))
-  if (isRemoved && value !== undefined && value !== '') {
-    return true
-  }
-  // An object such as `URLSearchParams` prints a text that its JSON does not have.
-  if (typeof value === 'object' && !Array.isArray(value) && !message.includes('[object ')) {
-    return true
+  if (isRemovedPath(name)) {
+    return value !== ''
   }
   const isChanged = isUrlPath(name) ? hasRemovedPart : (text: string) => sanitizeTextUnderUrlName(text) !== text
   const values: unknown[] = Array.isArray(value) ? value.flat(Number.POSITIVE_INFINITY) : [value]
-  if (values.some((item) => typeof item === 'string' && isChanged(item.replace(/\[Scrubbed due to '[^']*'\]/gu, '')))) {
-    return true
-  }
-  // Scrubbing can have cleaned the recorded value and left the message as it was.
-  return (isRemoved || canHoldRemovedPart(message, template, attributes)) && !showsRecordedValues(message, template, attributes)
+  return values.some((item) => typeof item === 'string' && isChanged(item.replace(/\[Scrubbed due to '[^'?#@]*'\]/gu, '')))
 }
 
 /**
@@ -382,11 +427,16 @@ function sanitizeMessage(attributes: Attributes, isStart: boolean): void {
     }
     const first = name.split('.', 1)[0] ?? ''
     return (
-      Object.hasOwn(attributes, first) &&
-      (isChangedByPolicy(first, attributes[first]) || (isStart && showsWalkedUrlPart(name, message, template, attributes)))
+      Object.hasOwn(attributes, first) && (isChangedByPolicy(first, attributes[first]) || (isStart && isWalkedUrlChanged(name, attributes)))
     )
   })
-  if (isChanged) {
+  // Scrubbing can have cleaned a recorded URL and left the message as it was.
+  const isUnclear = () =>
+    isStart &&
+    template.fields.some((name) => isWalkedUrl(name) && !Object.hasOwn(attributes, name)) &&
+    !showsRecordedValues(message, template, attributes) &&
+    !showsNoRemovedPart(message, template, attributes)
+  if (isChanged || isUnclear()) {
     attributes['logfire.msg'] = text
   }
 }
