@@ -527,8 +527,12 @@ export class LogfireAttributeScrubber implements BaseScrubber {
 
   /** A sensitive name in a list stays readable, unless it can be a value itself. */
   private scrubLabel(path: JsonPath, label: string, state: ScrubState, depth: number): unknown {
-    const isName = PLAIN_LABEL_PATTERN.test(label) && this.findMatch(label)?.label !== CUSTOM_PATTERN_LABEL
-    return isName ? label : this.scrubString(path, label, state, depth)
+    const match = this.findMatch(label)
+    // A short flag can be joined with its value, as in `-psecret`.
+    const isJoined = /^-[^-]/u.test(label) && match?.patternMatch[0].length !== label.length - 1
+    return PLAIN_LABEL_PATTERN.test(label) && match?.label !== CUSTOM_PATTERN_LABEL && !isJoined
+      ? label
+      : this.scrubString(path, label, state, depth)
   }
 
   /** The match in the member that names the value of the member `key`, as in `{ loc: ['body', 'password'], input }`. */

@@ -18,7 +18,7 @@ import type { Evaluator } from './Evaluator'
 import type { EvaluationResultJson, EvaluatorContext, EvaluatorFailureRecord, EvaluatorOutput } from './types'
 
 import { ATTR_EVALUATOR_NAME, SPAN_MSG_TEMPLATE_EVALUATOR, SPAN_NAME_EVALUATOR_LITERAL } from './constants'
-import { extractParameters, nameArguments } from '../functionParameters'
+import { extractParameters, nameArguments, positionalName } from '../functionParameters'
 import { attributeJsonReplacer } from '../serializeAttributes'
 import { getCurrentTaskRun } from './currentTaskRun'
 import { buildEvaluatorFailureRecord, evaluationResultsFromOutput } from './evaluatorResults'
@@ -600,12 +600,13 @@ function buildEvaluatorInputs(
     return args.length === 1 ? args[0] : [...args]
   }
   const inputs = nameArguments(fn, args, extractArgs)
+  const names = parameters.map((parameter) => (typeof parameter === 'object' ? parameter.name : parameter))
   // The span leaves out arguments that nothing names. Evaluators run in the application and need all of them.
   for (const [index, value] of args.entries()) {
     const parameter = parameters[index]
-    const { isRest, name } = typeof parameter === 'object' ? parameter : { isRest: false, name: parameter }
-    if (name === undefined) {
-      inputs[`arg${index.toString()}`] = isRest ? args.slice(index) : value
+    const isRest = typeof parameter === 'object' && parameter.isRest
+    if (names[index] === undefined) {
+      inputs[positionalName(index, names)] = isRest ? args.slice(index) : value
     }
     if (isRest) {
       break

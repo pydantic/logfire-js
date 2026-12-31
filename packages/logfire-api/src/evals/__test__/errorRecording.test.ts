@@ -409,6 +409,13 @@ describe('arguments of an online function', () => {
     expect(inputs).toEqual({ arg0: ['a'], arg2: ['b', 'c'], user: 'ada' })
   })
 
+  it('gives evaluators every argument when a parameter is named like a position', async () => {
+    const fn = async ([first]: string[], arg0: string) => Promise.resolve([first, arg0])
+
+    expect((await inputsOf(fn as never, [['a'], 'b'], true)).inputs).toEqual({ arg0: 'b', arg0_: ['a'] })
+    expect((await inputsOf(fn as never, ['a', 'b'], ['arg1'])).inputs).toEqual({ arg1: 'a', arg1_: 'b' })
+  })
+
   it('collects a rest parameter under its name', async () => {
     const fn = async (first: string, ...others: string[]) => Promise.resolve(first + others.join(''))
 

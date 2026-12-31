@@ -79,6 +79,16 @@ describe('a name and its value in separate members', () => {
     expect(JSON.stringify(result).includes('abc')).toBe(label === 'cust_a')
   })
 
+  test('scrubs a short flag that is joined with its value', () => {
+    expect(scrub(['-pmysecretpass', 'db', '-password', 'abc', 'x'])).toEqual([
+      "[Scrubbed due to 'secret']",
+      "[Scrubbed due to 'secret']",
+      '-password',
+      PASSWORD,
+      'x',
+    ])
+  })
+
   test.each(['password', 'x-api-key', 'Authorization', 'user.secret'])('keeps the label %j', (label) => {
     const result = scrub({ flags: [`--${label}`, 'abc', 'x'], pairs: [[label, 'abc']], rawHeaders: [label, 'abc'] }) as Record<
       string,

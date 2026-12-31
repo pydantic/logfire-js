@@ -89,7 +89,7 @@ function parseParameter(parameter: string): DeclaredParameter {
 }
 
 /**
- * Whether the keys of a value protect everything that a pattern names. In `{ p: password }` only the pattern
+ * Whether scrubbing by the keys of a value covers everything that a pattern names. In `{ p: password }` only the pattern
  * says that `p` is sensitive, and an object with its own text form is recorded without its keys.
  */
 function isProtectedByKeys(value: unknown, pattern: string): boolean {
@@ -98,12 +98,18 @@ function isProtectedByKeys(value: unknown, pattern: string): boolean {
       return false
     }
     const { scrubber } = logfireApiConfig
-    const names = pattern.match(/[\p{ID_Start}$_][\p{ID_Continue}$]*/gu) ?? []
-    if (names.every((name) => scrubber.isSensitiveName?.(name) === false)) {
-      return true
-    }
+    const isSensitive = (name: string) => scrubber.isSensitiveName?.(name) !== false
+    const namesSensitive = (pattern.match(/[\p{ID_Start}$_][\p{ID_Continue}$]*/gu) ?? []).some(isSensitive)
     const prototype: unknown = Object.getPrototypeOf(value)
-    return FLAT_OBJECT_PATTERN.test(pattern) && (prototype === Object.prototype || prototype === null) && !('toJSON' in value)
+    const isPlain = (prototype === Object.prototype || prototype === null) && !('toJSON' in value)
+    if (namesSensitive && !(isPlain && FLAT_OBJECT_PATTERN.test(pattern))) {
+      return false
+    }
+    // Scrubbing keeps numbers and booleans under a sensitive key. The text of a quoted key is not in the pattern.
+    return (
+      !(namesSensitive || pattern.includes('""')) ||
+      !Object.entries(value).some(([key, member]) => ['boolean', 'number'].includes(typeof member) && isSensitive(key))
+    )
   } catch {
     // A proxy can refuse every read.
     return false
@@ -123,6 +129,15 @@ function isDivision(text: string): boolean {
   return /[\p{ID_Continue}$\]]$/u.test(before) && !OPERATOR_WORD_PATTERN.test(before)
 }
 
+/** A name for an argument that has none. A parameter can have the same name. */
+export function positionalName(index: number, names: readonly (string | undefined)[]): string {
+  let name = `arg${index.toString()}`
+  while (names.includes(name)) {
+    name += '_'
+  }
+  return name
+}
+
 /**
  * The arguments of a call by name: the listed names, or with `true` the declared parameters. Scrubbing goes by
  * names, so an argument that nothing names is left out, unless it is an object whose keys do.
@@ -139,11 +154,13 @@ export function nameArguments(
     }
     return named
   }
-  for (const [index, { isRest, name, objectPattern }] of (extractParameters(fn) ?? []).slice(0, args.length).entries()) {
+  const parameters = extractParameters(fn) ?? []
+  for (const [index, { isRest, name, objectPattern }] of parameters.slice(0, args.length).entries()) {
     if (name !== undefined) {
       named[name] = isRest ? args.slice(index) : args[index]
     } else if (objectPattern !== undefined && isProtectedByKeys(args[index], objectPattern)) {
-      named[`arg${index.toString()}`] = args[index]
+      const names = parameters.map((parameter) => parameter.name)
+      named[positionalName(index, names)] = args[index]
     }
   }
   return named

@@ -46,6 +46,10 @@ test.each<[string, unknown, unknown]>([
   ["{ password = 'x', id = f(1) } = {}", { password: 'abc' }, { password: HIDDEN }],
   ['{ id: userId, user: { name }, items: [first] }', { id: 1 }, { id: 1 }],
   ['{ id }', new URL('https://h/abc'), {}],
+  ['{ password }', { password: 1234 }, undefined],
+  ['{ "password": p }', { password: 1234 }, undefined],
+  ['{ "password": p }', { password: 'abc' }, { password: HIDDEN }],
+  ['{ id }', { id: 1, password: 1234 }, { id: 1, password: 1234 }],
   ['{ p: password }', { p: 'abc', password: 'x' }, undefined],
   ['{ "p": password }', { p: 'abc' }, undefined],
   ['{ credentials: [user, password] }', { credentials: ['ada', 'abc'] }, undefined],
@@ -69,6 +73,13 @@ test.each<[string, unknown, unknown]>([
   } finally {
     configureLogfireApi({ scrubbing: {} })
   }
+})
+
+test('keeps a positional name apart from a parameter with that name', () => {
+  expect(nameArguments(({ id }: { id: number }, arg0: string) => [id, arg0], [{ id: 1 }, 'x'], true)).toEqual({
+    arg0: 'x',
+    arg0_: { id: 1 },
+  })
 })
 
 test('leaves out an argument that cannot be read', () => {
