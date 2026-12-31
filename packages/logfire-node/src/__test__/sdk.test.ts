@@ -518,7 +518,7 @@ describe('sdk lifecycle helpers', () => {
     expect(spanProcessors[3]).toBe(mocks.evalProcessor)
   })
 
-  it('installs deferred pending-span support when tail sampling is enabled', () => {
+  it('installs deferred pending-span support when tail sampling is enabled', async () => {
     Object.assign(logfireConfig, {
       sampling: { tail: () => 1 },
     })
@@ -536,13 +536,14 @@ describe('sdk lifecycle helpers', () => {
     }
     const span = makeReadableSpan()
     tailProcessor.onStart(span, ROOT_CONTEXT)
+    await Promise.resolve()
 
     expect(mocks.traceOnStartSpans).toEqual([span])
     expect(mocks.traceOnEndSpans).toHaveLength(1)
     expect((mocks.traceOnEndSpans[0] as ReadableSpan).attributes['logfire.span_type']).toBe('pending_span')
   })
 
-  it('does not duplicate final span export through the pending-span processor', () => {
+  it('does not duplicate final span export through the pending-span processor', async () => {
     start()
     const spanProcessors = getLatestSpanProcessors()
     const span = makeReadableSpan()
@@ -550,6 +551,7 @@ describe('sdk lifecycle helpers', () => {
     for (const processor of spanProcessors) {
       processor.onStart(span, ROOT_CONTEXT)
     }
+    await Promise.resolve()
     expect(mocks.traceOnEndSpans).toHaveLength(1)
     expect((mocks.traceOnEndSpans[0] as ReadableSpan).attributes['logfire.span_type']).toBe('pending_span')
 

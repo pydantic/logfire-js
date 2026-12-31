@@ -1,3 +1,4 @@
+import { truncateString } from '../formatter'
 import type { EvaluationDatasetValueContext, EvaluationDatasetValueSerializer } from './evaluation'
 
 export class DatasetSerializationError extends Error {
@@ -39,9 +40,10 @@ function normalizeValue(
       throw new DatasetSerializationError(`${formatContext(context)} contains a circular array`)
     }
     ancestors.add(value)
+    const parentPath = shortenPath(context.path)
     try {
       return value.map((item, index) =>
-        normalizeValue(item, { ...context, path: `${context.path}[${index.toString()}]` }, serializeValue, ancestors, serializedValues)
+        normalizeValue(item, { ...context, path: `${parentPath}[${index.toString()}]` }, serializeValue, ancestors, serializedValues)
       )
     } finally {
       ancestors.delete(value)
@@ -52,6 +54,7 @@ function normalizeValue(
       throw new DatasetSerializationError(`${formatContext(context)} contains a circular object`)
     }
     ancestors.add(value)
+    const parentPath = shortenPath(context.path)
     try {
       // Assigning into a plain object would invoke the `__proto__` setter rather than create an
       // own property, so a JSON-parsed value carrying an own `__proto__` key would lose it here
@@ -60,7 +63,7 @@ function normalizeValue(
       return Object.fromEntries(
         Object.entries(value).map(([key, item]) => [
           key,
-          normalizeValue(item, { ...context, path: objectPath(context.path, key) }, serializeValue, ancestors, serializedValues),
+          normalizeValue(item, { ...context, path: objectPath(parentPath, key) }, serializeValue, ancestors, serializedValues),
         ])
       )
     } finally {
@@ -140,6 +143,13 @@ function objectTypeName(value: object | null): string {
   const constructor = (value as { constructor?: { name?: unknown } }).constructor
   const name = constructor?.name
   return typeof name === 'string' && name !== '' ? name : 'object'
+}
+
+const MAX_PARENT_PATH_LENGTH = 500
+
+/** Every member repeats the path of its parent, so a long key must not be copied once per member. */
+function shortenPath(path: string): string {
+  return truncateString(path, MAX_PARENT_PATH_LENGTH)
 }
 
 function objectPath(base: string, key: string): string {

@@ -513,6 +513,10 @@ names when they can be inspected. Pass `extractArgs: ['name', ...]` when bundled
 or minified code needs stable input names, or `extractArgs: false` to keep
 positional input values.
 
+With `extractArgs: true` or a list of names, the span of the call records the named
+arguments. Arguments that nothing names are not recorded on the span, but
+evaluators still receive them in `context.inputs`, for example as `arg1`.
+
 Call `await waitForEvaluations()` before `logfire.shutdown()`, and before another
 `logfire.configure()` call. Evaluators that finish later still reach your sinks,
 but their results are not exported to Logfire.

@@ -102,7 +102,7 @@ function makeSpan(
 }
 
 describe('PendingSpanProcessor', () => {
-  test('emits one synthetic pending span on normal span start', () => {
+  test('emits one synthetic pending span on normal span start', async () => {
     const wrapped = makeWrappedProcessor()
     const processor = new PendingSpanProcessor(wrapped, { idGenerator: makeIdGenerator() })
     const parentSpanContext: SpanContext = {
@@ -121,6 +121,7 @@ describe('PendingSpanProcessor', () => {
     const realSpan = makeSpan({ parentSpanContext, startTime, traceFlags: TraceFlags.SAMPLED, traceState })
 
     processor.onStart(realSpan, ROOT_CONTEXT)
+    await Promise.resolve()
 
     expect(wrapped.onEnd).toHaveBeenCalledTimes(1)
     const pendingSpan = getExportedSpan(wrapped)
@@ -132,7 +133,8 @@ describe('PendingSpanProcessor', () => {
     expect(pendingSpan.links).not.toBe(realSpan.links)
     expect(pendingSpan.events).toEqual(realSpan.events)
     expect(pendingSpan.events).not.toBe(realSpan.events)
-    expect(pendingSpan.status).toBe(realSpan.status)
+    expect(pendingSpan.status).toEqual(realSpan.status)
+    expect(pendingSpan.status).not.toBe(realSpan.status)
     expect(pendingSpan.droppedAttributesCount).toBe(realSpan.droppedAttributesCount)
     expect(pendingSpan.droppedEventsCount).toBe(realSpan.droppedEventsCount)
     expect(pendingSpan.droppedLinksCount).toBe(realSpan.droppedLinksCount)
@@ -155,11 +157,12 @@ describe('PendingSpanProcessor', () => {
     })
   })
 
-  test('records an all-zero real parent ID for root spans', () => {
+  test('records an all-zero real parent ID for root spans', async () => {
     const wrapped = makeWrappedProcessor()
     const processor = new PendingSpanProcessor(wrapped, { idGenerator: makeIdGenerator() })
 
     processor.onStart(makeSpan({ attributes: { custom: 'value' } }), ROOT_CONTEXT)
+    await Promise.resolve()
 
     const pendingSpan = getExportedSpan(wrapped)
     expect(pendingSpan.attributes[ATTRIBUTES_PENDING_SPAN_REAL_PARENT_KEY]).toBe(INVALID_SPAN_ID)
@@ -175,7 +178,7 @@ describe('PendingSpanProcessor', () => {
     expect(wrapped.onEnd).not.toHaveBeenCalled()
   })
 
-  test('does not suppress descendants when their own start context is unmarked', () => {
+  test('does not suppress descendants when their own start context is unmarked', async () => {
     const wrapped = makeWrappedProcessor()
     const processor = new PendingSpanProcessor(wrapped, { idGenerator: makeIdGenerator() })
     const realSpan = makeSpan()
@@ -186,6 +189,7 @@ describe('PendingSpanProcessor', () => {
 
     processor.onStart(realSpan, setPendingSpanSuppressed(ROOT_CONTEXT))
     processor.onStart(childSpan, ROOT_CONTEXT)
+    await Promise.resolve()
 
     expect(wrapped.onEnd).toHaveBeenCalledTimes(1)
     expect(getExportedSpan(wrapped).attributes[ATTRIBUTES_SPAN_TYPE_KEY]).toBe('pending_span')
@@ -211,7 +215,7 @@ describe('PendingSpanProcessor', () => {
     expect(wrapped.onEnd).not.toHaveBeenCalled()
   })
 
-  test('respects logfire sample-rate attributes', () => {
+  test('respects logfire sample-rate attributes', async () => {
     const wrapped = makeWrappedProcessor()
     const processor = new PendingSpanProcessor(wrapped, { idGenerator: makeIdGenerator() })
 
@@ -221,6 +225,7 @@ describe('PendingSpanProcessor', () => {
       }),
       ROOT_CONTEXT
     )
+    await Promise.resolve()
     expect(wrapped.onEnd).not.toHaveBeenCalled()
 
     processor.onStart(
@@ -229,6 +234,7 @@ describe('PendingSpanProcessor', () => {
       }),
       ROOT_CONTEXT
     )
+    await Promise.resolve()
     expect(wrapped.onEnd).toHaveBeenCalledTimes(1)
 
     processor.onStart(
@@ -238,6 +244,7 @@ describe('PendingSpanProcessor', () => {
       }),
       ROOT_CONTEXT
     )
+    await Promise.resolve()
     expect(wrapped.onEnd).toHaveBeenCalledTimes(1)
 
     processor.onStart(
@@ -247,7 +254,45 @@ describe('PendingSpanProcessor', () => {
       }),
       ROOT_CONTEXT
     )
+    await Promise.resolve()
     expect(wrapped.onEnd).toHaveBeenCalledTimes(2)
+  })
+
+  test('copies the attributes after the task that started the span', async () => {
+    const wrapped = makeWrappedProcessor()
+    const processor = new PendingSpanProcessor(wrapped, { idGenerator: makeIdGenerator() })
+    const span = makeSpan({ attributes: { [ATTRIBUTES_SPAN_TYPE_KEY]: 'span', 'url.query': 'a=1' } })
+
+    processor.onStart(span, ROOT_CONTEXT)
+    span.attributes['url.query'] = 'removed'
+    await Promise.resolve()
+
+    expect(getExportedSpan(wrapped).attributes['url.query']).toBe('removed')
+  })
+
+  test('emits nothing for a span that ended in the task that started it', async () => {
+    const wrapped = makeWrappedProcessor()
+    const processor = new PendingSpanProcessor(wrapped, { idGenerator: makeIdGenerator() })
+    let recording = true
+
+    processor.onStart(Object.assign(makeSpan(), { isRecording: () => recording }), ROOT_CONTEXT)
+    recording = false
+    await Promise.resolve()
+
+    expect(wrapped.onEnd).not.toHaveBeenCalled()
+  })
+
+  test('hands over waiting spans before it flushes the wrapped processor', async () => {
+    const wrapped = makeWrappedProcessor()
+    const processor = new PendingSpanProcessor(wrapped, { idGenerator: makeIdGenerator() })
+
+    processor.onStart(makeSpan(), ROOT_CONTEXT)
+    const flushed = processor.forceFlush()
+    expect(wrapped.onEnd).toHaveBeenCalledTimes(1)
+    await flushed
+
+    expect(wrapped.forceFlush).toHaveBeenCalledTimes(1)
+    expect(wrapped.onEnd).toHaveBeenCalledTimes(1)
   })
 
   test('does not forward final spans or own lifecycle calls', async () => {

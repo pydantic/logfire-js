@@ -1,12 +1,20 @@
-import { diag } from '@opentelemetry/api'
+import type { Span } from '@opentelemetry/api'
+import { diag, SpanStatusCode } from '@opentelemetry/api'
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base'
+import { ATTR_EXCEPTION_MESSAGE, ATTR_EXCEPTION_STACKTRACE } from '@opentelemetry/semantic-conventions'
 
 import type { JsonPath, ScrubbedNote } from './AttributeScrubber'
+import { hasDatabaseSystem, isDatabaseTextKey, usesKeyValueStore } from './AttributeScrubber'
 import { ATTRIBUTES_SCRUBBED_KEY } from './constants'
+import { MAX_EXCEPTION_TEXT_LENGTH, scrubExceptionText } from './exceptionText'
 import { logfireApiConfig } from './logfireApiConfig'
 import { setOwn } from './ownRecord'
+import { addScrubbedNotes, scrubbedText, SCRUBBING_FAILED_VALUE, validScrubbedNotes } from './scrubbedNotes'
+import { truncateString } from './truncateString'
 
-const SCRUBBING_FAILED_VALUE = '[Scrubbing failed]'
+const EXCEPTION_TEXT_KEYS = new Set<string>([ATTR_EXCEPTION_MESSAGE, ATTR_EXCEPTION_STACKTRACE])
+const STATUS_MESSAGE_KEY = 'message'
+const MAX_EXISTING_NOTES_LENGTH = 200_000
 
 // Values the logfire API already scrubbed, keyed by the span's own attribute record. Tracking them
 // here, rather than recognizing replacement text, keeps a scrubbing callback to one run per value
@@ -14,7 +22,11 @@ const SCRUBBING_FAILED_VALUE = '[Scrubbing failed]'
 const scrubbedAtCreation = new WeakMap<object, Map<string, unknown>>()
 // Span processors see a span in `onStart` before `tracer.startSpan` returns, so the attributes being
 // started with are exposed here from `beginScrubbedSpan` until the API records them on the span.
-let attributesInCreation: Readonly<Record<string, unknown>> | undefined
+// The entries are listed once, because tail sampling can replay the start of every open span of a trace
+// while one span is being created.
+let creation: { attributes: Readonly<Record<string, unknown>>; entries: [string, unknown][] } | undefined
+
+export { MAX_EXCEPTION_TEXT_LENGTH } from './exceptionText'
 
 export interface ExportScrubbingOptions {
   /** Attribute values the caller already passed through the scrubber. Keys whose value is unchanged are skipped. */
@@ -45,37 +57,107 @@ export interface ScrubbableLogRecord {
 
 /** Remember attribute values that the logfire API scrubbed before handing them to `span`. */
 export function recordScrubbedAttributes(span: unknown, attributes: Readonly<Record<string, unknown>>): void {
-  if (attributesInCreation === attributes) {
-    attributesInCreation = undefined
+  if (creation?.attributes === attributes) {
+    creation = undefined
   }
   const target = (span as Partial<ReadableSpan> | undefined)?.attributes
   if (target === undefined) {
     return
   }
+  recordKnownValues(target, Object.entries(attributes))
+}
+
+function recordKnownValues(target: object, entries: Iterable<[string, unknown]>): void {
   let known = scrubbedAtCreation.get(target)
   if (known === undefined) {
     known = new Map()
     scrubbedAtCreation.set(target, known)
   }
-  for (const [key, value] of Object.entries(attributes)) {
+  for (const [key, value] of entries) {
     known.set(key, value)
   }
 }
 
+/**
+ * Record an exception event with scrubbed text. The API does this itself because an application can use
+ * it with a tracer provider that has no export pass.
+ *
+ * @param record Receives the scrubbed text, or `undefined` when the original can be recorded as it is.
+ */
+export function recordScrubbedException(
+  span: unknown,
+  text: ExceptionText,
+  notes: ScrubbedNote[],
+  record: (scrubbed: ExceptionText | undefined) => void
+): void {
+  const events = () => (span as Partial<ReadableSpan>).events
+  const previous = events()?.at(-1)
+  const attributes: Record<string, unknown> = {
+    ...(text.message === undefined ? {} : { [ATTR_EXCEPTION_MESSAGE]: text.message }),
+    ...(text.stack === undefined ? {} : { [ATTR_EXCEPTION_STACKTRACE]: text.stack }),
+  }
+  scrubAttributes(attributes, ['otel_events', events()?.length ?? 0, 'attributes'], notes, {})
+  const scrubbed: ExceptionText = {}
+  if (text.message !== undefined) {
+    scrubbed.message = exceptionTextOf(attributes[ATTR_EXCEPTION_MESSAGE])
+  }
+  if (text.stack !== undefined) {
+    scrubbed.stack = exceptionTextOf(attributes[ATTR_EXCEPTION_STACKTRACE])
+  }
+  record(scrubbed.message === text.message && scrubbed.stack === text.stack ? undefined : scrubbed)
+  // An ended span and an event limit both drop the event.
+  const event = events()?.at(-1)
+  if (event?.attributes !== undefined && event !== previous) {
+    recordKnownValues(event.attributes, Object.entries(event.attributes))
+  }
+}
+
+// Text is already limited, except under a key that the application declared as safe.
+function exceptionTextOf(scrubbed: unknown): string {
+  return typeof scrubbed === 'string' ? scrubbed : truncateString(scrubbedText(scrubbed), MAX_EXCEPTION_TEXT_LENGTH)
+}
+
+export interface ExceptionText {
+  message?: string
+  stack?: string
+}
+
+/** Set an error status with a scrubbed message. */
+export function setScrubbedErrorStatus(span: Span, message: string, notes: ScrubbedNote[]): void {
+  span.setStatus({ code: SpanStatusCode.ERROR, message: scrubStatusMessage(message, notes) })
+  const status = (span as Partial<ReadableSpan>).status
+  if (status?.message !== undefined) {
+    recordKnownValues(status, [[STATUS_MESSAGE_KEY, status.message]])
+  }
+}
+
+/** Add the notes of values that are not span attributes to the span, after the notes of its attributes. */
+export function recordScrubbedNotes(span: Span, notes: ScrubbedNote[]): void {
+  if (notes.length > 0) {
+    const attributes = (span as Partial<ReadableSpan>).attributes
+    span.setAttribute(ATTRIBUTES_SCRUBBED_KEY, mergeScrubbedNotes(attributes?.[ATTRIBUTES_SCRUBBED_KEY], notes))
+  }
+}
+
+function scrubStatusMessage(message: string, notes: ScrubbedNote[]): string {
+  const scrubbed = scrubExceptionText(message, 'message', (text) => scrubOrFail(['otel_status_message'], text, notes))
+  return truncateString(scrubbedText(scrubbed), MAX_EXCEPTION_TEXT_LENGTH)
+}
+
 /** Call before starting a span with `attributes` the logfire API already scrubbed, then record them on the span. */
 export function beginScrubbedSpan(attributes: Readonly<Record<string, unknown>>): void {
-  attributesInCreation = attributes
+  creation = { attributes, entries: Object.entries(attributes) }
 }
 
 /** For processors that copy a span in `onStart`: record the attributes the API scrubbed for it. */
 export function recordScrubbedAttributesOnStart(span: Pick<ReadableSpan, 'attributes'>): void {
-  const created = attributesInCreation
+  const created = creation
   // A start that threw never recorded its attributes, so a later span only inherits them when they
   // are its own.
-  if (created === undefined || !Object.entries(created).every(([key, value]) => sameAttributeValue(span.attributes[key], value))) {
+  if (created === undefined || !created.entries.every(([key, value]) => sameAttributeValue(span.attributes[key], value))) {
     return
   }
-  recordScrubbedAttributes(span, created)
+  recordKnownValues(span.attributes, created.entries)
 }
 
 /** Carry the scrubbed-value record over to a copy of a span's attribute record. */
@@ -102,7 +184,7 @@ export function scrubSpanForExport(span: ReadableSpan, options: ExportScrubbingO
   scrubAttributes(span.attributes, ['attributes'], notes, options, known)
   span.events.forEach((event, index) => {
     if (event.attributes !== undefined) {
-      scrubAttributes(event.attributes, ['otel_events', index, 'attributes'], notes, {})
+      scrubAttributes(event.attributes, ['otel_events', index, 'attributes'], notes, {}, scrubbedAtCreation.get(event.attributes))
     }
   })
   span.links.forEach((link, index) => {
@@ -112,10 +194,14 @@ export function scrubSpanForExport(span: ReadableSpan, options: ExportScrubbingO
   })
   // An error status repeats the exception message, so it is scrubbed like the message attribute.
   const statusMessage = span.status.message
-  if (statusMessage !== undefined && statusMessage !== '') {
-    const scrubbed = scrubOrFail(['otel_status_message'], statusMessage, notes)
+  if (
+    statusMessage !== undefined &&
+    statusMessage !== '' &&
+    scrubbedAtCreation.get(span.status)?.get(STATUS_MESSAGE_KEY) !== statusMessage
+  ) {
+    const scrubbed = scrubStatusMessage(statusMessage, notes)
     if (scrubbed !== statusMessage) {
-      span.status.message = String(scrubbed)
+      span.status.message = scrubbed
     }
   }
   if (notes.length > 0) {
@@ -128,16 +214,19 @@ export function scrubSpanForExport(span: ReadableSpan, options: ExportScrubbingO
  * exporter. `span` itself is left for the export pass to scrub.
  */
 export function scrubbedSpanCopy(span: ReadableSpan, options: ExportScrubbingOptions = {}): ReadableSpan {
-  const attributes = { ...span.attributes }
-  copyScrubbedAttributes(span.attributes, attributes)
+  const copyRecord = <T extends object>(record: T): T => {
+    const copied = { ...record }
+    copyScrubbedAttributes(record, copied)
+    return copied
+  }
   // Inheriting from the span keeps its methods and getters, such as `spanContext()` and `duration`.
   const copy = Object.create(span, {
-    attributes: { enumerable: true, value: attributes },
+    attributes: { enumerable: true, value: copyRecord(span.attributes) },
     events: {
       enumerable: true,
-      value: span.events.map((event) => ({ ...event, ...(event.attributes ? { attributes: { ...event.attributes } } : {}) })),
+      value: span.events.map((event) => ({ ...event, ...(event.attributes ? { attributes: copyRecord(event.attributes) } : {}) })),
     },
-    status: { enumerable: true, value: { ...span.status } },
+    status: { enumerable: true, value: copyRecord(span.status) },
     links: {
       enumerable: true,
       value: span.links.map((link) => ({ ...link, ...(link.attributes ? { attributes: { ...link.attributes } } : {}) })),
@@ -176,7 +265,9 @@ function scrubAttributes(
   options: ExportScrubbingOptions,
   alreadyScrubbed?: ReadonlyMap<string, unknown>
 ): void {
+  const isKeyValueStore = usesKeyValueStore(attributes)
   for (const [key, value] of Object.entries(attributes)) {
+    const isCommand = isKeyValueStore && isDatabaseTextKey(key)
     // The scrubber leaves numbers and booleans alone.
     if (
       value === null ||
@@ -186,14 +277,27 @@ function scrubAttributes(
       key === ATTRIBUTES_SCRUBBED_KEY ||
       options.isSafeKey?.(key) === true ||
       logfireApiConfig.scrubber.isSafeAttributeKey?.(key) === true ||
-      (alreadyScrubbed?.has(key) === true && sameAttributeValue(value, alreadyScrubbed.get(key)))
+      (alreadyScrubbed?.has(key) === true &&
+        sameAttributeValue(value, alreadyScrubbed.get(key)) &&
+        // The system can be set after the command, which then looked like SQL when it was scrubbed.
+        !(isCommand && !hasDatabaseSystem(alreadyScrubbed)))
     ) {
       continue
     }
     const prefix = options.namespacePrefixes?.find((candidate) => key.length > candidate.length && key.startsWith(candidate))
     const [scrubPath, scrubKey] = prefix === undefined ? [path, key] : [[...path, prefix.slice(0, -1)], key.slice(prefix.length)]
-    const scrubbed = scrubOrFail(scrubPath, Object.fromEntries([[scrubKey, value]]), notes) as Record<string, unknown> | string
-    const next = typeof scrubbed === 'string' ? scrubbed : scrubbed[scrubKey]
+    const scrub = (input: unknown): unknown => {
+      const scrubbed = scrubOrFail(
+        scrubPath,
+        isCommand ? { 'db.system': 'redis', [key]: input } : Object.fromEntries([[scrubKey, input]]),
+        notes
+      ) as Record<string, unknown> | string
+      return typeof scrubbed === 'string' ? scrubbed : scrubbed[scrubKey]
+    }
+    const next =
+      typeof value === 'string' && EXCEPTION_TEXT_KEYS.has(key)
+        ? scrubExceptionText(value, key === ATTR_EXCEPTION_STACKTRACE ? 'stack' : 'message', scrub)
+        : scrub(value)
     if (!sameAttributeValue(value, next)) {
       setOwn(attributes, key, next)
     }
@@ -222,15 +326,15 @@ function sameAttributeValue(a: unknown, b: unknown): boolean {
 
 export function mergeScrubbedNotes(existing: unknown, notes: ScrubbedNote[]): string {
   let previous: unknown[] = []
-  if (typeof existing === 'string') {
+  if (typeof existing === 'string' && existing.length <= MAX_EXISTING_NOTES_LENGTH) {
     try {
-      const parsed = JSON.parse(existing) as unknown
-      if (Array.isArray(parsed)) {
-        previous = parsed
-      }
+      previous = [...validScrubbedNotes(JSON.parse(existing))]
     } catch {
       // An unparseable note list is replaced rather than exported alongside the new notes.
     }
   }
-  return JSON.stringify([...previous, ...notes])
+  const merged: ScrubbedNote[] = []
+  addScrubbedNotes(merged, previous as ScrubbedNote[])
+  addScrubbedNotes(merged, notes)
+  return JSON.stringify(merged)
 }

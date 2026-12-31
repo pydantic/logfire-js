@@ -1,3 +1,5 @@
+import { isErrorObject } from '../isErrorObject'
+import { getSafeErrorMessage, getSafeErrorStack, stringifyThrownValue } from '../spanException'
 import type { EvaluationReason, EvaluationResultJson, EvaluatorFailureRecord, EvaluatorOutput, EvaluatorSpec } from './types'
 
 export function evaluationResultsFromOutput(
@@ -72,21 +74,37 @@ export function buildEvaluationResultJson(
   return out
 }
 
+/** What a failure record says about an error. Reading it must not fail, or the failure itself would be lost. */
+export function describeError(err: unknown): Pick<EvaluatorFailureRecord, 'error_message' | 'error_stacktrace' | 'error_type'> {
+  if (!isErrorObject(err)) {
+    return { error_message: stringifyThrownValue(err), error_type: 'Error' }
+  }
+  const stack = getSafeErrorStack(err)
+  return {
+    error_message: getSafeErrorMessage(err),
+    error_type: getErrorType(err),
+    ...(stack === undefined ? {} : { error_stacktrace: stack }),
+  }
+}
+
+function getErrorType(err: Error): string {
+  try {
+    return err.constructor.name
+  } catch {
+    return 'Error'
+  }
+}
+
 export function buildEvaluatorFailureRecord(
   err: unknown,
   name: string,
   source: EvaluatorSpec,
   evaluatorVersion?: string
 ): EvaluatorFailureRecord {
-  const isErr = err instanceof Error
   const out: EvaluatorFailureRecord = {
-    error_message: isErr ? err.message : String(err),
-    error_type: isErr ? err.constructor.name : 'Error',
+    ...describeError(err),
     name,
     source,
-  }
-  if (isErr && err.stack !== undefined) {
-    out.error_stacktrace = err.stack
   }
   if (evaluatorVersion !== undefined) {
     out.evaluator_version = evaluatorVersion

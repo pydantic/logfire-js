@@ -334,3 +334,38 @@ src/script:myFunction
 src/script:otherFunction`)
   })
 })
+
+describe('text in a stack', () => {
+  const withStack = (message: string, stack: string) => Object.assign(new Error(message), { stack })
+
+  test('leaves out message lines that resemble frames', () => {
+    const lines = ['failed', 'user@example.com abc 2026-01-01T10:11:12', 'at noon abc'].join('\n')
+    const stack = `Error: ${lines}\n    at save (/app/save.js:1:2)`
+
+    expect(canonicalizeError(withStack(lines, stack))).toBe('Error\n----\n/app/save:save')
+    // The message changed after the stack was captured.
+    expect(canonicalizeError(withStack('other', stack))).toBe('Error\n----\n/app/save:save')
+  })
+
+  test('keeps frames whose function has any text as its name', () => {
+    const v8 = 'Error: x\n    at login user (file:///app/auth.js:2:32)'
+    expect(canonicalizeError(withStack('changed', v8))).toBe(canonicalizeError(withStack('x', v8)))
+    expect(canonicalizeError(withStack('x', v8))).toBe('Error\n----\n/app/auth:login user')
+    expect(canonicalizeError(withStack('x', 'GET /users@https://h/app.js:1:2'))).toBe('Error\n----\nhttps://h/app:GET /users')
+  })
+
+  test('leaves out the query and the fragment of a page URL', () => {
+    const stack = 'Error: x\n    at a (https://h/p?code=/src/abc:1:2)\n    at b (https://h/app.js?v=1:1:2)\n    at c (https://h/p#abc:1:2)'
+    expect(canonicalizeError(withStack('x', stack))).toBe('Error\n----\nhttps://h/p:a\nhttps://h/app.js:b\nhttps://h/p:c')
+  })
+
+  test('stops after ten causes and fifty errors', () => {
+    let error = new Error('innermost')
+    for (let level = 0; level < 30; level++) {
+      error = new Error('outer', { cause: error })
+    }
+    expect(canonicalizeError(error).split('----CAUSE----')).toHaveLength(11)
+    const members = canonicalizeError(new AggregateError(Array.from({ length: 200 }, () => new Error('x'))))
+    expect(members.split('\n----\n').length).toBeLessThanOrEqual(101)
+  })
+})

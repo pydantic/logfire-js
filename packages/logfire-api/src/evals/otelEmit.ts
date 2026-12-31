@@ -27,7 +27,7 @@ import {
   GEN_AI_SCORE_LABEL,
   GEN_AI_SCORE_VALUE,
 } from './constants'
-import { scrubByKey } from './scrubbing'
+import { limitErrorText, scrubByKey } from './scrubbing'
 
 function getLogger(): Logger {
   return LogsAPI.getLogger(EVALS_OTEL_SCOPE)
@@ -77,7 +77,7 @@ export function emitEvaluationResult(result: EvaluationResultJson, opts: EmitOpt
 
 export function emitEvaluatorFailure(failure: EvaluatorFailureRecord, opts: EmitOptions): void {
   const errorType = failure.error_type || 'pydantic_evals.EvaluatorFailure'
-  const errorMessage = failure.error_message || ''
+  const errorMessage = limitErrorText(GEN_AI_EXPLANATION, ['attributes', GEN_AI_EXPLANATION], failure.error_message)
   const attrs: Record<string, unknown> = {
     [ERROR_TYPE]: errorType,
     [GEN_AI_EVAL_NAME]: failure.name,
@@ -94,7 +94,9 @@ export function emitEvaluatorFailure(failure: EvaluatorFailureRecord, opts: Emit
   }
   applyBaggage(attrs, opts.baggageAttrs)
 
-  const body = errorMessage === '' ? `evaluation: ${failure.name} failed` : `evaluation: ${failure.name} failed: ${errorMessage}`
+  // A safe key exempts the attribute only.
+  const bodyMessage = limitErrorText('log_body', ['log_body'], failure.error_message)
+  const body = bodyMessage === '' ? `evaluation: ${failure.name} failed` : `evaluation: ${failure.name} failed: ${bodyMessage}`
   emit(body, attrs, opts.parentSpanRef, SeverityNumber.WARN)
 }
 

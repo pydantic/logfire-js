@@ -5,11 +5,15 @@
  * moved away from the key that names it, has to be checked here, before that context is gone.
  */
 
-import type { ScrubbedNote } from '../AttributeScrubber'
+import type { JsonPath, ScrubbedNote } from '../AttributeScrubber'
+import { MAX_EXCEPTION_TEXT_LENGTH, scrubExceptionText } from '../exceptionText'
 import { scrubOrFail } from '../exportScrubbing'
 import { logfireApiConfig } from '../logfireApiConfig'
 import { getOwn } from '../ownRecord'
+import { scrubbedText } from '../scrubbedNotes'
 import { attributeJsonReplacer } from '../serializeAttributes'
+import { truncateString } from '../truncateString'
+import type { EvaluatorFailureRecord } from './types'
 
 function isSafeAttribute(key: string): boolean {
   return logfireApiConfig.scrubber.isSafeAttributeKey?.(key) === true
@@ -118,8 +122,28 @@ export function valueText(v: unknown): string {
   }
   try {
     const serialized: unknown = JSON.stringify(v, attributeJsonReplacer)
-    return typeof serialized === 'string' ? serialized : String(v)
+    return typeof serialized === 'string' ? serialized : scrubbedText(v)
   } catch {
-    return String(v)
+    return scrubbedText(v)
   }
+}
+
+/** Cut failure text for export. Scrubbing comes first, because the part that is left out can hold the sensitive word. */
+export function limitErrorText(attribute: string, path: JsonPath, text: string, isStack = false): string {
+  if (text.length <= MAX_EXCEPTION_TEXT_LENGTH) {
+    return text
+  }
+  const scrub = (part: string) => (isSafeAttribute(attribute) ? part : scrubOrFail(path, part, []))
+  return truncateString(valueText(scrubExceptionText(text, isStack ? 'causeStack' : 'message', scrub)), MAX_EXCEPTION_TEXT_LENGTH)
+}
+
+export function limitFailureTexts(attribute: string, failures: readonly EvaluatorFailureRecord[]): EvaluatorFailureRecord[] {
+  return failures.map((failure, index) => {
+    const limit = (key: string, text: string, isStack = false) => limitErrorText(attribute, [attribute, index, key], text, isStack)
+    return {
+      ...failure,
+      error_message: limit('error_message', failure.error_message),
+      ...(failure.error_stacktrace === undefined ? {} : { error_stacktrace: limit('error_stacktrace', failure.error_stacktrace, true) }),
+    }
+  })
 }

@@ -18,6 +18,7 @@ import type { Evaluator } from './Evaluator'
 import type { EvaluationResultJson, EvaluatorContext, EvaluatorFailureRecord, EvaluatorOutput } from './types'
 
 import { ATTR_EVALUATOR_NAME, SPAN_MSG_TEMPLATE_EVALUATOR, SPAN_NAME_EVALUATOR_LITERAL } from './constants'
+import { extractParameters, nameArguments } from '../functionParameters'
 import { attributeJsonReplacer } from '../serializeAttributes'
 import { getCurrentTaskRun } from './currentTaskRun'
 import { buildEvaluatorFailureRecord, evaluationResultsFromOutput } from './evaluatorResults'
@@ -244,7 +245,7 @@ export function withOnlineEvaluation<F extends (...args: never[]) => Promise<unk
   const target = opts.target ?? (fn.name === '' ? 'task' : fn.name)
   const msgTemplate = opts.msgTemplate ?? `Calling ${target}`
   const spanName = opts.spanName ?? msgTemplate
-  const contextArgNames = getContextArgNames(fn as unknown as (...args: unknown[]) => unknown, opts.extractArgs)
+  const callable = fn as unknown as (...args: unknown[]) => unknown
 
   const onlineEvaluators = opts.evaluators.map((e) => (e instanceof OnlineEvaluator ? e : new OnlineEvaluator({ evaluator: e })))
 
@@ -271,13 +272,7 @@ export function withOnlineEvaluation<F extends (...args: never[]) => Promise<unk
 
     const callAttrs: Record<string, unknown> = { target }
     if (opts.extractArgs !== undefined && opts.extractArgs !== false) {
-      const argNames: readonly string[] = Array.isArray(opts.extractArgs)
-        ? opts.extractArgs
-        : extractParamNames(fn as unknown as (...args: unknown[]) => unknown)
-      for (let i = 0; i < args.length; i++) {
-        const argName: string = argNames[i] ?? `arg${i.toString()}`
-        callAttrs[argName] = args[i]
-      }
+      Object.assign(callAttrs, nameArguments(callable, args, opts.extractArgs))
     }
 
     let output: unknown
@@ -331,7 +326,7 @@ export function withOnlineEvaluation<F extends (...args: never[]) => Promise<unk
       callSpanRef,
       cfg,
       durationSec,
-      inputNames: contextArgNames,
+      fn: callable,
       loggerProvider,
       metrics,
       output,
@@ -349,6 +344,8 @@ export function withOnlineEvaluation<F extends (...args: never[]) => Promise<unk
 
     return output
   }
+  // Libraries choose how to call a function by its number of parameters.
+  Object.defineProperty(wrapped, 'length', { configurable: true, value: fn.length })
   return wrapped as unknown as F
 }
 
@@ -395,7 +392,7 @@ interface DispatchArgs {
   callSpanRef: SpanReference
   cfg: OnlineEvalConfig
   durationSec: number
-  inputNames: null | readonly string[]
+  fn: (...args: unknown[]) => unknown
   /** The provider registered when the call started. */
   loggerProvider: LoggerProvider
   metrics: Record<string, number>
@@ -410,7 +407,7 @@ async function dispatchEvaluators(args: DispatchArgs): Promise<void> {
   let ctx: EvaluatorContext = {
     attributes: {},
     duration: args.durationSec,
-    inputs: buildEvaluatorInputs(args.args, args.inputNames),
+    inputs: buildEvaluatorInputs(args.fn, args.args, args.userOptions.extractArgs),
     metrics: args.metrics,
     output: args.output,
     spanTree: args.spanTree,
@@ -593,21 +590,22 @@ function runWithParentSpanContext<R>(parentSpanRef: null | SpanReference, fn: ()
   return ContextAPI.with(parentContext, fn)
 }
 
-function getContextArgNames(fn: (...args: unknown[]) => unknown, extractArgs: WithOnlineOptions['extractArgs']): null | readonly string[] {
-  if (extractArgs === false) {
-    return null
-  }
-  const names = Array.isArray(extractArgs) ? extractArgs : extractParamNames(fn)
-  return names.length === 0 ? null : names
-}
-
-function buildEvaluatorInputs(args: readonly unknown[], argNames: null | readonly string[]): unknown {
-  if (argNames === null) {
+function buildEvaluatorInputs(
+  fn: (...args: unknown[]) => unknown,
+  args: readonly unknown[],
+  extractArgs: WithOnlineOptions['extractArgs'] = true
+): unknown {
+  const parameters = extractArgs === false ? undefined : extractArgs === true ? extractParameters(fn) : extractArgs
+  if (extractArgs === false || parameters === undefined || parameters.length === 0) {
     return args.length === 1 ? args[0] : [...args]
   }
-  const inputs: Record<string, unknown> = {}
-  for (let i = 0; i < args.length; i++) {
-    inputs[argNames[i] ?? `arg${i.toString()}`] = args[i]
+  const inputs = nameArguments(fn, args, extractArgs)
+  const last = parameters.at(-1)
+  if (typeof last !== 'object' || !last.isRest) {
+    // The span leaves out arguments that nothing names. Evaluators run in the application and need all of them.
+    for (let i = parameters.length; i < args.length; i++) {
+      inputs[`arg${i.toString()}`] = args[i]
+    }
   }
   return inputs
 }
@@ -619,10 +617,10 @@ function encodeReturnAttribute(output: unknown): boolean | number | string {
   if (output === undefined || typeof output === 'function' || typeof output === 'symbol') {
     return String(output)
   }
-  if (output instanceof Error) {
-    return `${output.name}: ${output.message}`
-  }
   try {
+    if (output instanceof Error) {
+      return `${output.name}: ${output.message}`
+    }
     // The replacer the attribute seam applies: without it one BigInt field took the entire
     // return value to '[unserializable]'. This write goes through `span.setAttribute` directly,
     // so `serializeAttributes` never sees it.
@@ -631,22 +629,4 @@ function encodeReturnAttribute(output: unknown): boolean | number | string {
   } catch {
     return '[unserializable]'
   }
-}
-
-function extractParamNames(fn: (...args: unknown[]) => unknown): string[] {
-  const src = fn.toString()
-  // Crude — handles `function name(a, b)`, `(a, b) => ...`, and `async (a, b) => ...`.
-  const match = /^(?:async\s+)?(?:function[^(]*)?\(([^)]*)\)/u.exec(src)
-  if (match === null) {
-    return []
-  }
-  const inside = match[1]?.trim() ?? ''
-  if (inside === '') {
-    return []
-  }
-  return inside.split(',').map((p) => {
-    const trimmed = p.trim()
-    // strip default values, type annotations, destructuring renames
-    return trimmed.replace(/[=:].*$/u, '').trim()
-  })
 }

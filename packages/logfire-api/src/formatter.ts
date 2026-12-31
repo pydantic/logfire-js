@@ -1,5 +1,11 @@
-import type { BaseScrubber, ScrubbedNote } from './AttributeScrubber'
+import type { BaseScrubber, MemberName, ScrubbedNote } from './AttributeScrubber'
+import { findSensitiveName, isDatabaseTextKey, isNameOfValue, namesOfMember, usesKeyValueStore } from './AttributeScrubber'
 import { ATTRIBUTES_SCRUBBED_KEY, MESSAGE_FORMATTED_VALUE_LENGTH_LIMIT } from './constants'
+import { compactSparseArray } from './ownRecord'
+import { scrubbedText } from './scrubbedNotes'
+import { truncateString } from './truncateString'
+
+export { ceilCodePointBoundary, floorCodePointBoundary, truncateString } from './truncateString'
 
 // TypeScript equivalent of Python's TypedDict
 interface LiteralChunk {
@@ -11,6 +17,50 @@ interface ArgChunk {
   spec?: string
   type: 'arg'
   value: string
+}
+
+const MAX_ARRAY_STRING_DEPTH = 20
+const MAX_ARRAYS_PER_LEVEL = 100_000
+
+function isArrayNestedDeeperThan(items: readonly unknown[], depth: number): boolean {
+  let level: unknown[][] = [items as unknown[]]
+  for (let current = 0; current <= depth; current++) {
+    level = level.flatMap((entries) => entries.filter((item) => Array.isArray(item)))
+    if (level.length === 0) {
+      return false
+    }
+    // The same array can be a member many times, which multiplies at every level.
+    if (level.length > MAX_ARRAYS_PER_LEVEL) {
+      return true
+    }
+  }
+  return true
+}
+
+/** The names that other members give to the value of a field, at every level that the field walks through. */
+function namesOfField(fieldName: string, record: Record<string, unknown>): MemberName[] {
+  if (Object.hasOwn(record, fieldName)) {
+    return namesOfMember(record, fieldName)
+  }
+  const names: MemberName[] = []
+  let container: unknown = record
+  for (const key of fieldName.split('.')) {
+    if (typeof container !== 'object' || container === null) {
+      break
+    }
+    names.push(...namesOfMember(container as Record<string, unknown>, key))
+    container = (container as Record<string, unknown>)[key]
+  }
+  return names
+}
+
+/** `String()` joins a nested array once per level, so arrays below a fixed depth are not printed. */
+export function stringifyValue(value: unknown): string {
+  if (!Array.isArray(value)) {
+    return String(value)
+  }
+  const items = compactSparseArray(value)
+  return !Array.isArray(items) || isArrayNestedDeeperThan(items, MAX_ARRAY_STRING_DEPTH) ? '[array]' : String(items)
 }
 
 class KnownFormattingError extends Error {
@@ -39,7 +89,7 @@ class ChunksFormatter {
   formatField(value: unknown, formatSpec: string): string {
     // Very simplified version - TypeScript doesn't have Python's rich formatting system
     if (!formatSpec) {
-      return String(value)
+      return stringifyValue(value)
     }
 
     // Only a bare `.Nf` maps onto `toFixed`. Other specs that contain a dot (`.2%`, `.2e`, `.>8`) mean
@@ -54,7 +104,7 @@ class ChunksFormatter {
     }
 
     // Default to string conversion
-    return String(value)
+    return stringifyValue(value)
   }
 
   // Equivalent to Python's getField method
@@ -131,16 +181,43 @@ class ChunksFormatter {
     return result
   }
 
-  private cleanValue(fieldName: string, value: string, scrubber: BaseScrubber, isTopLevelKey: boolean): [string, ScrubbedNote[]] {
+  private cleanValue(
+    fieldName: string,
+    value: string,
+    rawValue: unknown,
+    scrubber: BaseScrubber,
+    record: Record<string, unknown>
+  ): [string, ScrubbedNote[]] {
+    const isTopLevelKey = Object.hasOwn(record, fieldName)
+    const isCommand = isDatabaseTextKey(fieldName) && usesKeyValueStore(record)
     // Scrub before truncating so the scrubber can see the full value. Application-declared safe keys
     // cover top-level attributes only, so a dotted field that walks into a nested value is scrubbed.
-    if (scrubber.SAFE_KEYS.includes(fieldName) || (isTopLevelKey && scrubber.isSafeAttributeKey?.(fieldName) === true)) {
+    if ((!isCommand && scrubber.SAFE_KEYS.includes(fieldName)) || (isTopLevelKey && scrubber.isSafeAttributeKey?.(fieldName) === true)) {
       return [truncateString(value, MESSAGE_FORMATTED_VALUE_LENGTH_LIMIT), []]
     }
 
-    const [cleanValue, scrubbed] = scrubber.scrubValue(['message', fieldName], value)
+    // The name of a field protects its value in the message as it does in the attributes, which keep
+    // numbers and booleans.
+    const isNamed = !isCommand && !['boolean', 'number', 'undefined'].includes(typeof rawValue) && rawValue !== null
+    if (isNamed) {
+      // Another member can name the value, as in `{ name: 'password', value }`.
+      const own: MemberName = { isTitle: false, name: fieldName, value: rawValue }
+      const others = namesOfField(fieldName, record)
+      const isSensitive = scrubber.isSensitiveName?.bind(scrubber)
+      // As in the attributes, a sensitive name redacts the whole value, before its text is scrubbed in part.
+      const names =
+        isSensitive === undefined ? [own, ...others.filter(isNameOfValue)] : [findSensitiveName([own, ...others], isSensitive) ?? own, own]
+      for (const { name } of new Set(names)) {
+        const [{ [name]: named }, notes] = scrubber.scrubValue<Record<string, unknown>>(['message'], { [name]: value })
+        if (named !== value || notes.length > 0) {
+          return [truncateString(scrubbedText(named), MESSAGE_FORMATTED_VALUE_LENGTH_LIMIT), notes]
+        }
+      }
+      return [truncateString(value, MESSAGE_FORMATTED_VALUE_LENGTH_LIMIT), []]
+    }
+    const [cleanValue, scrubbed] = scrubber.scrubValue<unknown>(['message', fieldName], value)
 
-    return [truncateString(cleanValue, MESSAGE_FORMATTED_VALUE_LENGTH_LIMIT), scrubbed]
+    return [truncateString(scrubbedText(cleanValue), MESSAGE_FORMATTED_VALUE_LENGTH_LIMIT), scrubbed]
   }
 
   private vformatChunks(
@@ -201,12 +278,7 @@ class ChunksFormatter {
         }
 
         // Clean and scrub the value
-        const [cleanValue, valueScrubbed] = this.cleanValue(
-          actualFieldName,
-          formattedValue,
-          scrubber,
-          Object.hasOwn(record, actualFieldName)
-        )
+        const [cleanValue, valueScrubbed] = this.cleanValue(actualFieldName, formattedValue, obj, scrubber, record)
         scrubbed.push(...valueScrubbed)
 
         const argChunk: ArgChunk = { type: 'arg', value: cleanValue }
@@ -260,40 +332,4 @@ export function logfireFormatWithExtras(
       newTemplate: formatString,
     }
   }
-}
-
-/**
- * Truncates a string that exceeds `maxLength`, keeping both ends around a middle ellipsis the
- * way Python's `truncate_string` does. The tail is usually what tells two long values apart — a
- * URL's asset hash, an ID at the end of a path — so cutting only the head turned distinguishable
- * values into identical ones. Both cuts respect surrogate pairs.
- */
-export function truncateString(str: string, maxLength: number): string {
-  if (str.length <= maxLength) {
-    return str
-  }
-
-  const half = Math.floor((maxLength - 3) / 2)
-  return `${str.slice(0, floorCodePointBoundary(str, half))}...${str.slice(ceilCodePointBoundary(str, str.length - half))}`
-}
-
-/**
- * Largest index at or below `index` that does not fall between the halves of a
- * surrogate pair. Slicing counts UTF-16 code units, so an unadjusted cut can keep
- * only the high half of an astral character, and a lone surrogate has no UTF-8
- * encoding once the value is serialized. Use for `str.slice(0, index)`.
- */
-export function floorCodePointBoundary(str: string, index: number): number {
-  const code = str.charCodeAt(index - 1)
-  return code >= 0xd800 && code <= 0xdbff ? index - 1 : index
-}
-
-/**
- * Smallest index at or above `index` that does not fall between the halves of a
- * surrogate pair. The mirror of `floorCodePointBoundary`, for `str.slice(index)`,
- * whose start can land on the low half of a pair.
- */
-export function ceilCodePointBoundary(str: string, index: number): number {
-  const code = str.charCodeAt(index)
-  return code >= 0xdc00 && code <= 0xdfff ? index + 1 : index
 }

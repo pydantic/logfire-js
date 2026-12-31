@@ -1,0 +1,110 @@
+export type InstrumentableFunction = (...args: never[]) => unknown
+
+const MAX_PARAMETER_TOKEN_LENGTH = 10_000
+
+export interface DeclaredParameter {
+  isRest: boolean
+  /** Missing for a destructured parameter. */
+  name: string | undefined
+}
+
+/**
+ * The parameters in the source of a function, or `undefined` when they cannot be read reliably. A name that
+ * is off by one position would record a value without the protection of its own name, so the list ends at a
+ * parameter whose default value cannot be read.
+ */
+export function extractParameters(fn: InstrumentableFunction): DeclaredParameter[] | undefined {
+  const source = fn.toString()
+  const parameters: string[] = []
+  let text = ''
+  let depth = 0
+  const readable = () => (depth === 0 ? undefined : [...parameters, text].map(parseParameter))
+  for (let index = 0; index < source.length; index++) {
+    const character = source.charAt(index)
+    if (character === '/') {
+      const comment = /^(?:\/\*[\s\S]*?\*\/|\/\/.*)/u.exec(source.slice(index, index + MAX_PARAMETER_TOKEN_LENGTH))?.[0]
+      if (comment !== undefined) {
+        index += comment.length - 1
+        text += ' '
+      } else if (isDivision(text)) {
+        text += character
+      } else {
+        // A regular expression can contain any delimiter.
+        return readable()
+      }
+    } else if (['"', "'", '`'].includes(character)) {
+      const literal = /^(["'`])(?:\\[\s\S]|(?!\1)[^\\])*\1/u.exec(source.slice(index, index + MAX_PARAMETER_TOKEN_LENGTH))?.[0]
+      if (literal === undefined || (character === '`' && literal.includes('${'))) {
+        return readable()
+      }
+      index += literal.length - 1
+      text += '""'
+    } else if (depth === 0) {
+      if (character === '=') {
+        const name = /^(?:async\s+)?([\p{ID_Start}$_][\p{ID_Continue}$]*)\s*$/u.exec(text)?.[1]
+        return name === undefined ? undefined : [{ isRest: false, name }]
+      }
+      if (character === '(') {
+        if (!/^(?:async\b\s*)?(?:function\b[^"[]*|\*?\s*[\p{ID_Continue}$#]*\s*)?$/u.test(text)) {
+          return undefined
+        }
+        depth = 1
+        text = ''
+      } else {
+        text += character
+      }
+    } else if (character === ')' && depth === 1) {
+      return [...parameters, text]
+        .map((parameter) => parameter.trim())
+        .filter((parameter) => parameter !== '')
+        .map(parseParameter)
+    } else if (character === ',' && depth === 1) {
+      parameters.push(text)
+      text = ''
+    } else {
+      depth += '([{'.includes(character) ? 1 : ')]}'.includes(character) ? -1 : 0
+      text += character
+    }
+  }
+  return undefined
+}
+
+function parseParameter(parameter: string): DeclaredParameter {
+  const match = /^(\.\.\.)?\s*([\p{ID_Start}$_][\p{ID_Continue}$]*)?/u.exec(parameter.trim())
+  return { isRest: match?.[1] !== undefined, name: match?.[2] }
+}
+
+const OPERATOR_WORD_PATTERN =
+  /(?<![\p{ID_Continue}$])(?:await|case|delete|do|else|extends|in|instanceof|new|of|return|throw|typeof|void|yield)$/u
+
+/** Whether a slash after `text` divides. After an operator it starts a regular expression. */
+function isDivision(text: string): boolean {
+  const before = text.slice(-MAX_PARAMETER_TOKEN_LENGTH).trimEnd()
+  if (before.endsWith(')')) {
+    // In the body of a function, a statement such as `if (a) /b/.test(c)` can come before a regular expression.
+    return !text.includes('{')
+  }
+  return /[\p{ID_Continue}$\]]$/u.test(before) && !OPERATOR_WORD_PATTERN.test(before)
+}
+
+/**
+ * The arguments of a call by name: the listed names, or with `true` the declared parameters. Scrubbing goes by
+ * names, so an argument that nothing names is left out.
+ */
+export function nameArguments(
+  fn: InstrumentableFunction,
+  args: readonly unknown[],
+  extractArgs: true | readonly string[]
+): Record<string, unknown> {
+  const named: Record<string, unknown> = {}
+  if (extractArgs !== true) {
+    for (const [index, name] of extractArgs.slice(0, args.length).entries()) {
+      named[name] = args[index]
+    }
+    return named
+  }
+  for (const [index, { isRest, name }] of (extractParameters(fn) ?? []).slice(0, args.length).entries()) {
+    named[name ?? `arg${index.toString()}`] = isRest ? args.slice(index) : args[index]
+  }
+  return named
+}
