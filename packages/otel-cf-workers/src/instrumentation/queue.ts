@@ -53,7 +53,11 @@ const addEvent = (name: string, msg?: Message) => {
     attrs['queue.message_id'] = msg.id
     attrs['queue.message_timestamp'] = msg.timestamp.toISOString()
   }
-  trace.getActiveSpan()?.addEvent(name, attrs)
+  const span = trace.getActiveSpan()
+  // A handler may acknowledge a message after it has returned, when its span has ended.
+  if (span?.isRecording() === true) {
+    span.addEvent(name, attrs)
+  }
 }
 
 const proxyQueueMessage = <Q>(msg: Message<Q>, count: MessageStatusCount): Message<Q> => {

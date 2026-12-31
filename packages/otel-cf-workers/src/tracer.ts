@@ -12,25 +12,19 @@ import type { ResolvedTraceConfig } from './types.js'
 let withNextSpanAttributes: Attributes
 let warnedMissingConfig = false
 
-function callProcessors(spanProcessors: SpanProcessor[], call: (processor: SpanProcessor) => void): void {
-  for (const processor of spanProcessors) {
-    try {
-      call(processor)
-    } catch (error) {
-      reportFailure('a span processor failed', error)
-    }
-  }
-}
-
 /**
  * Exporting must not create spans: a traced export request would itself be exported, without end. The processors also
  * see the config that the span started with, because a span can end while the config of another request is active.
  */
-function endSpan(config: ResolvedTraceConfig, span: ReadableSpan): void {
+function callProcessors(config: ResolvedTraceConfig, call: (processor: SpanProcessor) => void): void {
   api_context.with(suppressTracing(setConfig(config)), () => {
-    callProcessors(config.spanProcessors, (processor) => {
-      processor.onEnd(span)
-    })
+    for (const processor of config.spanProcessors) {
+      try {
+        call(processor)
+      } catch (error) {
+        reportFailure('a span processor failed', error)
+      }
+    }
   })
 }
 
@@ -60,7 +54,7 @@ export class WorkerTracer implements Tracer {
       }
       return trace.wrapSpanContext(INVALID_SPAN_CONTEXT)
     }
-    const { spanProcessors, resource, scope, idGenerator } = config
+    const { resource, scope, idGenerator } = config
 
     if (options.root === true) {
       context = trace.deleteSpan(context)
@@ -88,7 +82,9 @@ export class WorkerTracer implements Tracer {
       attributes,
       name,
       onEnd: (span) => {
-        endSpan(config, span as unknown as ReadableSpan)
+        callProcessors(config, (processor) => {
+          processor.onEnd(span as unknown as ReadableSpan)
+        })
       },
       resource,
       scope,
@@ -98,7 +94,7 @@ export class WorkerTracer implements Tracer {
       ...(parentSpanId !== undefined ? { parentSpanId } : {}),
       ...(options.startTime !== undefined ? { startTime: options.startTime } : {}),
     })
-    callProcessors(spanProcessors, (processor) => {
+    callProcessors(config, (processor) => {
       processor.onStart(span, context)
     })
     return span

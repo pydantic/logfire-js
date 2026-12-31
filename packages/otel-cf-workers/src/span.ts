@@ -1,10 +1,12 @@
 import type { Attributes, AttributeValue, Exception, HrTime, Link, Span, SpanContext, SpanStatus, TimeInput } from '@opentelemetry/api'
-import { context, diag, SpanKind, SpanStatusCode } from '@opentelemetry/api'
+import { context, SpanKind, SpanStatusCode } from '@opentelemetry/api'
 import type { InstrumentationScope } from '@opentelemetry/core'
 import { hrTimeDuration, isAttributeValue, isTimeInput, isTracingSuppressed, sanitizeAttributes } from '@opentelemetry/core'
 import type { Resource } from '@opentelemetry/resources'
 import type { ReadableSpan, TimedEvent } from '@opentelemetry/sdk-trace-base'
 import { ATTR_EXCEPTION_MESSAGE, ATTR_EXCEPTION_STACKTRACE, ATTR_EXCEPTION_TYPE } from '@opentelemetry/semantic-conventions'
+
+import { getActiveConfig } from './config.js'
 
 type OnSpanEnd = (span: Span) => void
 
@@ -21,6 +23,8 @@ interface SpanInit {
   spanKind?: SpanKind
   startTime?: TimeInput
 }
+
+let warnedIgnoredChange = false
 
 function transformExceptionAttributes(exception: Exception): Attributes {
   const attributes: Attributes = {}
@@ -194,14 +198,20 @@ export class SpanImpl implements Span, ReadableSpan {
     }
   }
 
-  // The application cannot change a span that has ended, so that the export does not depend on when it starts.
-  // Span processors, samplers, post-processors and exporters still can. They run with tracing suppressed.
+  // Changes by the code of a request are ignored once a span has ended, so that the export does not depend on when it
+  // starts. Code that processes or exports spans may still change them. It runs with tracing suppressed, or outside
+  // any request, and dropping a change there could undo a redaction.
   private isWritable(): boolean {
-    const writable = !this._final || isTracingSuppressed(context.active())
-    if (!writable) {
-      diag.warn('A change to a span was ignored because the span has ended.')
+    if (!this._final || isTracingSuppressed(context.active()) || getActiveConfig() === undefined) {
+      return true
     }
-    return writable
+    if (!warnedIgnoredChange) {
+      warnedIgnoredChange = true
+      console.warn(
+        'Logfire: a change to a span was ignored because the span has ended. A span processor that the application flushes itself must run with tracing suppressed to change ended spans. Later changes are ignored without a warning.'
+      )
+    }
+    return false
   }
 
   isRecording(): boolean {

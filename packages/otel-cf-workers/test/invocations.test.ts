@@ -493,7 +493,37 @@ describe('span changes after end()', () => {
     ])
   })
 
+  it.each(['outside any request', 'in onStart'])(
+    'are kept when a span processor makes them in a loop that it started %s',
+    async (where) => {
+      const flush = deferred<undefined>()
+      const ended: ReadableSpan[] = []
+      let loop: Promise<unknown> | undefined
+      const startLoop = () => {
+        loop ??= flush.promise.then(() => edit(ended))
+      }
+      const processor: SpanProcessor = {
+        forceFlush: async () => Promise.resolve(),
+        onEnd: (span) => {
+          ended.push(span)
+        },
+        onStart: startLoop,
+        shutdown: async () => Promise.resolve(),
+      }
+      if (where === 'outside any request') {
+        startLoop()
+      }
+
+      await sendRequest(instrument({ fetch: ok }, { ...baseConfig, spanProcessors: [processor] }))
+      flush.resolve(undefined)
+      await loop
+
+      expect(ended.map((span) => [span.name, span.attributes['url.full']])).toEqual([['edited', 'edited']])
+    }
+  )
+
   it('do not reach the export, while changes that processors make in onEnd do', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const processor: SpanProcessor = {
       forceFlush: async () => Promise.resolve(),
       onEnd: (span) => {
@@ -524,6 +554,7 @@ describe('span changes after end()', () => {
 
     expect(network.uploadedSpans()[0]).toMatchObject({ attributes: { processed: true }, exceptions: [], name: 'work' })
     expect(network.uploadedSpans()[0]?.attributes).toEqual({ processed: true })
+    expect(warn.mock.calls.flat().filter((text) => String(text).includes('has ended'))).toHaveLength(1)
   })
 })
 
