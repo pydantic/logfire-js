@@ -81,3 +81,33 @@ it('matches only the requested URL after an excluded URL, with or without a quer
     { numRuns: 500 }
   )
 })
+
+it('recognizes adjacent URLs independently of their enclosing syntax', () => {
+  fc.assert(
+    fc.property(
+      fc.constantFrom('/public', 'https://public.test/a', 'data:text/plain,hello world'),
+      fc.constantFrom("','", '","', ',', '=', '(', ' '),
+      fc.constantFrom('/private?code=fixture', '//user:fixture@test.dev/path'),
+      (first, sep, url) => {
+        const prefix = first + sep
+        expect(
+          replaceUrlsInText(
+            prefix + url,
+            () => '[removed]',
+            false,
+            (candidate) => candidate === url
+          )
+        ).toBe(prefix + '[removed]')
+      }
+    ),
+    { numRuns: 500 }
+  )
+})
+
+it('preserves syntax and prose', () => {
+  fc.assert(
+    fc.property(fc.constantFrom('obj?.foo', 'x?: string', 'issue#123', 'a?b:c', 'obj?.data?.records[0]'), fc.boolean(), (expr, stack) => {
+      expect(replaceUrlsInText(expr, () => '[removed]', stack)).toBe(expr)
+    })
+  )
+})

@@ -1,6 +1,7 @@
-// Match only the start and path. Data URLs can contain spaces, so discard their payload through the end of the line.
-const URL_PATH =
-  /\bdata:[^\s,:]*,.*|(?:https?:\/\/|(^|[[\s("'@=:<`,])(?:[\w.+%~-]*\/|[\w.+%~-]+(?=[?#]\S)|(?=[?#][[\]\w.-]+=|#\/)))[^\s"<>`?#]*/iu
+// Recognize a start without consuming another candidate in the path. Bare
+// words need query syntax to distinguish them from JS expressions and prose.
+const URL_START =
+  /\bdata:[^\s,:]*,|https?:\/\/|(^|[[\s("'@=:<`,])(?:[\w.+%~-]*\/|[\w.+%~-]+(?=[?#][[\]\w.%+~-]+=|#\/)|[\w.-]+\.[\w-]+(?=[?#](?!\.))|(?=[?#][[\]\w.-]+=|#\/))/iu
 const EMBEDDED_URL_BOUNDARY = /(?=https?:\/\/)/iu
 const LOCATION_SUFFIX_PATTERN = /:\d+:\d+\)?$/u
 // Firefox and Safari put @ immediately before the frame URL. V8 starts the line with at.
@@ -29,24 +30,33 @@ function queryEnd(line: string, start: number, position: number): number {
       return i
     }
     if (depth === 0 && char === wrapper) {
-      // A comma can separate JSON strings or belong to an unquoted query value.
-      const next = line[i + 1] ?? ' '
-      let after = i + 1
-      while (/[)}\].!?:;]/u.test(line.charAt(after))) {
-        after++
-      }
-      if (after === line.length || /\s/u.test(line.charAt(after)) || (next === ',' && /["'\s]/u.test(line[i + 2] ?? ' '))) {
+      const next = line.charAt(i + 1)
+      // A quoted list may continue outside an apparent closing quote.
+      if (next === ',') {
+        let item = i + 2
+        while (/\s/u.test(line.charAt(item))) {
+          item++
+        }
+        if (line[item] === wrapper) {
+          const close = line.indexOf(wrapper, item + 1)
+          if (close >= 0 && /[&#]/u.test(line.charAt(close + 1))) {
+            i = close
+            continue
+          }
+        }
+        if (item !== i + 2 || !/\w/u.test(line.charAt(item)) || wrapper !== "'") {
+          return i
+        }
+      } else if (next === '' || /[\s)}\]>:;]/u.test(next) || (/[.!?]/u.test(next) && !/\w/u.test(line.charAt(i + 2)))) {
         return i
       }
     }
+    const beforeQuote = previous === '\\' ? line.charAt(i - 2) : previous
     if (char === '[' || char === '{') {
       depth++
     } else if (char === ']' || char === '}') {
       depth = Math.max(0, depth - 1)
-    } else if (
-      (previous === '=' || (previous === '\\' && line[i - 2] === '=') || (depth > 0 && /[[{,:\s]/u.test(previous))) &&
-      /["'`<]/u.test(char)
-    ) {
+    } else if ((beforeQuote === '=' || (depth > 0 && /[[{,:\s]/u.test(beforeQuote))) && /["'`<]/u.test(char)) {
       escapedWrapper = previous === '\\'
       quote = char === '<' ? '>' : char
     }
@@ -77,6 +87,61 @@ function redactPath(url: string, redact: (url: string) => string): string {
     .join('')
 }
 
+interface Candidate {
+  start: number
+  end: number
+  discardTail: boolean
+  data: boolean
+  eligible: boolean
+}
+
+function recognize(line: string, start: number, cursor: number, frame: boolean): Candidate {
+  const data = line.slice(start, start + 5).toLowerCase() === 'data:'
+  let end = data ? line.length : cursor
+  if (!data) {
+    while (end < line.length) {
+      const char = line.charAt(end)
+      if (/[\s"<>\x60?#]/u.test(char)) {
+        break
+      }
+      if (char === "'" && line[start - 1] === "'" && !/\w/u.test(line.charAt(end + 1))) {
+        break
+      }
+      if ((char === ',' || char === '=' || char === '(') && line[end + 1] === '/') {
+        break
+      }
+      end++
+    }
+  }
+  const query = line[end] === '?' || line[end] === '#'
+  if (query) {
+    end = queryEnd(line, start, end)
+  }
+  const eligible = query || data || line.startsWith('//', start) || /https?:\/\//iu.test(line.slice(start, end))
+  const location = frame ? LOCATION_SUFFIX_PATTERN.exec(line.slice(start, end))?.[0] : undefined
+  if (location !== undefined) {
+    end -= location.length
+  } else {
+    while (end > start && line[end - 1] === ')') {
+      end--
+    }
+  }
+  return { start, end, data, eligible, discardTail: query && line[end - 1] === '=' && /\s/u.test(line.charAt(end)) }
+}
+
+function selected(url: string, data: boolean, matches: (url: string) => boolean): boolean {
+  if (matches(url)) {
+    return true
+  }
+  // Embedded absolute URLs in gateways and redirects share the enclosing policy.
+  // Opaque payloads have no such structure. Scan their contents independently on a miss.
+  if (data) {
+    return false
+  }
+  const parts = url.split(/\s/u, 1)[0]?.split(EMBEDDED_URL_BOUNDARY) ?? []
+  return parts.length > 1 && parts.some(matches)
+}
+
 /** The caller decides which URLs to redact and how to represent them. Only frames keep line and column numbers. */
 export function replaceUrlsInText(
   text: string,
@@ -84,66 +149,39 @@ export function replaceUrlsInText(
   stackTrace: boolean,
   matches?: (url: string) => boolean
 ): string {
-  // Keep the cursor local because user-supplied policies can re-enter the scanner.
-  const paths = new RegExp(URL_PATH.source, 'giu')
+  const starts = new RegExp(URL_START.source, 'giu')
   return text
     .split('\n')
     .map((line) => {
-      const isV8Frame = stackTrace && V8_FRAME_LINE_PATTERN.test(line)
-      paths.lastIndex = 0
+      starts.lastIndex = 0
+      const v8 = stackTrace && V8_FRAME_LINE_PATTERN.test(line)
       let scanned = 0
-      let result = ''
       let copied = 0
+      let result = ''
       let match: RegExpExecArray | null
-      while ((match = paths.exec(line)) !== null) {
-        const prefix = match.at(1)
-        const start = match.index + (prefix?.length ?? 0)
-        let end = paths.lastIndex
-        const hasQuery = line[end] === '?' || line[end] === '#'
-        if (hasQuery) {
-          end = queryEnd(line, start, end)
-          // Nested malformed URLs can cause repeated scans of the same suffix.
-          // Bound work per line and withhold ambiguous data on exhaustion.
-          scanned += end - start
-          if (scanned > 8 * line.length) {
-            return '[REDACTED]'
-          }
-          // Only commit to the full extent after a policy match. A quoted or
-          // malformed query can contain another independently selected URL.
-          paths.lastIndex++
-        } else if (prefix !== undefined && !line.startsWith('//', start) && !/https?:\/\//iu.test(match[0])) {
+      while ((match = starts.exec(line)) !== null) {
+        const start = match.index + (match.at(1)?.length ?? 0)
+        const candidate = recognize(line, start, starts.lastIndex, v8 || (stackTrace && line[start - 1] === '@'))
+        // A query-only candidate can have a zero-width start. On a policy miss
+        // resume inside the candidate to find nested or adjacent URLs.
+        starts.lastIndex = Math.max(start + 1, starts.lastIndex)
+        scanned += candidate.end - start
+        if (scanned > 8 * line.length) {
+          return '[REDACTED]'
+        }
+        if (!candidate.eligible) {
           continue
         }
-        const isFrame = isV8Frame || (stackTrace && line[start - 1] === '@')
-        const location = isFrame ? LOCATION_SUFFIX_PATTERN.exec(line.slice(start, end))?.[0] : undefined
-        if (location !== undefined) {
-          end -= location.length
-        } else {
-          while (end > start && line[end - 1] === ')') {
-            end--
-          }
-        }
-        // Apostrophes are valid path characters. Only strip a paired outer quote.
-        if (!hasQuery && line[start - 1] === "'") {
-          const closing = line.slice(start, end).search(/'[)}\].!?:;,]*$/u)
-          if (closing >= 0) {
-            end = start + closing
-          }
-        }
-        const full = line.slice(start, end)
-        // A second URL separated by whitespace is independent, even when an
-        // unmatched quote made the query scan extend to the end of the line.
-        if (matches !== undefined && !matches(full) && !full.split(/\s/u, 1)[0]?.split(EMBEDDED_URL_BOUNDARY).some(matches)) {
+        const url = line.slice(candidate.start, candidate.end)
+        if (matches && !selected(url, candidate.data, matches)) {
           continue
         }
-        paths.lastIndex = Math.max(paths.lastIndex, end)
-        result += line.slice(copied, start) + redactPath(full, redact)
-        // A space after '=' can introduce an unquoted value. Only discard the
-        // ambiguous tail once the policy has selected this URL for redaction.
-        if (hasQuery && full.endsWith('=') && /\s/u.test(line.charAt(end))) {
+        result += line.slice(copied, start) + redactPath(url, redact)
+        if (candidate.discardTail) {
           return result
         }
-        copied = end
+        copied = candidate.end
+        starts.lastIndex = Math.max(starts.lastIndex, copied)
       }
       return result + line.slice(copied)
     })

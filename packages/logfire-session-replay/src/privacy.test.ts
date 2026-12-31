@@ -355,3 +355,30 @@ it('bounds repeated scans of overlapping malformed queries', () => {
   const text = ' /public?x=['.repeat(5000) + ' then /private?code=fixture'
   expect(redactUrlsInText(text, [/^\/private/u], baseUrl)).toBe('[REDACTED]')
 })
+
+it('separates adjacent authorities, excluded data URLs and quoted paths', () => {
+  for (const prefix of ["fetch('/public','", "fetch('https://public.test/a','", 'GET /a/b,', 'data:text/plain,foo bar ']) {
+    expect(redactUrlsInText(prefix + '/private?code=fixture', [/^\/private/u], baseUrl)).toBe(prefix + 'https://app.example.test/private')
+  }
+  for (const prefix of ["fetch('/public','", 'foo/bar=', 'GET /a/b,']) {
+    expect(redactUrlsInText(prefix + '//user:fixture@private.test/path', [/.+/u], baseUrl)).toBe(prefix + 'https://private.test/path')
+  }
+  const data = 'Error: data:text/plain,hello world '
+  expect(redactUrlsInText(data + 'https://api.test/x?code=fixture', [/^https:\/\/api\.test/u], baseUrl)).toBe(data + 'https://api.test/x')
+})
+
+it.each([
+  'fetch("/items?q=fixture",{method:"POST"})',
+  'href="/items?q=fixture">click</a>',
+  'Error: [{"url":"/items?q=fixture"},{"url":"/other?k=2"}]',
+])('recognizes the structural boundary in %s', (text) => {
+  expect(redactUrlsInText(text, [/^\/items\?q=\w+$/u], baseUrl)).toBe(text.replace('/items?q=fixture', 'https://app.example.test/items'))
+})
+
+it.each([
+  `GET 'https://api.test/x?q=foo', 'bar'&token=fixture' failed`,
+  'GET "https://api.test/x?filters=a","b"&token=fixture"',
+  'Error: ' + JSON.stringify({ url: '/x?q=["a] b"]&code=fixture' }),
+])('withholds the entire list in %s', (text) => {
+  expect(redactUrlsInText(text, [/.+/u], baseUrl)).not.toContain('fixture')
+})
