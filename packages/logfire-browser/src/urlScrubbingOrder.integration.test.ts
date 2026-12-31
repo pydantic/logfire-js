@@ -189,6 +189,56 @@ it('exports a span whose scrubbing notes the application set to another shape', 
   expect((await finish())[0]?.events[0]?.attributes).toEqual({ 'exception.message': MARKER })
 })
 
+const ESCAPED_JSON = '{"error":"GET https://api.example/x?k=tok_a\\u0062c failed"}'
+
+it.each([
+  ['escaped', ESCAPED_JSON],
+  ['nested', JSON.stringify({ body: ESCAPED_JSON })],
+])('masks a removed query match inside %s JSON text', async (_name, message) => {
+  start({ scrubbing: { extraPatterns: ['tok_\\w+'] } })
+  const span = trace.getTracer('app').startSpan('raw')
+  span.addEvent('failed', { 'exception.message': message })
+  span.end()
+
+  const [result] = await finish()
+  expect(JSON.stringify(result)).not.toContain('abc')
+  expect(result?.events[0]?.attributes['exception.message']).toContain("[Scrubbed due to '[REDACTED]']")
+})
+
+it('strips URLs from the notes about a JSON error message', async () => {
+  start()
+  const span = trace.getTracer('app').startSpan('raw')
+  span.addEvent('failed', { 'exception.message': '{"https://app.example/reset?code=private":"password invalid"}' })
+  span.end()
+
+  const [result] = await finish()
+  expect(result?.events[0]?.attributes['exception.message']).toBe(`{"https://app.example/reset":"${MARKER}"}`)
+  expect(JSON.parse(String(result?.attributes['logfire.scrubbed']))).toEqual([
+    { matched_substring: 'password', path: ['otel_events', 0, 'attributes', 'exception.message', 'https://app.example/reset'] },
+  ])
+})
+
+it('exports a span when a callback returns an array that contains itself', async () => {
+  const cyclic: unknown[] = ['https://u:p@a.example/x?q=1']
+  cyclic.push(cyclic)
+  const seen: unknown[] = []
+  start({
+    console: true,
+    scrubbing: { callback: () => cyclic },
+  })
+  vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+    seen.push((args[5] as ReadableSpan).events[0]?.attributes?.['exception.message'])
+  })
+  const span = trace.getTracer('app').startSpan('raw')
+  span.addEvent('failed', { 'exception.message': MESSAGE })
+  expect(() => {
+    span.end()
+  }).not.toThrow()
+
+  await finish()
+  expect(seen).toEqual([['https://a.example/x', '[REDACTED]']])
+})
+
 it('strips URLs from nested causes and from the notes about them', async () => {
   start()
   const cause = JSON.stringify({ 'https://a.example/x?password=1': 'one', message: MESSAGE })

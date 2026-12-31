@@ -130,10 +130,12 @@ function sanitizeAttributes(attributes: Attributes): void {
 
 interface RestoredValue extends Rewrite {
   key: string
+  /** Where scrubbing notes locate the value. */
+  path: readonly unknown[]
   target: Record<string, unknown>
 }
 
-function restoreOriginals(target: object | undefined): RestoredValue[] {
+function restoreOriginals(target: object | undefined, path: readonly unknown[], isStatus = false): RestoredValue[] {
   const known = target === undefined ? undefined : rewrites.get(target)
   if (known === undefined) {
     return []
@@ -146,7 +148,7 @@ function restoreOriginals(target: object | undefined): RestoredValue[] {
     // A custom processor may have replaced the value since, and its replacement wins.
     if (record[key] === sanitized) {
       record[key] = original
-      restored.push({ key, original, sanitized, target: record })
+      restored.push({ key, original, path: isStatus ? path : [...path, key], sanitized, target: record })
     }
   }
   return restored
@@ -158,11 +160,16 @@ function isDefaultMatch(text: string): boolean {
   return notes[0]?.matched_substring === text
 }
 
+interface ScrubbingNote {
+  matched_substring?: unknown
+  path?: unknown
+}
+
 // Applications can set the notes attribute themselves, so its shape is not guaranteed.
-function parseNotes(value: unknown): ({ matched_substring?: unknown } | null)[] {
+function parseNotes(value: unknown): (ScrubbingNote | null)[] {
   try {
     const notes: unknown = JSON.parse(String(value))
-    return Array.isArray(notes) ? (notes as ({ matched_substring?: unknown } | null)[]) : []
+    return Array.isArray(notes) ? (notes as (ScrubbingNote | null)[]) : []
   } catch {
     return []
   }
@@ -175,16 +182,21 @@ function parseNotes(value: unknown): ({ matched_substring?: unknown } | null)[] 
 function maskRemovedMatches(span: ReadableSpan, restored: readonly RestoredValue[]): void {
   const { attributes } = span
   const notes = parseNotes(attributes[ATTR_SCRUBBED])
-  const removed = new Set(
-    notes
-      .map((note) => note?.matched_substring)
-      .filter(
-        (match): match is string =>
-          typeof match === 'string' &&
-          restored.some(({ original, sanitized }) => original.includes(match) && !sanitized.includes(match)) &&
-          !isDefaultMatch(match)
-      )
-  )
+  const removed = new Set<string>()
+  for (const note of notes) {
+    const match = note?.matched_substring
+    const notePath = note?.path
+    // The scrubber decodes JSON text, so the match may not occur literally in the original. The note's
+    // path identifies the value instead.
+    if (
+      typeof match === 'string' &&
+      Array.isArray(notePath) &&
+      restored.some(({ path, sanitized }) => path.every((part, index) => part === notePath[index]) && !sanitized.includes(match)) &&
+      !isDefaultMatch(match)
+    ) {
+      removed.add(match)
+    }
+  }
   if (removed.size === 0) {
     return
   }
@@ -218,7 +230,8 @@ function sanitizeScrubbedValue(key: string, value: unknown): unknown {
     return isUrlAttribute(key) ? sanitizeTextUrl(text) : text
   }
   if (Array.isArray(value)) {
-    return value.map((item) => sanitizeScrubbedValue(key, item))
+    // Attribute arrays hold primitives, so anything deeper is dropped instead of traversed.
+    return value.map((item: unknown) => (Array.isArray(item) ? REDACTED : sanitizeScrubbedValue(key, item)))
   }
   return typeof value === 'object' && value !== null ? REDACTED : value
 }
@@ -239,19 +252,22 @@ function reapplyUrlPolicy({ key, original, sanitized, target }: RestoredValue): 
  * then apply the URL policy again to whatever the scrubbing kept.
  */
 export function scrubOriginalValues(span: ReadableSpan, scrub: () => void): void {
-  const restored = [span.attributes, span.status, ...[...span.events, ...span.links].map(({ attributes }) => attributes)].flatMap(
-    restoreOriginals
-  )
+  const restored = [
+    ...restoreOriginals(span.attributes, ['attributes']),
+    ...restoreOriginals(span.status, ['otel_status_message'], true),
+    ...span.events.flatMap(({ attributes }, index) => restoreOriginals(attributes, ['otel_events', index, 'attributes'])),
+    ...span.links.flatMap(({ attributes }, index) => restoreOriginals(attributes, ['links', index, 'attributes'])),
+  ]
   try {
     scrub()
   } finally {
     if (restored.length > 0) {
       maskRemovedMatches(span, restored)
       restored.forEach(reapplyUrlPolicy)
-      // A note's path repeats the property names of a nested cause, which can be URLs.
+      // A note's path repeats the property names of JSON text, which can be URLs.
       const notes = span.attributes[ATTR_SCRUBBED]
       if (typeof notes === 'string') {
-        span.attributes[ATTR_SCRUBBED] = containsExceptionJson(ATTR_SCRUBBED, notes) ? sanitizeExceptionJson(notes) : notes
+        span.attributes[ATTR_SCRUBBED] = sanitizeExceptionJson(notes)
       }
     }
   }
