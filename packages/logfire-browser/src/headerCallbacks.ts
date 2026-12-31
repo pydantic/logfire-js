@@ -20,13 +20,16 @@ export function isHeaderCallbackRunning(): boolean {
 export function callHeaderCallback<T>(callback: () => T): T {
   const result = context.with(suppressTracing(context.active()), callback)
   // Zone.js replaces the global `Promise`, so the result of an async function is not an instance of it.
-  if (typeof (result as PromiseLike<unknown> | undefined)?.then === 'function') {
-    const call = { since: performance.now() }
-    const finish = () => {
-      running.delete(call)
-    }
-    running.add(call)
-    ;(result as unknown as PromiseLike<unknown>).then(finish, finish)
+  if (typeof (result as PromiseLike<unknown> | undefined)?.then !== 'function') {
+    return result
   }
-  return result
+  const call = { since: performance.now() }
+  const finish = () => {
+    running.delete(call)
+  }
+  running.add(call)
+  // One promise for every reader, because an object with a `then` method can start its work in it.
+  const settled = Promise.resolve(result)
+  settled.then(finish, finish)
+  return settled as T
 }

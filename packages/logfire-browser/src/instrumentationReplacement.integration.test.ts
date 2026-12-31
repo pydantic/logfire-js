@@ -100,3 +100,15 @@ it('records clicks once, by the rules of the user interaction instrumentation in
   // The upstream instrumentation starts a span that it leaves out, and does not end it.
   expect(ended.filter(({ attributes }) => attributes['event_type'] === 'click')).toEqual([])
 })
+
+it('keeps the automatic instrumentation when the group with the configured one fails to start', async () => {
+  const failing = new FetchInstrumentation()
+  failing.setTracerProvider = () => {
+    throw new Error('cannot start')
+  }
+  start({ instrumentations: [[createFetch(), failing]] })
+
+  await fetch('https://shop.example/api/orders')
+
+  expect(requests()).toEqual(['https://shop.example/api/orders'])
+})

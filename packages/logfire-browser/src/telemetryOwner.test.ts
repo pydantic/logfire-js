@@ -17,17 +17,17 @@ function claim(destination: TelemetryDestination) {
 }
 
 it.each([
-  ['the same headers', {}, 0, false],
-  ['other headers', { page: 'south' }, 700, false],
-  ['unknown headers', { opaque: true }, 700, true],
-])('decides who owns earlier page measurements after a configuration with %s', (_name, change, since, replacesUnknown) => {
+  ['the same headers', {}, 0],
+  ['other headers', { page: 'south' }, 700],
+  ['unknown headers', { opaque: true }, 700],
+])('decides who owns earlier page measurements after a configuration with %s', (_name, change, since) => {
   vi.spyOn(performance, 'now').mockReturnValue(700)
   const { destination } = claim(north)
 
   expect(createTelemetryOwner({ ...north, ...change })).toEqual({
     destination,
     metricsSince: since,
-    replacesUnknown,
+    opaque: 'opaque' in change,
     replayDestination: undefined,
     since,
   })

@@ -301,8 +301,8 @@ the measurements are also left out when any trace header differs.
 
 `configure()` does not know the token when `traceExporterConfig.headers` is a
 function, or when `traceExporterHeaders` returns a promise or throws. If this is
-so for the new or the previous configuration, a new session starts and the
-earlier measurements are left out, also when the account is the same. After a
+so for the new configuration or for the earlier one, a new session starts and
+the earlier measurements are left out, also when the account is the same. After a
 page load the session continues. The rules for measurements also apply to the
 metrics URL and `metricExporterHeaders`, but only for Web Vitals metrics.
 
@@ -320,8 +320,9 @@ later one is traced, because browsers do not keep the context after an `await`,
 and its span needs headers of its own. When two batches in a row contain only
 spans that started while a header callback was running, the second one uses the
 latest headers, if they are less than a minute old, and does not call the
-callback. Work that goes on after the callback returned, or after its promise
-settled, is not recognized and can cause such requests without end. To leave
+callback. When lookups fail, this starts with the sixth batch. Work that goes on
+after the callback returned, after its promise settled, or for more than 30
+seconds is not recognized and can cause such requests without end. To leave
 these requests out, add the token URL to the `ignoreUrls` option of
 `@opentelemetry/instrumentation-fetch` in `autoInstrumentations`.
 

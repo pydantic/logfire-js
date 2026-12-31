@@ -740,9 +740,6 @@ function startBrowserInstrumentations(options: {
     let instrumentations: Instrumentation[] = []
     try {
       instrumentations = flattenInstrumentations(typeof input === 'function' ? input() : input)
-      for (const { instrumentationName } of instrumentations) {
-        configuredNames.add(instrumentationName)
-      }
       if (!options.reportsDocumentLoad) {
         const isDocumentLoad = ({ instrumentationName }: Instrumentation) => instrumentationName === DOCUMENT_LOAD_INSTRUMENTATION
         for (const instrumentation of instrumentations.filter(isDocumentLoad)) {
@@ -760,6 +757,9 @@ function startBrowserInstrumentations(options: {
           tracerProvider: options.tracerProvider,
         })
       )
+      for (const { instrumentationName } of instrumentations) {
+        configuredNames.add(instrumentationName)
+      }
     } catch (error) {
       disableInstrumentations(instrumentations)
       diag.error('logfire-browser: failed to start configured browser instrumentation group', error)

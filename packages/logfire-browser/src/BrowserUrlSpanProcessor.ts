@@ -236,12 +236,71 @@ function isUrlPath(path: string): boolean {
   return isUrlAttribute(path) || endsWithKey(path, URL_ATTRIBUTE_KEYS) || endsWithKey(path, REMOVED_URL_KEYS)
 }
 
+interface TemplateField {
+  /** The text of the template up to the next field, or to its end when `isLast` is set. */
+  after: string
+  before: string
+  isLast: boolean
+  name: string
+}
+
+/** Reads a template as the formatter does. */
+function templateFields(template: string): TemplateField[] {
+  const fields: TemplateField[] = []
+  let text = ''
+  let end = 0
+  const closeField = (isLast: boolean) => {
+    const field = fields.at(-1)
+    if (field !== undefined) {
+      field.after = text
+      field.isLast = isLast
+    }
+  }
+  for (const match of template.matchAll(/\{\{|\}\}|\{([^{}:]*)(?::[^{}]*)?\}/gu)) {
+    text += template.slice(end, match.index)
+    end = match.index + match[0].length
+    const [token, name] = match
+    if (name === undefined) {
+      text += token.charAt(0)
+      continue
+    }
+    closeField(false)
+    fields.push({ after: '', before: name.endsWith('=') ? text + name : text, isLast: true, name: name.replace(/=$/u, '') })
+    text = ''
+  }
+  text += template.slice(end)
+  closeField(true)
+  return fields
+}
+
+// The formatter cuts the middle out of a value of more than 2,000 characters.
+const LONGEST_MESSAGE_VALUE = 2_000
+const KEPT_VALUE_END = 900
+
+/**
+ * Whether the message has exactly this text in the place of the field. A scrubbing callback can clean
+ * the recorded value and leave the message as it was.
+ */
+function showsValue(message: string, { after, before, isLast }: TemplateField, value: string): boolean {
+  if (value.length > LONGEST_MESSAGE_VALUE) {
+    const tail = value.slice(-KEPT_VALUE_END) + after
+    return message.includes(before + value.slice(0, KEPT_VALUE_END)) && (isLast ? message.endsWith(tail) : message.includes(tail))
+  }
+  const text = before + value + after
+  if (isLast) {
+    return message.endsWith(text)
+  }
+  // After a URL that lost its query, the text of the template could be mistaken for the query.
+  return !/^[?#]/u.test(after) && message.split(text).some((rest, index) => index > 0 && (after !== '' || !/^[?#]/u.test(rest)))
+}
+
 /**
  * Whether the policy would change the value that a field such as `{url.full}` reads from inside an
  * object. The attribute holds the object as JSON text, in which `logfire` can have scrubbed the value
  * that the message still contains.
  */
-function isWalkedUrlChanged(name: string, recorded: unknown): boolean {
+function isWalkedUrlChanged(field: TemplateField, recorded: unknown, message: string): boolean {
+  const { name } = field
   const steps = name.split('.')
   const paths = steps.map((_, index) => steps.slice(0, index + 1).join('.')).slice(1)
   if (!paths.some(isUrlPath)) {
@@ -259,13 +318,16 @@ function isWalkedUrlChanged(name: string, recorded: unknown): boolean {
     }
     value = (value as Record<string, unknown>)[step]
   }
-  if (paths.some((path) => endsWithKey(path, REMOVED_URL_KEYS))) {
-    return value !== null && value !== ''
+  const isRemoved = paths.some((path) => endsWithKey(path, REMOVED_URL_KEYS))
+  if (isRemoved && value !== null && value !== '') {
+    return true
   }
-  const isChanged = isUrlPath(name) ? hasRemovedPart : (text: string) => sanitizeTextUnderUrlName(text) !== text
+  const isChanged = isUrlPath(name) ? hasRemovedPart : (text: string) => /^[?#]./u.test(text) || sanitizeTextUnderUrlName(text) !== text
   const values: unknown[] = Array.isArray(value) ? value.flat(Number.POSITIVE_INFINITY) : [value]
-  return values.some((item) =>
-    typeof item === 'string' ? item.includes(MARKER_PREFIX) || isChanged(item) : typeof item === 'object' && item !== null
+  return (
+    values.some((item) =>
+      typeof item === 'string' ? item.includes(MARKER_PREFIX) || isChanged(item) : typeof item === 'object' && item !== null
+    ) || !showsValue(message, field, String(value))
   )
 }
 
@@ -275,17 +337,16 @@ function isWalkedUrlChanged(name: string, recorded: unknown): boolean {
  */
 function sanitizeMessage(attributes: Attributes): void {
   const template = attributes['logfire.msg_template']
-  if (typeof attributes['logfire.msg'] !== 'string' || typeof template !== 'string') {
+  const message = attributes['logfire.msg']
+  if (typeof message !== 'string' || typeof template !== 'string' || message === template) {
     return
   }
-  // As in the formatter, `{{` is a literal brace.
-  for (const [, field = ''] of template.matchAll(/\{\{|\{([^{}:]*)/gu)) {
-    const name = field.replace(/=$/u, '')
-    const isKey = Object.hasOwn(attributes, name)
-    const key = isKey ? name : (name.split('.', 1)[0] ?? '')
+  for (const field of templateFields(template)) {
+    const isKey = Object.hasOwn(attributes, field.name)
+    const key = isKey ? field.name : (field.name.split('.', 1)[0] ?? '')
     if (
       Object.hasOwn(attributes, key) &&
-      (isChangedByPolicy(key, attributes[key]) || (!isKey && isWalkedUrlChanged(name, attributes[key])))
+      (isChangedByPolicy(key, attributes[key]) || (!isKey && isWalkedUrlChanged(field, attributes[key], message)))
     ) {
       attributes['logfire.msg'] = template
       return

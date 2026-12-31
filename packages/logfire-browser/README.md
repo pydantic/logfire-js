@@ -239,10 +239,11 @@ that has no path of its own, such as a `data:` page, reports only its scheme.
 The `rum.session` callbacks run at the start of every span. A span that starts
 while one of them runs, such as a log inside `getRouteName`, gets no values from
 the callbacks. Do not log from a promise or timer that a callback starts: each
-of those logs calls the callback again. From a promise, one span then causes up
-to 1,000 logs, and the page does not respond until they are recorded. The SDK
-calls the callbacks at most about 1,000 times in one browser task and then uses
-the values from earlier in that task. From a timer, the logs do not stop.
+of those logs calls the callback again. From a promise, one span can then cause
+thousands of logs, and the page does not respond until they are recorded. After
+5,000 calls of these callbacks in one browser task, the SDK uses the values from
+earlier in that task. A background tab can take longer to notice that a task
+ended. From a timer, the logs do not stop.
 
 Use `getBrowserSessionId()` after `configure({ rum: { session: true } })` when
 another browser integration needs the SDK-owned session id before the first
@@ -1325,8 +1326,8 @@ the measurements are also left out when any trace header differs.
 
 `configure()` does not know the token when `traceExporterConfig.headers` is a
 function, or when `traceExporterHeaders` returns a promise or throws. If this is
-so for the new or the previous configuration, a new session starts and the
-earlier measurements are left out, also when the account is the same. After a
+so for the new configuration or for the earlier one, a new session starts and
+the earlier measurements are left out, also when the account is the same. After a
 page load the session continues. The rules for measurements also apply to the
 metrics URL and `metricExporterHeaders`, but only for Web Vitals metrics.
 
@@ -1344,8 +1345,9 @@ later one is traced, because browsers do not keep the context after an `await`,
 and its span needs headers of its own. When two batches in a row contain only
 spans that started while a header callback was running, the second one uses the
 latest headers, if they are less than a minute old, and does not call the
-callback. Work that goes on after the callback returned, or after its promise
-settled, is not recognized and can cause such requests without end. To leave
+callback. When lookups fail, this starts with the sixth batch. Work that goes on
+after the callback returned, after its promise settled, or for more than 30
+seconds is not recognized and can cause such requests without end. To leave
 these requests out, add the token URL to the `ignoreUrls` option of
 `@opentelemetry/instrumentation-fetch` in `autoInstrumentations`.
 

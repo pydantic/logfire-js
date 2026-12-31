@@ -6,17 +6,19 @@ type Headers = Record<string, string>
 
 // Headers can hold a token that expires, so a batch does not reuse them for longer than this.
 const LONGEST_REUSE_MS = 60_000
+// Spans of the application can be in these batches, so a failed lookup is not the last one at once.
+const LOOKUPS_AFTER_FAILURE = 5
 
 /**
  * Resolves the headers for each batch of spans. A request that a header callback makes after an
  * `await` is traced, and its span makes the next batch, which would call the callback again, without
- * end. After a second such batch in a row, the headers of the last lookup are used again.
+ * end. From the second such batch in a row, the headers of the last lookup are used again.
  */
 export class TraceHeaderLookups implements SpanProcessor {
+  private batchesFromLookups = 0
   private latest: { at: number; headers: Promise<Headers> } | undefined
   private readonly lookUp: () => Promise<Headers>
-  private previousCameFromLookup = false
-  private readonly reuses = new WeakMap<readonly ReadableSpan[], boolean>()
+  private readonly positions = new WeakMap<readonly ReadableSpan[], number>()
   private readonly startedDuringLookup = new WeakSet()
 
   constructor(lookUp: () => Promise<Headers>) {
@@ -35,24 +37,31 @@ export class TraceHeaderLookups implements SpanProcessor {
 
   /** `spans` is the batch to send. A retry passes the same array. */
   async resolve(spans?: readonly ReadableSpan[]): Promise<Headers> {
+    const position = spans === undefined ? 0 : this.positionInRow(spans)
     const { latest } = this
-    if (spans !== undefined && this.reusesHeaders(spans) && latest !== undefined && performance.now() - latest.at < LONGEST_REUSE_MS) {
-      return latest.headers
+    if (position > 1 && latest !== undefined && performance.now() - latest.at < LONGEST_REUSE_MS) {
+      try {
+        return await latest.headers
+      } catch (error) {
+        if (position > LOOKUPS_AFTER_FAILURE) {
+          throw error
+        }
+      }
     }
     const headers = this.lookUp()
     this.latest = { at: performance.now(), headers }
     return headers
   }
 
-  private reusesHeaders(spans: readonly ReadableSpan[]): boolean {
-    let reuses = this.reuses.get(spans)
-    if (reuses === undefined) {
-      const cameFromLookup = spans.every((span) => this.startedDuringLookup.has(span))
-      reuses = cameFromLookup && this.previousCameFromLookup
-      this.previousCameFromLookup = cameFromLookup
-      this.reuses.set(spans, reuses)
+  /** How many batches in a row, up to this one, contain only spans that started during a lookup. */
+  private positionInRow(spans: readonly ReadableSpan[]): number {
+    let position = this.positions.get(spans)
+    if (position === undefined) {
+      position = spans.every((span) => this.startedDuringLookup.has(span)) ? this.batchesFromLookups + 1 : 0
+      this.batchesFromLookups = position
+      this.positions.set(spans, position)
     }
-    return reuses
+    return position
   }
 
   async forceFlush(): Promise<void> {

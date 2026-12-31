@@ -65,9 +65,9 @@ it.each(['traceExporterHeaders', 'traceExporterConfig.headers'] as const)('does 
 })
 
 it.each([
-  ['resolves', async () => Promise.resolve({ Authorization: 'token' })],
-  ['rejects', async () => Promise.reject(new Error('offline'))],
-] as const)('stops asking for headers when only the lookups themselves record spans and the lookup %s', async (_, settle) => {
+  ['resolves', async () => Promise.resolve({ Authorization: 'token' }), 2],
+  ['rejects', async () => Promise.reject(new Error('offline')), 6],
+] as const)('stops asking for headers when only the lookups themselves record spans and the lookup %s', async (_, settle, expected) => {
   let lookups = 0
   cleanup = configure({
     traceUrl: '/client-traces',
@@ -87,12 +87,12 @@ it.each([
     await forceFlush().catch(() => undefined)
   }
 
-  expect(sent).toEqual([['action'], ['token refresh'], ['token refresh']])
-  expect(lookups).toBe(2)
+  expect(sent).toEqual([['action'], ...Array.from({ length: expected }, () => ['token refresh'])])
+  expect(lookups).toBe(expected)
 
   info('action')
   await forceFlush().catch(() => undefined)
-  expect(lookups).toBe(3)
+  expect(lookups).toBe(expected + 1)
 })
 
 it('asks for the headers of each batch that holds an application span', async () => {
@@ -116,4 +116,65 @@ it('asks for the headers of each batch that holds an application span', async ()
   }
 
   expect(lookups).toBe(5)
+})
+
+it('looks up the headers again for an application span that started during a failed lookup', async () => {
+  const finish: ((isOnline: boolean) => void)[] = []
+  cleanup = configure({
+    traceUrl: '/client-traces',
+    traceExporterConfig: {
+      headers: async () =>
+        new Promise((resolve, reject) => {
+          finish.push((isOnline) => {
+            if (isOnline) {
+              resolve({ Authorization: 'token' })
+            } else {
+              reject(new Error('offline'))
+            }
+          })
+        }),
+    },
+  })
+  const flushDuringLookup = async (next: string, isOnline: boolean) => {
+    const flushed = forceFlush().then(
+      () => 'sent',
+      () => 'failed'
+    )
+    const lookup = finish.length
+    await vi.waitFor(() => {
+      expect(finish.length).toBe(lookup + 1)
+    })
+    info(next)
+    finish.at(-1)?.(isOnline)
+    return flushed
+  }
+
+  info('first')
+  const results = [
+    await flushDuringLookup('second', true),
+    await flushDuringLookup('third', false),
+    await flushDuringLookup('fourth', true),
+  ]
+
+  expect(sent).toEqual([['first'], ['second'], ['third']])
+  expect(results).toEqual(['sent', 'failed', 'sent'])
+})
+
+it('starts the work of an object with a `then` method once for each lookup', async () => {
+  let starts = 0
+  const lazy = {
+    then: (resolve: (headers: Record<string, string>) => void) => {
+      starts += 1
+      resolve({})
+    },
+  }
+  cleanup = configure({
+    traceUrl: '/client-traces',
+    traceExporterConfig: { headers: (() => lazy) as unknown as () => Promise<Record<string, string>> },
+  })
+
+  info('action')
+  await forceFlush()
+
+  expect(starts).toBe(1)
 })

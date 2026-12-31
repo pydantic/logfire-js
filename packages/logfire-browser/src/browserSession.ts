@@ -4,6 +4,7 @@ import type { BrowserFrustrationOptions } from './interactionFrustration'
 
 import { setOwn } from './ownRecord'
 import { PageRouteHistory } from './pageRoutes'
+import { claimSession, isSessionOfUnknownOwner } from './telemetryOwner'
 import type { TelemetryOwner } from './telemetryOwner'
 
 export const BROWSER_SESSION_ACTIVITY_WRITE_DELAY_MS = 1_000
@@ -101,7 +102,7 @@ export interface RUMOptions {
 
 export interface BrowserSessionManagerOptions extends BrowserSessionOptions {
   /** Internal. A stored session with another destination is not continued. */
-  owner?: Pick<TelemetryOwner, 'destination' | 'replacesUnknown' | 'replayDestination'> | undefined
+  owner?: Pick<TelemetryOwner, 'destination' | 'opaque' | 'replayDestination'> | undefined
   /**
    * Internal injection point for tests and unusual embedding environments.
    */
@@ -281,8 +282,8 @@ function normalizeBrowserUser(value: unknown): BrowserUser | undefined {
   }
 }
 
-// Enough for the spans of an ordinary task, and few enough to run without a noticeable pause.
-const MAX_CALLBACK_CALLS_IN_TASK = 1_000
+// Enough for the spans of an ordinary task, and few enough to run without a long pause.
+const MAX_CALLBACK_CALLS_IN_TASK = 5_000
 // Most tasks start only a few spans and need no timer to find out when they end.
 const CALLS_BEFORE_TASK_TIMER = 100
 
@@ -325,17 +326,6 @@ export class BrowserSessionManager {
     this.storageKey = options.storageKey ?? DEFAULT_BROWSER_SESSION_OPTIONS.storageKey
     this.urlAttributes = options.urlAttributes
     this.owner = options.owner
-    if (options.owner?.replacesUnknown === true) {
-      this.forgetStoredSession()
-    }
-  }
-
-  private forgetStoredSession(): void {
-    try {
-      this.storage?.removeItem(this.storageKey)
-    } catch {
-      // Session identity is best-effort in constrained browser contexts.
-    }
   }
 
   /**
@@ -621,6 +611,10 @@ export class BrowserSessionManager {
   private ownsSession(session: BrowserSessionState): boolean {
     const matches = (stored: string | undefined, current: string | undefined) =>
       stored === undefined || current === undefined || stored === current
+    // Without a session in memory, this manager did not write the stored one.
+    if (this.owner !== undefined && this.memorySession === undefined && isSessionOfUnknownOwner(session.id, this.owner)) {
+      return false
+    }
     return (
       matches(session.destination, this.owner?.destination) &&
       // An application turns replay on and off for one session, for example after consent.
@@ -688,6 +682,9 @@ export class BrowserSessionManager {
     this.memorySession = session
     if (!changed) {
       return
+    }
+    if (this.owner !== undefined) {
+      claimSession(session.id, this.owner)
     }
     for (const listener of this.sessionChangeListeners) {
       try {
