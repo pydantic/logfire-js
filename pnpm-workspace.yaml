@@ -32,11 +32,11 @@ overrides:
   '@opentelemetry/sdk-trace-base@<2.8.0': '2.8.0'
   '@opentelemetry/sdk-trace-web@<2.8.0': '2.8.0'
   '@opentelemetry/semantic-conventions@<1.41.1': '1.41.1'
-  '@grpc/proto-loader@0.8.0>protobufjs': '7.6.3'
-  '@grpc/grpc-js@^1.14.3': '1.14.5'
+  '@grpc/proto-loader@0.8.0>protobufjs': '7.6.6'
+  '@grpc/grpc-js@^1.14.3': '1.14.6'
   '@manypkg/get-packages@1.1.3>read-yaml-file': '2.1.0'
-  'read-yaml-file@2.1.0>js-yaml': '4.3.2'
-  '@changesets/parse>js-yaml': '4.3.2'
+  'read-yaml-file@2.1.0>js-yaml': '4.3.3'
+  '@changesets/parse>js-yaml': '4.3.3'
   '@opentelemetry/otlp-transformer@0.217.0>protobufjs': '8.6.4'
   'path-to-regexp@<0.1.13': '0.1.13'
   'picomatch@<2.3.2': '2.3.2'
@@ -44,7 +44,8 @@ overrides:
   'wrangler>esbuild': '0.28.1'
   'miniflare>sharp': '0.35.5'
   'undici@>=7.0.0 <7.29.1': '7.29.1'
-  'vite': 'npm:@voidzero-dev/vite-plus-core@8.4.2000'
+  'ws@>=8.0.0 <8.23.4': '8.23.4'
+  'vite': 'npm:@voidzero-dev/vite-plus-core@8.4.5000'
   'vitest': '5.1.2'
 
 catalog:
@@ -78,7 +79,7 @@ catalog:
   fflate: ^0.8.3
   handlebars: ^4.7.10
   jsdom: ^29.1.1
-  'js-yaml': ^4.3.2
+  'js-yaml': ^4.3.3
   'p-retry': ^6.2.1
   '@rrweb/record': 2.1.1
   typescript: ^7.0.2
