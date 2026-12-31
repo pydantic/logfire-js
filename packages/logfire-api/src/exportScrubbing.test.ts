@@ -1,4 +1,7 @@
+import type { HrTime } from '@opentelemetry/api'
 import { diag } from '@opentelemetry/api'
+import type { LogRecordProcessor, SdkLogRecord } from '@opentelemetry/sdk-logs'
+import { InMemoryLogRecordExporter, LoggerProvider, SimpleLogRecordProcessor } from '@opentelemetry/sdk-logs'
 import type { ReadableSpan, SpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { beforeEach, describe, expect, test, vi } from 'vite-plus/test'
@@ -11,6 +14,7 @@ import {
   recordScrubbedAttributes,
   recordScrubbedAttributesOnStart,
   recordScrubbedException,
+  emitScrubbedLogRecord,
   scrubbedSpanCopy,
   scrubLogRecordForExport,
   scrubSpanForExport,
@@ -582,4 +586,284 @@ test('does not scrub a span name that repeats a scrubbed destination', () => {
   scrubSpanForExport(span)
   expect(span.attributes['messaging.destination.name']).toBe("[Scrubbed due to 'auth']")
   expect(span.name).toBe('send auth-events')
+})
+
+describe('emitScrubbedLogRecord', () => {
+  const MARKER = "[Scrubbed due to 'password']"
+  const CLEAN_NOTE = { matched_substring: 'password', path: ['attributes', 'password'] }
+  const scrubbed = {
+    attributes: { password: MARKER, note: 'fine', [ATTRIBUTES_SCRUBBED_KEY]: JSON.stringify([CLEAN_NOTE]) } as Record<string, unknown>,
+    body: 'result' as unknown,
+  }
+
+  let asked: unknown[] = []
+  beforeEach(() => {
+    asked = []
+    configureLogfireApi({
+      scrubbing: {
+        callback: ({ path }) => {
+          asked.push(path)
+          return undefined
+        },
+      },
+    })
+  })
+
+  type OnEmit = (record: SdkLogRecord, provider: LoggerProvider) => void
+
+  /** Emit `record` through a provider that calls `before` ahead of the export pass. */
+  function send(record: typeof scrubbed, before: OnEmit = () => undefined, limits: { attributeValueLengthLimit?: number } = {}) {
+    const exporter = new InMemoryLogRecordExporter()
+    const processor = (onEmit: (record: SdkLogRecord) => void): LogRecordProcessor => ({
+      forceFlush: async () => Promise.resolve(),
+      onEmit,
+      shutdown: async () => Promise.resolve(),
+    })
+    const provider: LoggerProvider = new LoggerProvider({
+      logRecordLimits: limits,
+      processors: [
+        processor((emitted) => {
+          before(emitted, provider)
+        }),
+        processor(scrubLogRecordForExport),
+        new SimpleLogRecordProcessor(exporter),
+      ],
+    })
+    emitScrubbedLogRecord({ ...record, scrubber: logfireApiConfig.scrubber }, (timestamp) => {
+      provider.getLogger('evals').emit({ attributes: record.attributes as never, body: record.body as never, timestamp })
+    })
+    return exporter.getFinishedLogRecords()
+  }
+
+  test('does not scrub the values again', () => {
+    const [record] = send(scrubbed)
+
+    expect(asked).toEqual([])
+    expect(record?.attributes).toEqual(scrubbed.attributes)
+    expect(record?.body).toBe('result')
+  })
+
+  test('scrubs what a processor adds or changes', () => {
+    const [record] = send(scrubbed, (emitted) => {
+      emitted.setAttribute('note', 'my secret is x')
+      emitted.setAttribute('session', 'abc')
+      emitted.setBody('the password is hunter2')
+    })
+
+    expect(record?.attributes).toEqual({
+      note: "[Scrubbed due to 'secret']",
+      password: MARKER,
+      session: "[Scrubbed due to 'session']",
+      [ATTRIBUTES_SCRUBBED_KEY]: JSON.stringify([
+        CLEAN_NOTE,
+        { matched_substring: 'secret', path: ['attributes', 'note'] },
+        { matched_substring: 'session', path: ['attributes', 'session'] },
+        { matched_substring: 'password', path: ['log_body'] },
+      ]),
+    })
+    expect(record?.body).toBe(MARKER)
+  })
+
+  test('scrubs the original of a value that was scrubbed', () => {
+    const original = JSON.stringify({ password: 'hunter2', plan: 'pro' })
+    const clean = JSON.stringify({ password: MARKER, plan: 'pro' })
+    const attributes = {
+      login: clean,
+      [ATTRIBUTES_SCRUBBED_KEY]: JSON.stringify([{ matched_substring: 'password', path: ['attributes', 'login', 'password'] }]),
+    }
+    const [unchanged] = send({ attributes, body: 'x' })
+    const [restored] = send({ attributes, body: 'x' }, (emitted) => {
+      emitted.setAttribute('login', original)
+    })
+
+    expect(unchanged?.attributes).toEqual(attributes)
+    expect(restored?.attributes).toEqual(attributes)
+    expect(asked).toEqual([['attributes', 'login', 'password']])
+  })
+
+  test('scrubs a known value under another key', () => {
+    const [record] = send(scrubbed, (emitted) => {
+      emitted.setAttribute('api_key', 'fine')
+    })
+
+    expect(record?.attributes['api_key']).toBe("[Scrubbed due to 'api_key']")
+  })
+
+  test('scrubs objects again, because their content can change', () => {
+    const [record] = send({ attributes: { details: { text: 'fine' } }, body: { text: 'fine' } }, ({ attributes, body }) => {
+      for (const value of [attributes['details'], body]) {
+        ;(value as { text: string }).text = 'the password is hunter2'
+      }
+    })
+
+    expect(record?.attributes['details']).toEqual({ text: MARKER })
+    expect(record?.body).toEqual({ text: MARKER })
+  })
+
+  test('scrubs what a logger adds or changes before the record is created', () => {
+    const attributes: Record<string, unknown> = { ...scrubbed.attributes }
+    const record = fakeLogRecord({})
+    emitScrubbedLogRecord({ attributes, body: 'x', scrubber: logfireApiConfig.scrubber }, (timestamp) => {
+      attributes['note'] = 'the password is hunter2'
+      attributes['api_key'] = 'sk-123'
+      Object.assign(record, { attributes: { ...attributes }, hrTime: timestamp })
+      record.setAttribute = (key, value) => {
+        record.attributes[key] = value
+      }
+      scrubLogRecordForExport(record)
+    })
+
+    expect(record.attributes).toMatchObject({ api_key: "[Scrubbed due to 'api_key']", note: MARKER, password: MARKER })
+  })
+
+  test('does not repeat notes when it scrubs a record in full', () => {
+    const [record] = send(scrubbed, (emitted) => {
+      emitted.setAttribute('db.system', 'redis')
+    })
+
+    expect(asked).toEqual([['attributes', 'password']])
+    expect(record?.attributes[ATTRIBUTES_SCRUBBED_KEY]).toBe(scrubbed.attributes[ATTRIBUTES_SCRUBBED_KEY])
+  })
+
+  test('records the notes again when a processor removed them', () => {
+    const [record] = send(scrubbed, (emitted) => {
+      emitted.setAttribute(ATTRIBUTES_SCRUBBED_KEY, '[]')
+      emitted.setAttribute('password', 'hunter2')
+    })
+
+    expect(record?.attributes).toEqual(scrubbed.attributes)
+  })
+
+  test('scrubs an object again that the record shares with its sender', () => {
+    const details = { text: 'fine' }
+    const record = fakeLogRecord({ details }, 'x')
+    emitScrubbedLogRecord({ attributes: { details }, body: 'x', scrubber: logfireApiConfig.scrubber }, (timestamp) => {
+      details.text = 'the password is hunter2'
+      scrubLogRecordForExport(Object.assign(record, { hrTime: timestamp }))
+    })
+
+    expect(record.attributes['details']).toEqual({ text: MARKER })
+  })
+
+  test('scrubs a statement again when its database becomes known', () => {
+    const attributes = { 'db.statement': 'SET session:1 hunter2', 'db.system': 'postgresql' }
+    const [plain] = send({ attributes, body: 'x' })
+    const [record] = send({ attributes, body: 'x' }, (emitted) => {
+      emitted.setAttribute('db.system', 'redis')
+    })
+
+    expect(plain?.attributes['db.statement']).toBe('SET session:1 hunter2')
+    expect(JSON.stringify(record?.attributes)).not.toContain('hunter2')
+  })
+
+  test.each<[string, (record: SdkLogRecord) => object]>([
+    ['its own timestamp', () => ({})],
+    ['a copied timestamp', (record) => ({ timestamp: [...record.hrTime] })],
+  ])('scrubs a record with the same values and %s that is emitted in the meantime', (_name, extra) => {
+    let isNested = false
+    const records = send(scrubbed, (emitted, provider) => {
+      if (!isNested) {
+        isNested = true
+        provider.getLogger('app').emit({ attributes: { password: MARKER, note: 'fine' }, body: 'nested', ...extra(emitted) })
+      }
+    })
+
+    expect(records.map((record) => record.body)).toEqual(['nested', 'result'])
+    expect(asked).toEqual([['attributes', 'password']])
+  })
+
+  test('skips one record only when a processor emits a copy with the same timestamp', () => {
+    let isNested = false
+    send(scrubbed, (emitted, provider) => {
+      if (!isNested) {
+        isNested = true
+        provider.getLogger('app').emit({ attributes: { password: MARKER }, body: 'copy', timestamp: emitted.hrTime })
+      }
+    })
+
+    expect(asked).toEqual([['attributes', 'password']])
+  })
+
+  test.each<[string, Error[]]>([
+    ['returns', []],
+    ['throws', [new Error('exporter failed')]],
+  ])('ends when emit() %s, also around another call', (_name, errors) => {
+    const records: ScrubbableLogRecord[] = []
+    const emitted = (timestamp: HrTime): ScrubbableLogRecord => {
+      const record = Object.assign(fakeLogRecord(scrubbed.attributes, scrubbed.body), { hrTime: timestamp })
+      records.push(record)
+      return record
+    }
+    const run = () => {
+      emitScrubbedLogRecord({ ...scrubbed, scrubber: logfireApiConfig.scrubber }, (outer) => {
+        const record = emitted(outer)
+        try {
+          emitScrubbedLogRecord({ ...scrubbed, scrubber: logfireApiConfig.scrubber }, (inner) => {
+            emitted(inner)
+            errors.forEach((error) => {
+              throw error
+            })
+          })
+        } finally {
+          scrubLogRecordForExport(record)
+          expect(asked).toEqual([])
+        }
+      })
+    }
+    const thrown: unknown[] = []
+    try {
+      run()
+    } catch (error) {
+      thrown.push(error)
+    }
+
+    records.forEach(scrubLogRecordForExport)
+
+    expect(thrown).toEqual(errors)
+    expect(asked).toEqual([
+      ['attributes', 'password'],
+      ['attributes', 'password'],
+    ])
+  })
+
+  test('scrubs a value again that a length limit cut', () => {
+    const [record] = send({ attributes: { password: MARKER }, body: 'x' }, undefined, { attributeValueLengthLimit: 10 })
+
+    expect(asked).toEqual([['attributes', 'password']])
+    expect(record?.attributes['password']).toBe('[Scrubbed ')
+  })
+
+  test('scrubs again with rules that changed in the meantime', () => {
+    const [record] = send({ attributes: { note: 'gold plan' }, body: 'x' }, () => {
+      configureLogfireApi({ scrubbing: { extraPatterns: ['gold'] } })
+    })
+
+    expect(record?.attributes['note']).toBe("[Scrubbed due to 'gold']")
+  })
+
+  test('scrubs again in another copy of the module and with a provider that makes its own timestamp', async () => {
+    vi.resetModules()
+    const copy = await import('./exportScrubbing')
+    const record = Object.assign(fakeLogRecord(scrubbed.attributes, 'x'), { hrTime: undefined as HrTime | undefined })
+    let calls = 0
+    emitScrubbedLogRecord({ ...scrubbed, scrubber: logfireApiConfig.scrubber }, (timestamp) => {
+      copy.scrubLogRecordForExport(Object.assign(record, { hrTime: timestamp }))
+      calls = asked.length
+      scrubLogRecordForExport(Object.assign(fakeLogRecord(scrubbed.attributes, 'x'), { hrTime: [...timestamp] }))
+      scrubLogRecordForExport(fakeLogRecord(scrubbed.attributes, 'x'))
+    })
+
+    expect(calls).toBe(1)
+    expect(record.attributes).toEqual(scrubbed.attributes)
+    expect(asked).toHaveLength(3)
+  })
+
+  test('has the time of the call', () => {
+    vi.useFakeTimers({ now: 1_700_000_000_123 })
+    try {
+      expect(send(scrubbed)[0]?.hrTime).toEqual([1_700_000_000, 123_000_000])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
