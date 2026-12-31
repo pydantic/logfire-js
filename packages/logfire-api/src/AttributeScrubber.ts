@@ -195,6 +195,7 @@ const ERROR_WORDING_PATTERN =
 const RESULT_MEMBERS = new Set(['branch', 'data', 'values'])
 const QUOTED_TEXT_PATTERN = /"[^"]+"|`[^`]+`|“[^“”]+”|‘[^‘’]+’|«[^«»]+»|(?<!\w)'[^']+'(?!\w)/u
 const MIN_REPEATED_VALUE_LENGTH = 3
+const MAX_COMPARED_LENGTH = 10_000_000
 const MAX_NAME_PARTS = 20
 const MAX_NAME_LENGTH = 1000
 const FRAME_QUERY_PATTERN = /^([^?]*\?)(.+?)((?::\d+:\d+)?\)?\r?)$/u
@@ -205,11 +206,14 @@ const JSON_ESCAPED_LETTERS_PATTERN = /(?<!\\)\\+u00([2-7][\da-f])/giu
 // A property name can hold data too: an HTTPS agent lists its connections under names that contain its private key.
 const PLAIN_URL_PATTERN = /^[a-z][\w+.-]*:\/\/[^\s/?#@\\]*(?:\/[^\s?#\\]*)?(?:#[\w.-]*)?$/iu
 // Routes, files, hosts, and packages, such as `/auth/:id`, `auth.example.com:443`, and `@auth/core@0.34.2`.
-const NAME_WORD_PATTERN = /^@?(?:[\p{L}\p{M}\d_./:${}*[\]()<>&,'’#+|-]|(?<=\/)@|@(?=\d))+\??$/u
+const NAME_WORD_PATTERN = /^@?(?:[\p{L}\p{M}\d_./:${}*[\]()<>&,'’#+|-]|(?<=\/)@|@(?=\d))+\??$|^\(?%\)?$/u
 // Any other text with digits can be a value.
 const PLAIN_NUMBER_PATTERN =
-  /^(?:\d{1,3}|20\d\d|\d{1,2}[a-z]{1,3}|v\d{1,2}|auth0|ec2|http2|i18n|ipv[46]|k8s|oauth[12]|s3|sha\d{1,3}|x509)$/iu
-const PORT_PATTERN = /:\d{2,5}(?=\/|$)/gu
+  /^(?:\d{1,3}|v\d{1,2}(?:(?:alpha|beta)\d{1,2})?|[pq]\d{1,2}|ns\d|argon2|auth0|base64|ec2|http2|i18n|ipv[46]|k8s|oauth[12](?:strategy)?|[ehpr]s\d{3}|s3|sha\d{1,3}|x509)$/iu
+// Several of these can be the groups of one value, such as `078-05-2034` or `12ab-34cd`.
+const DATE_PATTERN = /^20\d\d(?:\d{4})?$/u
+const COUNT_PATTERN = /^\d{1,2}[a-z]{1,3}$/iu
+const PORT_PATTERN = /(?<=[.-][a-z\d-]{1,63}|localhost):\d{2,5}(?=\/|$)/giu
 const MAX_WORDS_NAME_LENGTH = 200
 const MAX_NAME_WORDS = 3
 // oxlint-disable-next-line no-control-regex -- Binary data that was converted to text contains control characters.
@@ -780,11 +784,17 @@ function isPlainName(name: string, { label }: Match): boolean {
     return PLAIN_URL_PATTERN.test(name) && !hasGeneratedPart(name, false)
   }
   const words = name.trim().split(/\s+/u)
-  const parts = name.replace(PORT_PATTERN, '').split(/[^\p{L}\d]+/u)
+  const parts = name
+    .replace(PORT_PATTERN, '')
+    .split(/[^\p{L}\d]+/u)
+    .filter((part) => /\d/u.test(part))
+  return words.length <= MAX_NAME_WORDS && words.every((word) => NAME_WORD_PATTERN.test(word)) && hasPlainNumbers(parts)
+}
+
+function hasPlainNumbers(parts: readonly string[]): boolean {
   return (
-    words.length <= MAX_NAME_WORDS &&
-    words.every((word) => NAME_WORD_PATTERN.test(word)) &&
-    parts.every((part) => !/\d/u.test(part) || PLAIN_NUMBER_PATTERN.test(part))
+    parts.every((part, index) => PLAIN_NUMBER_PATTERN.test(part) || COUNT_PATTERN.test(part) || (index === 0 && DATE_PATTERN.test(part))) &&
+    parts.filter((part) => COUNT_PATTERN.test(part) && !PLAIN_NUMBER_PATTERN.test(part)).length <= 1
   )
 }
 
@@ -805,13 +815,14 @@ function isHeaderList(items: readonly unknown[]): boolean {
   let hasCommonHeader = false
   let hasOtherText = false
   for (const [index, item] of items.entries()) {
-    // The value of a command line flag is not always at an odd position.
-    if (typeof item !== 'string' || COMMAND_LINE_FLAG_PATTERN.test(item)) {
+    // The value of a command line flag is not always at an odd position. A header can have the value `-1`.
+    if (typeof item !== 'string' || (COMMAND_LINE_FLAG_PATTERN.test(item) && /[a-z]/iu.test(item))) {
       return false
     }
     const isHeaderName = HEADER_NAME_PATTERN.test(item)
     if (index % 2 === 1) {
-      hasOtherText ||= !isHeaderName
+      // A replacement of an earlier pass says nothing about the list.
+      hasOtherText ||= !isHeaderName && !MARKER_PATTERN.test(item)
     } else if (isHeaderName) {
       hasCommonHeader ||= COMMON_HEADERS.has(item.toLowerCase())
     } else {
@@ -953,15 +964,17 @@ export function namesOfMember(
 ): MemberName[] {
   if (ERROR_TEXT_MEMBERS.includes(key)) {
     const text = getOwn(record, key)
+    const fields = names().filter(({ member }) => !TITLE_MEMBERS.has(member) && !ERROR_TEXT_MEMBERS.includes(member))
+    if (fields.length === 0 || typeof text !== 'string') {
+      return []
+    }
     const isRepeated = repeatsValue(record, text)
-    if (!isRepeated && !(typeof text === 'string' && QUOTED_TEXT_PATTERN.test(text))) {
+    if (!isRepeated && !QUOTED_TEXT_PATTERN.test(text)) {
       return []
     }
     // The path next to a text that quotes something can be the route of a request.
     const isRoute = (member: string) => member === 'path' && !isRepeated && String(getOwn(record, member)).includes('/')
-    return names()
-      .filter(({ member }) => !TITLE_MEMBERS.has(member) && !ERROR_TEXT_MEMBERS.includes(member) && !isRoute(member))
-      .map(({ name }) => ({ isTitle: false, name, value: text }))
+    return fields.filter(({ member }) => !isRoute(member)).map(({ name }) => ({ isTitle: false, name, value: text }))
   }
   // `branch` can also be the branch of a repository.
   if (!NAMED_VALUE_MEMBER_PATTERN.test(key) || (key === 'branch' && !Array.isArray(getOwn(record, key)))) {
@@ -979,26 +992,31 @@ export function namesOfMember(
   }))
 }
 
-/** The name that a list gives to one of its items: a header, a command line flag, or the first item of a pair. */
-export function nameOfItem(items: readonly unknown[], index: number, listName: string | undefined): string | undefined {
+/**
+ * The name that a list gives to one of its items: a header, a command line flag, or, in a list of pairs, the first
+ * item of a pair.
+ */
+export function nameOfItem(items: readonly unknown[], index: number, listName: string | undefined, isInList: boolean): string | undefined {
   const name = index > 0 ? items[index - 1] : undefined
   if (typeof name !== 'string' || name.length > MAX_NAME_LENGTH) {
     return undefined
   }
   const isHeaders = index % 2 === 1 && ((listName !== undefined && HEADER_PAIR_KEYS.has(listName)) || isHeaderList(items))
-  const isPair = items.length === 2 && FIELD_NAME_PATTERN.test(name)
+  const isPair = isInList && items.length === 2 && FIELD_NAME_PATTERN.test(name)
   return isHeaders || isPair || COMMAND_LINE_FLAG_PATTERN.test(name) ? name : undefined
 }
 
-/** Whether the text of an error contains the value that it is about. */
-function repeatsValue(record: Readonly<Record<string, unknown>>, text: unknown): boolean {
-  return (
-    typeof text === 'string' &&
-    Object.keys(record).some((key) => {
-      const value = NAMED_VALUE_MEMBER_PATTERN.test(key) ? getOwn(record, key) : undefined
-      return typeof value === 'string' && value.length >= MIN_REPEATED_VALUE_LENGTH && text.includes(value)
-    })
-  )
+/** Whether the text of an error contains the value that it is about, or is too long to compare with every value. */
+function repeatsValue(record: Readonly<Record<string, unknown>>, text: string): boolean {
+  let compared = 0
+  return Object.keys(record).some((key) => {
+    const value = NAMED_VALUE_MEMBER_PATTERN.test(key) ? getOwn(record, key) : undefined
+    if (typeof value !== 'string' || value.length < MIN_REPEATED_VALUE_LENGTH) {
+      return false
+    }
+    compared += text.length
+    return compared > MAX_COMPARED_LENGTH || text.includes(value)
+  })
 }
 
 function isEventEmitter(value: object): boolean {

@@ -91,6 +91,7 @@ describe('property names', () => {
     { 'POST /api/v2/auth/login': 12, '/session/:id': 4, '@auth/core': 1 },
     { '/oauth2/token': 1, 'POST /auth/2fa': 2, 'GET /auth/login 200': 3, 'session/2026-01-01': 4 },
     { 'auth.example.com:443': 1, 'next-auth@4.24.5': 2, '@auth/core@0.34.2': 3, 'src/auth/oauth2.ts': 4 },
+    { '/api/v1beta1/sessions': 1, 'src/auth/base64.ts': 2, 'p99 session': 3, 'sessions %': 4, 'localhost:8080/auth': 5 },
     { 'Forgot password?': 1, 'Session 1': 2, 'Sessions (7d)': 3, 'session #1': 4 },
     { ':authority': 1, 'x-auth-token-v2': 1, 'https://example.com/ns#credentials': 1, session_2026: 1 },
     { 'first\nsecond line': 'x', 'a\u0000b': 'x', 'https://u:pw@h.test/': 'x' },
@@ -102,6 +103,9 @@ describe('property names', () => {
     ['Invalid password abc123 for ada', PASSWORD],
     ['password=abc', PASSWORD],
     ['session:9f8e7d', "[Scrubbed due to 'session']"],
+    ['password:48213', PASSWORD],
+    ['ssn 078-05-2034', "[Scrubbed due to 'ssn']"],
+    ['secret 9f:8e:7d:6c', "[Scrubbed due to 'secret']"],
     ['session-9f8e7d6c5b4a3f2e', "[Scrubbed due to 'session']"],
     ['https://svc:pw@h.test/credential', "[Scrubbed due to 'credential']"],
     ['https://h.test/a?access_token=abc', "[Scrubbed due to 'access_token']"],
@@ -174,6 +178,24 @@ describe('header lists under any name', () => {
 test('redacts the value of a flag in a list that starts like headers', () => {
   expect(scrub(['connection', '--password', 'abc', '--verbose'])).toEqual(['connection', '--password', PASSWORD, '--verbose'])
   expect(scrub(['Host', 'a b', 'mysecretpass', 'x y'])).toEqual(['Host', 'a b', "[Scrubbed due to 'secret']", "[Scrubbed due to 'secret']"])
+})
+
+test('redacts a header after a header with a negative number', () => {
+  const headers = ['Host', 'h.test:80', 'Expires', '-1', 'Password', 'abc']
+  expect(scrub(headers)).toEqual(['Host', 'h.test:80', 'Expires', '-1', 'Password', "[Scrubbed due to 'Password']"])
+})
+
+test('keeps a list of words in a second pass', () => {
+  const once = scrub(['Host', 'Authorization', 'secret', 'password'])
+  expect(once).toEqual(['Host', "[Scrubbed due to 'Auth']", 'secret', 'password'])
+  expect(scrub(once)).toEqual(once)
+})
+
+test('takes only a list in a list for a name and its value', () => {
+  const format = (template: string, record: Record<string, unknown>) =>
+    logfireFormatWithExtras(template, record, new LogfireAttributeScrubber()).formattedMessage
+  expect(format('{parts.1}', { parts: ['auth', 'login'] })).toBe('login')
+  expect(format('{tabs.1.id}', { tabs: ['sessions', { id: 'week' }] })).toBe('week')
 })
 
 test.each([
@@ -304,6 +326,8 @@ test('keeps the frames that a library or another engine writes', () => {
 test('reads long texts in linear time', () => {
   // Each of these took minutes with a pattern that starts again at every character.
   const texts = [`body: ${'“'.repeat(1_000_000)}`, `\\u0070${'\\'.repeat(1_000_000)}`, ':1'.repeat(500_000)]
+  const values = Object.fromEntries(Array.from({ length: 50_000 }, (_, index) => [`v${index.toString()}value`, 'abc']))
+  expect(scrub({ ...values, message: 'x'.repeat(2_000_000), path: 'password' })).toBeDefined()
   for (const text of texts) {
     expect(scrub({ error: text, [text]: 1 })).toBeDefined()
   }

@@ -63,15 +63,17 @@ function namesOfField(fieldName: string, record: Record<string, unknown>): Membe
   const names: MemberName[] = []
   let container: unknown = record
   let previousKey: string | undefined
+  let isInList = false
   for (const key of fieldName.split('.')) {
     if (typeof container !== 'object' || container === null) {
       break
     }
-    const itemName = Array.isArray(container) ? nameOfItem(container, Number(key), previousKey) : undefined
+    const itemName = Array.isArray(container) ? nameOfItem(container, Number(key), previousKey, isInList) : undefined
     if (itemName !== undefined) {
       names.push({ isTitle: false, name: itemName, value: container })
     }
     previousKey = key
+    isInList = Array.isArray(container)
     names.push(...namesOfMember(container as Record<string, unknown>, key))
     container = (container as Record<string, unknown>)[key]
   }
