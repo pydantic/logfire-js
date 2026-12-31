@@ -322,6 +322,11 @@ function standardSchema(schema: unknown): StandardSchema | undefined {
 }
 
 /** Validates as the AI SDK does for a direct call. Returns the value the tool gets, or the message for a refused one. */
+/** Whether `validate` can return another value than it gets. A plain JSON schema has no code that could make one. */
+export function canCopy(schema: FlexibleSchema | undefined): boolean {
+  return standardSchema(schema) !== undefined || asSchema(schema).validate !== undefined
+}
+
 export async function validate(
   schema: FlexibleSchema | undefined,
   value: unknown

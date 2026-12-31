@@ -1,29 +1,37 @@
+import type { CodeModeLimits } from './limits'
+
 import { isIntegerKey } from './values'
 
 /** What the parts of a JSON text cost in host memory, in bytes. */
 interface MemoryCosts {
   container: number
-  /** Whether an object gets an array for its integer keys, which has room up to the largest key. */
-  hasKeyArrays: boolean
   /** For a key that is not one of the first `COMMON_KEYS`: V8 describes an object with other keys anew. */
   rareKey: number
   separator: number
 }
 
+/** `keyArrays` is for the arrays with room up to the largest integer key, which objects get that `recordFrom` did not make. */
+interface Memory {
+  bytes: number
+  keyArrays: number
+}
+
 const COMMON_KEYS = 1000
 
-// Measured with V8 in Node.js 24. Arguments exist as Monty's Maps and as the tool's input, which a schema can copy. A
+// Measured with V8 in Node.js 24. Arguments exist as Monty's Maps and as the tool's input. A
 // result is parsed, and Monty's client then copies it, with bookkeeping for each object, before it sends it to the sandbox.
-const ARGUMENT_COSTS: MemoryCosts = { container: 250, hasKeyArrays: true, rareKey: 150, separator: 0 }
-const DELIVERY_COSTS: MemoryCosts = { container: 500, hasKeyArrays: false, rareKey: 300, separator: 45 }
+const ARGUMENT_COSTS: MemoryCosts = { container: 250, rareKey: 150, separator: 0 }
+const DELIVERY_COSTS: MemoryCosts = { container: 500, rareKey: 300, separator: 45 }
 
 // Room for all that Monty accepts of ordinary records in one delivery, on a host with V8's usual heap of 2 to 4 GB.
 const MIN_MEMORY = 1_000_000_000
 const MEMORY_PER_TOOL_BYTE = 10
+// A single result that is as large as the application allows, with small lists in it.
+const MEMORY_PER_OUTPUT_BYTE = 30
 
 /** The host memory that one snippet may use for arguments, and for the results that Monty delivers together. */
-export function memoryLimit(toolBytes: number): number {
-  return Math.max(MIN_MEMORY, toolBytes * MEMORY_PER_TOOL_BYTE)
+export function memoryLimit({ toolBytes, toolOutputBytes }: Pick<Required<CodeModeLimits>, 'toolBytes' | 'toolOutputBytes'>): number {
+  return Math.max(MIN_MEMORY, toolBytes * MEMORY_PER_TOOL_BYTE, toolOutputBytes * MEMORY_PER_OUTPUT_BYTE)
 }
 
 // V8 uses a hash table instead of an array for a larger gap, and for objects that would need a larger array.
@@ -40,8 +48,9 @@ function keyArrayRoom(room: number, key: number): number {
  * About how much memory the value of a JSON text needs. The size of the text alone does not say: a small object such as
  * `{"900":0}` can need 1000 times its text.
  */
-function measure(json: string, costs: MemoryCosts): number {
+function measure(json: string, costs: MemoryCosts): Memory {
   let bytes = json.length * 2
+  let keyArrays = 0
   const commonKeys = new Set<string>()
   // For each open container.
   const rooms: number[] = []
@@ -56,8 +65,8 @@ function measure(json: string, costs: MemoryCosts): number {
       const key = json.slice(start, index)
       if (isIntegerKey(key)) {
         const room = rooms.at(-1) ?? 0
-        const nextRoom = costs.hasKeyArrays ? keyArrayRoom(room, Number(key)) : room
-        bytes += (nextRoom - room) * BYTES_PER_KEY
+        const nextRoom = keyArrayRoom(room, Number(key))
+        keyArrays += (nextRoom - room) * BYTES_PER_KEY
         rooms[rooms.length - 1] = nextRoom
       } else if (!commonKeys.has(key)) {
         if (commonKeys.size < COMMON_KEYS) {
@@ -75,7 +84,7 @@ function measure(json: string, costs: MemoryCosts): number {
       bytes += costs.separator
     }
   }
-  return bytes
+  return { bytes, keyArrays }
 }
 
 /** The index of the quote that ends the JSON string whose text starts at `start`. */
@@ -95,7 +104,12 @@ function stringEnd(json: string, start: number): number {
 }
 
 export function argumentMemory(json: string): number {
-  return measure(json, ARGUMENT_COSTS)
+  return measure(json, ARGUMENT_COSTS).bytes
+}
+
+/** What a copy of the arguments needs in addition. A schema makes one when it returns a new value, as those of zod do. */
+export function copiedKeyMemory(json: string): number {
+  return measure(json, ARGUMENT_COSTS).keyArrays
 }
 
 /**
@@ -210,7 +224,7 @@ export class HeldResults {
       return JSON.parse(json) as unknown
     }
     const read = (): unknown => {
-      const bytes = measure(json, DELIVERY_COSTS)
+      const { bytes } = measure(json, DELIVERY_COSTS)
       if (this.delivered + bytes > this.maxBytes) {
         throw this.refusal(name, this.delivered === 0)
       }

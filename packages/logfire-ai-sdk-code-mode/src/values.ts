@@ -76,7 +76,7 @@ const LARGEST_INTEGER_KEY = String(MAX_ARRAY_INDEX - 1)
 /**
  * `Object.fromEntries` for untrusted integer keys. V8 keeps those in an array with room up to the largest key, so
  * `{"900":0}` needs 12 kB, and keys with gaps can make it convert that array for every key, which takes seconds for a
- * value of 1 MB. An object that once had the largest possible key uses a hash table instead.
+ * value of 1 MB. For keys with many gaps, an object that once had the largest possible key uses a hash table instead.
  */
 export function recordFrom(entries: Iterable<readonly [string, unknown]>): Record<string, unknown> {
   const values = new Map(entries)
@@ -85,7 +85,16 @@ export function recordFrom(entries: Iterable<readonly [string, unknown]>): Recor
   const define = (key: string, value: unknown): void => {
     Object.defineProperty(record, key, { value, enumerable: true, writable: true, configurable: true })
   }
-  const needsTable = !values.has(LARGEST_INTEGER_KEY) && [...values.keys()].some(isIntegerKey)
+  let count = 0
+  let largest = 0
+  for (const key of values.keys()) {
+    if (isIntegerKey(key)) {
+      count += 1
+      largest = Math.max(largest, Number(key))
+    }
+  }
+  // An array is faster for keys without many gaps.
+  const needsTable = largest > count * 2 + 16 && !values.has(LARGEST_INTEGER_KEY)
   if (needsTable) {
     define(LARGEST_INTEGER_KEY, undefined)
   }

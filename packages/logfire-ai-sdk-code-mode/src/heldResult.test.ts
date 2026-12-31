@@ -3,7 +3,7 @@ import type { MontySession } from '@pydantic/monty'
 import { Monty } from '@pydantic/monty'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 
-import { argumentMemory, HeldResults, memoryLimit } from './heldResult'
+import { argumentMemory, copiedKeyMemory, HeldResults, memoryLimit } from './heldResult'
 
 let pool: Monty
 let session: MontySession
@@ -129,15 +129,19 @@ describe('HeldResults', () => {
 describe('the memory estimate', () => {
   const text = (item: string): string => `[${Array.from({ length: 100 }, () => item).join(',')}]`
 
-  test('counts small containers and integer keys for more than their text', () => {
+  test('counts small containers for more than their text', () => {
     expect(argumentMemory(text('"abcdef"'))).toBeLessThan(3000)
     expect(argumentMemory(text('{"a":0}'))).toBeGreaterThan(25_000)
-    expect(argumentMemory(text('{"9":0}'))).toBeGreaterThan(45_000)
-    expect(argumentMemory(text('{"900":0}'))).toBeGreaterThan(1_000_000)
-    expect(argumentMemory(text('{"900":{},"a":0}'))).toBeLessThan(1_200_000)
-    expect(argumentMemory(text('{"1000":0,"2000":0,"3000":0}'))).toBeGreaterThan(2_000_000)
+  })
+
+  test('counts the room up to the largest integer key only for a copy', () => {
+    expect(argumentMemory(text('{"900":0}'))).toBeLessThan(30_000)
+    expect(copiedKeyMemory(text('{"a":0}'))).toBe(0)
+    expect(copiedKeyMemory(text('{"900":0}'))).toBeGreaterThan(1_000_000)
+    expect(copiedKeyMemory(text('{"900":{},"a":0}'))).toBeLessThan(1_200_000)
+    expect(copiedKeyMemory(text('{"1000":0,"2000":0,"3000":0}'))).toBeGreaterThan(2_000_000)
     // V8 uses a hash table for these.
-    expect(argumentMemory(text('{"2024":0}'))).toBeLessThan(30_000)
+    expect(copiedKeyMemory(text('{"2024":0}'))).toBe(0)
   })
 
   test('does not take text for structure', () => {
@@ -151,8 +155,9 @@ describe('the memory estimate', () => {
     expect(argumentMemory(rows((i) => `k${String(i)}`)) - argumentMemory(rows(() => 'k1000'))).toBeGreaterThan(500_000)
   })
 
-  test('grows with a raised toolBytes limit only', () => {
-    expect(memoryLimit(250)).toBe(1_000_000_000)
-    expect(memoryLimit(200_000_000)).toBe(2_000_000_000)
+  test('grows with raised limits only', () => {
+    expect(memoryLimit({ toolBytes: 250, toolOutputBytes: 250 })).toBe(1_000_000_000)
+    expect(memoryLimit({ toolBytes: 200_000_000, toolOutputBytes: 250 })).toBe(2_000_000_000)
+    expect(memoryLimit({ toolBytes: 250, toolOutputBytes: 60_000_000 })).toBe(1_800_000_000)
   })
 })
