@@ -8,6 +8,8 @@ import { ATTR_HTTP_REQUEST_METHOD, ATTR_URL_FULL } from '@opentelemetry/semantic
 import { ATTR_HTTP_METHOD, ATTR_HTTP_URL, ATTR_URL_TEMPLATE } from '@opentelemetry/semantic-conventions/incubating'
 import { scrubSpanForExport } from 'logfire'
 
+import { scrubOriginalValues } from './BrowserUrlSpanProcessor'
+
 /**
  * Returns a low-cardinality template for a request URL, such as `/projects/{id}`, or `undefined`
  * when the application has none for this URL.
@@ -337,7 +339,9 @@ export class LogfireSpanProcessor implements SpanProcessor {
     // OpenTelemetry API rejects non-primitive attribute values. Scrubbing primitives here also covers
     // instrumentation spans, attributes set after creation, events, and links.
     const recordedXPath = span.attributes[ATTR_TARGET_XPATH]
-    scrubSpanForExport(span, { isSafeKey: isBrowserSafeAttribute, namespacePrefixes: BROWSER_SESSION_ATTRIBUTE_PREFIXES })
+    scrubOriginalValues(span, () => {
+      scrubSpanForExport(span, { isSafeKey: isBrowserSafeAttribute, namespacePrefixes: BROWSER_SESSION_ATTRIBUTE_PREFIXES })
+    })
     scrubInteractionMessage(span, recordedXPath)
     this.console?.onEnd(span)
     this.wrapped.onEnd(span)

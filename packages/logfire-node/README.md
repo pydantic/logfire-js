@@ -224,6 +224,13 @@ hook is best-effort only. `unhandledRejection` observes, reports, and flushes on
 the current Logfire path; this SDK does not restore Node's default fatal
 unhandled-rejection behavior.
 
+The two reports are error-level spans named `Uncaught error` and
+`Unhandled promise rejection`. The names are constant, so they never contain the
+error message. The message and stack trace are in the exception attributes and
+the exception event, where scrubbing applies. A
+rejection or thrown value that is not an `Error` is reported under the same
+names, with its string form as `exception.message`.
+
 To own process shutdown yourself, turn the hooks off:
 
 ```ts

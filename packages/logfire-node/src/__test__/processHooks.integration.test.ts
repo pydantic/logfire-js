@@ -214,7 +214,7 @@ describe('process hooks in a Node process', () => {
     const result = await runChild('unhandled-rejection', { sigterm: false })
 
     expect(listenerCounts(result)).toEqual({ after: SDK_LISTENERS_WITHOUT_SIGTERM, before: NO_LISTENERS })
-    expect(exportedNames(result)).toEqual(['nobody handles this'])
+    expect(exportedNames(result)).toEqual(['Unhandled promise rejection'])
     expect(result.code).toBe(0)
   }, 30_000)
 
@@ -223,14 +223,14 @@ describe('process hooks in a Node process', () => {
     // The test exporter writes synchronously inside export(); a network exporter would usually lose this record to the crash.
 
     expect(listenerCounts(result)).toEqual({ after: { ...SDK_LISTENERS, unhandledRejection: 0 }, before: NO_LISTENERS })
-    expect(exportedNames(result)).toEqual(['nobody handles this'])
+    expect(exportedNames(result)).toEqual(['Uncaught error'])
     expect(result.code).toBe(1)
   }, 30_000)
 
   it('with the default hooks, keeps the process alive after an unhandled rejection', async () => {
     const result = await runChild('unhandled-rejection', undefined)
 
-    expect(exportedNames(result)).toEqual(['nobody handles this'])
+    expect(exportedNames(result)).toEqual(['Unhandled promise rejection'])
     expect(result.code).toBe(0)
   }, 30_000)
 
