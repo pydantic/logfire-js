@@ -1,12 +1,21 @@
+import type { TextMapPropagator } from '@opentelemetry/api'
 import type { LogRecordProcessor } from '@opentelemetry/sdk-logs'
 import type { SpanProcessor } from '@opentelemetry/sdk-trace-base'
 
-import { context, diag, DiagConsoleLogger, metrics, propagation, trace } from '@opentelemetry/api'
+import { context, diag, DiagConsoleLogger, metrics, propagation, ROOT_CONTEXT, trace } from '@opentelemetry/api'
 import { logs } from '@opentelemetry/api-logs'
 import { getNodeAutoInstrumentations } from '@opentelemetry/auto-instrumentations-node'
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
-import { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator } from '@opentelemetry/core'
+import {
+  CompositePropagator,
+  getBooleanFromEnv,
+  isTracingSuppressed,
+  suppressTracing,
+  W3CBaggagePropagator,
+  W3CTraceContextPropagator,
+} from '@opentelemetry/core'
 import type { Instrumentation } from '@opentelemetry/instrumentation'
+import type { Resource } from '@opentelemetry/resources'
 import { detectResources, envDetector, resourceFromAttributes } from '@opentelemetry/resources'
 import type { MetricReader } from '@opentelemetry/sdk-metrics'
 import { NodeSDK } from '@opentelemetry/sdk-node'
@@ -27,15 +36,18 @@ import {
 } from '@opentelemetry/semantic-conventions/incubating'
 import { DebugIdSpanProcessor, logfireApiConfig, PendingSpanProcessor, reportError, TailSamplingProcessor, ULIDGenerator } from 'logfire'
 import { getEvalsSpanProcessor } from 'logfire/evals'
-import { configureVariables, shutdownVariables } from 'logfire/vars'
+import { configureVariables, getVariableProvider, variablesGet } from 'logfire/vars'
 
 import type { FleetHook } from './fleet'
 
+import { describeError } from './describeError'
+import { ExportPreparationProcessor, spanValueLengthLimit } from './exportPreparation'
 import { fleetTarget, loadFleet, samplerFromEnv, warnFleetOptionsKept, warnUnmanaged } from './fleet'
 import { logfireConfig } from './logfireConfig'
 import { logfireLogRecordProcessor } from './logsExporter'
 import { NoExtractPropagator } from './noExtractPropagator'
 import { periodicMetricReader } from './metricExporter'
+import { RuntimeScope, ScopedLogRecordProcessor, ScopedSpanProcessor } from './runtimeScope'
 import { logfireSpanProcessor } from './traceExporter'
 import { removeEmptyKeys } from './utils'
 
@@ -55,8 +67,6 @@ export interface LogfireShutdownOptions extends LogfireFlushOptions {
 }
 
 interface ShutdownRuntimeOptions extends LogfireShutdownOptions {
-  retainedInstrumentations?: ReadonlySet<Instrumentation>
-  shutdownVariables?: boolean
   /** Say goodbye to the Fleet server. Not when a new configuration under Fleet takes over: it joins under the same client. */
   stopFleet?: boolean
 }
@@ -73,11 +83,15 @@ const PROCESS_LISTENER_EVENTS = ['beforeExit', 'SIGTERM', 'uncaughtExceptionMoni
 type LogfireSignalListenerState = 'logfire-only' | 'user-listeners-present' | 'logfire-missing-no-others' | 'logfire-missing-with-others'
 
 interface ActiveRuntime {
+  /** The propagator the application had registered, which goes back when this runtime releases its own. */
+  displacedPropagator: TextMapPropagator | undefined
   fleet: FleetHook | undefined
   instrumentations: Instrumentation[]
+  instrumentationsDisabled: boolean
   logRecordProcessors: LogRecordProcessor[]
   metricReaders: MetricReader[]
   processListeners: Partial<ProcessListeners> | undefined
+  scope: RuntimeScope
   sdk: NodeSDK
   shutdownPromise: Promise<void> | undefined
   spanProcessors: SpanProcessor[]
@@ -96,14 +110,16 @@ function safelyDisable(disable: () => void): void {
   try {
     disable()
   } catch (e: unknown) {
-    diag.warn('logfire SDK: error during teardown', e)
+    diag.warn('logfire SDK: error during teardown', describeError(e))
   }
 }
 
-// NodeSDK.start() registers the OTel API globals but its shutdown() never
-// unregisters them, and the API refuses duplicate registration — leaving them
-// behind makes the next start() silently keep routing to this dead runtime.
-function releaseRuntimeGlobals(runtime: ActiveRuntime, retainedInstrumentations?: ReadonlySet<Instrumentation>): void {
+function disableInstrumentations(runtime: ActiveRuntime, retainedInstrumentations?: ReadonlySet<Instrumentation>): void {
+  // A shutdown() that a configure() overtakes gets here second, when the instances can be in use again.
+  if (runtime.instrumentationsDisabled) {
+    return
+  }
+  runtime.instrumentationsDisabled = true
   for (const instrumentation of runtime.instrumentations) {
     // Instances the replacement configuration reuses must keep their patches:
     // disable() flips only the private enabled flag, and registerInstrumentations
@@ -115,6 +131,13 @@ function releaseRuntimeGlobals(runtime: ActiveRuntime, retainedInstrumentations?
       instrumentation.disable()
     })
   }
+}
+
+// NodeSDK.start() registers the OTel API globals but its shutdown() never
+// unregisters them, and the API refuses duplicate registration — leaving them
+// behind makes the next start() silently keep routing to this dead runtime.
+function releaseRuntimeGlobals(runtime: ActiveRuntime, retainedInstrumentations?: ReadonlySet<Instrumentation>): void {
+  disableInstrumentations(runtime, retainedInstrumentations)
   if (globalsRegistrant !== runtime) {
     return
   }
@@ -127,6 +150,9 @@ function releaseRuntimeGlobals(runtime: ActiveRuntime, retainedInstrumentations?
   })
   safelyDisable(() => {
     propagation.disable()
+    if (runtime.displacedPropagator !== undefined) {
+      propagation.setGlobalPropagator(runtime.displacedPropagator)
+    }
   })
   safelyDisable(() => {
     context.disable()
@@ -227,19 +253,22 @@ async function flushRuntime(runtime: ActiveRuntime, deadline: Deadline): Promise
 
 async function forceFlushBestEffort(runtime: ActiveRuntime, reason: string): Promise<void> {
   try {
-    await flushRuntime(runtime, createDeadline(PROCESS_HOOK_LIFECYCLE_TIMEOUT_MILLIS))
+    // Marks everything the flush starts, so the unhandledRejection hook can tell it from application work.
+    await context.with(suppressTracing(context.active()), async () =>
+      flushRuntime(runtime, createDeadline(PROCESS_HOOK_LIFECYCLE_TIMEOUT_MILLIS))
+    )
   } catch (e: unknown) {
-    diag.warn(`logfire SDK: error flushing during ${reason}`, e)
+    diag.warn(`logfire SDK: error flushing during ${reason}`, describeError(e))
   }
 }
 
 function runProcessHookBestEffort(operation: () => Promise<void>, errorMessage: string): void {
   try {
     operation().catch((e: unknown) => {
-      diag.warn(errorMessage, e)
+      diag.warn(errorMessage, describeError(e))
     })
   } catch (e: unknown) {
-    diag.warn(errorMessage, e)
+    diag.warn(errorMessage, describeError(e))
   }
 }
 
@@ -247,23 +276,52 @@ async function shutdownBestEffort(runtime: ActiveRuntime, reason: string): Promi
   try {
     await shutdownRuntime(runtime, { timeoutMillis: PROCESS_HOOK_LIFECYCLE_TIMEOUT_MILLIS })
   } catch (e: unknown) {
-    diag.warn(`logfire SDK: error shutting down during ${reason}`, e)
+    diag.warn(`logfire SDK: error shutting down during ${reason}`, describeError(e))
   }
 }
 
 function getLogfireSignalListenerState(signal: NodeJS.Signals, logfireListener: () => void): LogfireSignalListenerState {
   const listeners = process.listeners(signal)
   const hasLogfireListener = listeners.some((listener) => listener === logfireListener)
+  const othersDecide = listeners.length - (hasLogfireListener ? 1 : 0) > signalExitListenerCount()
 
   if (hasLogfireListener) {
-    return listeners.length === 1 ? 'logfire-only' : 'user-listeners-present'
+    return othersDecide ? 'user-listeners-present' : 'logfire-only'
   }
 
-  return listeners.length === 0 ? 'logfire-missing-no-others' : 'logfire-missing-with-others'
+  return othersDecide ? 'logfire-missing-with-others' : 'logfire-missing-no-others'
+}
+
+/**
+ * Listeners of the `signal-exit` package, which many command line libraries load. They end the process only
+ * when no other listener is left, so Logfire does not count them as handlers of the application. Each major
+ * version publishes how many listeners it has, for the other one to subtract in the same way.
+ */
+function signalExitListenerCount(): number {
+  const emitters = [
+    (globalThis as Record<symbol, unknown>)[Symbol.for('signal-exit emitter')],
+    (process as unknown as Record<string, unknown>)['__signal_exit_emitter__'],
+  ] as ({ count?: unknown } | undefined)[]
+  return emitters.reduce((total, emitter) => total + (typeof emitter?.count === 'number' ? emitter.count : 0), 0)
 }
 
 function shouldReemitSignal(listenerState: LogfireSignalListenerState): boolean {
   return listenerState === 'logfire-only' || listenerState === 'logfire-missing-no-others'
+}
+
+/**
+ * The stream of variable updates keeps the event loop busy, and an application can end its process by letting
+ * the loop empty. The values received so far stay in use.
+ */
+function stopVariableUpdates(): void {
+  // Asking for the provider creates it, which an application without variables does not need. With `variables`
+  // options it exists already.
+  if (logfireConfig.variables === undefined && variablesGet().length === 0) {
+    return
+  }
+  Promise.resolve(getVariableProvider().shutdown?.()).catch((e: unknown) => {
+    diag.warn('logfire SDK: error stopping variable updates', describeError(e))
+  })
 }
 
 async function handleSIGTERM(runtime: ActiveRuntime, listener: () => void): Promise<void> {
@@ -273,17 +331,25 @@ async function handleSIGTERM(runtime: ActiveRuntime, listener: () => void): Prom
     // Another handler owns termination and may still record spans while it drains work, so the
     // SDK stays up for it; its shutdown() call, or beforeExit, shuts the SDK down.
     diag.debug('logfire SDK: flushing on SIGTERM and leaving shutdown to application handlers', listenerState)
+    stopVariableUpdates()
     await forceFlushBestEffort(runtime, 'SIGTERM')
     return
   }
 
+  // Shutting down removes this listener, and a signal-exit listener ends the process when it is the only one
+  // left. The placeholder makes it wait until the last data is sent.
+  const placeholder = () => undefined
+  if (signalExitListenerCount() > 0) {
+    process.on('SIGTERM', placeholder)
+  }
   await shutdownBestEffort(runtime, 'SIGTERM')
+  process.removeListener('SIGTERM', placeholder)
   diag.info('logfire SDK: shutting down')
 
   try {
     process.kill(process.pid, 'SIGTERM')
   } catch (e: unknown) {
-    diag.warn('logfire SDK: error re-emitting SIGTERM', e)
+    diag.warn('logfire SDK: error re-emitting SIGTERM', describeError(e))
   }
 }
 
@@ -294,9 +360,9 @@ async function shutdownRuntime(runtime: ActiveRuntime, options: ShutdownRuntimeO
 
   runtime.shutdownPromise = (async () => {
     removeProcessListeners(runtime)
-    // Must run synchronously before the first await: start() relies on the
-    // globals being free before the replacement NodeSDK registers its own.
-    releaseRuntimeGlobals(runtime, options.retainedInstrumentations)
+    // Before the flush, so that the requests span processors send in it are not traced. A span that a processor
+    // records itself is still exported.
+    disableInstrumentations(runtime)
     const deadline = createDeadline(options.timeoutMillis)
     const errors: unknown[] = []
 
@@ -321,11 +387,15 @@ async function shutdownRuntime(runtime: ActiveRuntime, options: ShutdownRuntimeO
           errors.push(e)
         }
       }
-      const shutdownOperations = [runtime.sdk.shutdown()]
-      if (options.shutdownVariables !== false) {
-        shutdownOperations.push(shutdownVariables())
+      // Only now, and in one synchronous step: while telemetry is still accepted, the application's requests
+      // must keep their context, and with it the marks that exclude some of them from tracing.
+      runtime.scope.close()
+      releaseRuntimeGlobals(runtime)
+      if (!runtime.scope.isReplaced) {
+        // The same state as shutdownVariables(), which resets it later and could reset a newer configuration.
+        configureVariables()
       }
-      errors.push(...(await settleWithDeadline('shutdown', deadline, shutdownOperations)))
+      errors.push(...(await settleWithDeadline('shutdown', deadline, [runtime.sdk.shutdown()])))
 
       if (errors.length === 1) {
         throw errors[0]
@@ -388,18 +458,81 @@ export function start(): void {
   }
 
   const previousRuntime = activeRuntime
-  if (previousRuntime !== undefined) {
-    activeRuntime = undefined
-    removeProcessListeners(previousRuntime)
-    shutdownRuntime(previousRuntime, {
-      retainedInstrumentations: new Set(logfireConfig.instrumentations),
-      shutdownVariables: false,
-      // Kept where the new SDK runs under Fleet too: it governs the new SDK under the same client.
-      stopFleet: fleet === undefined,
-    }).catch((e: unknown) => {
-      diag.warn('logfire SDK: error shutting down previous SDK', e)
-    })
+  if (previousRuntime === undefined) {
+    startRuntime(fleet)
+    return
   }
+
+  activeRuntime = undefined
+  previousRuntime.scope.replace()
+  removeProcessListeners(previousRuntime)
+  // The new SDK can only register its globals once these are free.
+  releaseRuntimeGlobals(previousRuntime, new Set(logfireConfig.instrumentations))
+  try {
+    startRuntime(fleet)
+  } finally {
+    // Kept where the new SDK runs under Fleet too: it governs the new SDK under the same client.
+    drainReplacedRuntime(previousRuntime, fleet === undefined)
+  }
+}
+
+/**
+ * Sends what a replaced runtime still holds and shuts it down. After the new SDK has started, because its
+ * context manager carries the mark that keeps the requests made here out of the new SDK's traces.
+ */
+function drainReplacedRuntime(runtime: ActiveRuntime, stopFleet: boolean): void {
+  context.with(suppressTracing(ROOT_CONTEXT), () => {
+    if (runtime.shutdownPromise !== undefined) {
+      // Its own last collection may be far off, and would include what was measured until then.
+      for (const reader of runtime.metricReaders) {
+        runProcessHookBestEffort(async () => reader.forceFlush(), 'logfire SDK: error flushing metrics of the previous SDK')
+      }
+      return
+    }
+    shutdownRuntime(runtime, { stopFleet }).catch((e: unknown) => {
+      diag.warn('logfire SDK: error shutting down previous SDK', describeError(e))
+    })
+  })
+}
+
+/** The global propagator, which the API reads through an internal method only. A no-op one without fields if there is none. */
+function registeredPropagator(): TextMapPropagator | undefined {
+  // eslint-disable-next-line no-underscore-dangle -- the public API has no way to read it.
+  const registered = (propagation as unknown as { _getGlobalPropagator?: () => TextMapPropagator })._getGlobalPropagator?.()
+  return registered === undefined || registered.fields().length === 0 ? undefined : registered
+}
+
+function startSdk(sdk: NodeSDK, fleet: FleetHook | undefined, resource: Resource): void {
+  if (fleet === undefined) {
+    sdk.start()
+    return
+  }
+  // The Fleet client starts the SDK, so it knows the providers it registers, then puts the
+  // policy's gates on every exporter on them and joins the fleet.
+  const sdkStart: { started: boolean; threw: boolean } = { started: false, threw: false }
+  try {
+    fleet.start(() => {
+      sdkStart.started = true
+      try {
+        sdk.start()
+      } catch (e: unknown) {
+        sdkStart.threw = true
+        throw e
+      }
+    }, resource)
+  } catch (e: unknown) {
+    if (sdkStart.threw) {
+      throw e
+    }
+    warnUnmanaged(`Logfire Fleet could not start (${describeError(e)})`)
+    if (!sdkStart.started) {
+      sdk.start()
+    }
+  }
+}
+
+function startRuntime(fleet: FleetHook | undefined): void {
+  const scope = new RuntimeScope()
 
   // Low-precedence fallback, matching Python Logfire's `fallback_resource_attributes`: every
   // later merge wins, so `resourceAttributes` and `OTEL_RESOURCE_ATTRIBUTES` still override it.
@@ -437,9 +570,12 @@ export function start(): void {
   const basePropagator = new CompositePropagator({
     propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()],
   })
-  const propagator = logfireConfig.distributedTracing ? basePropagator : new NoExtractPropagator(basePropagator)
+  // The API keeps the first registration, so the application's own propagator is wrapped and registered again.
+  const displacedPropagator = logfireConfig.distributedTracing ? undefined : registeredPropagator()
+  const propagator = logfireConfig.distributedTracing ? basePropagator : new NoExtractPropagator(displacedPropagator ?? basePropagator)
 
-  const primarySpanProcessor = logfireSpanProcessor(logfireConfig.console)
+  const valueLengthLimit = spanValueLengthLimit()
+  const primarySpanProcessor = new ScopedSpanProcessor(logfireSpanProcessor(logfireConfig.console, scope), scope)
   // First, so the exporting processors that follow see the debug IDs it adds at span end.
   const spanProcessors: SpanProcessor[] = [new DebugIdSpanProcessor()]
   if (logfireConfig.sampling?.tail) {
@@ -451,8 +587,12 @@ export function start(): void {
   } else {
     spanProcessors.push(primarySpanProcessor, new PendingSpanProcessor(primarySpanProcessor))
   }
-  const evalsSpanProcessor = getEvalsSpanProcessor()
-  spanProcessors.push(evalsSpanProcessor, ...logfireConfig.additionalSpanProcessors)
+  spanProcessors.push(new ScopedSpanProcessor(getEvalsSpanProcessor(), scope))
+  if (logfireConfig.sampling?.tail && logfireConfig.additionalSpanProcessors.length > 0) {
+    // Tail sampling holds spans back from the primary processor, which scrubs them for everything after it.
+    spanProcessors.push(new ScopedSpanProcessor(new ExportPreparationProcessor(valueLengthLimit), scope))
+  }
+  spanProcessors.push(...logfireConfig.additionalSpanProcessors.map((processor) => new ScopedSpanProcessor(processor, scope)))
 
   const headRate = logfireConfig.sampling?.head
   const headSampler =
@@ -460,13 +600,13 @@ export function start(): void {
   // Under Fleet, the live sampler: the SDK's own until the Fleet policy sets a sampling rate or rules.
   const sampler = fleet === undefined ? headSampler : fleet.headSampler(headSampler ?? samplerFromEnv())
 
-  const logProcessor = logfireLogRecordProcessor()
-  const logRecordProcessors = logProcessor === null ? [] : [logProcessor]
+  const logProcessor = logfireLogRecordProcessor(scope)
+  const logRecordProcessors = logProcessor === null ? [] : [new ScopedLogRecordProcessor(logProcessor, scope)]
   const metricReaders =
     logfireConfig.metrics === false
       ? []
       : [
-          periodicMetricReader(),
+          periodicMetricReader(undefined, scope),
           ...(logfireConfig.metrics !== undefined && 'additionalReaders' in logfireConfig.metrics
             ? logfireConfig.metrics.additionalReaders
             : []),
@@ -479,21 +619,26 @@ export function start(): void {
     contextManager,
     idGenerator: new ULIDGenerator(),
     instrumentations,
-    ...(logProcessor ? { logRecordProcessors: [logProcessor] } : {}),
+    ...(logRecordProcessors.length > 0 ? { logRecordProcessors } : {}),
     // Always set: without it, NodeSDK builds an OTLP reader from OTEL_METRICS_EXPORTER even under `metrics: false`.
     metricReaders,
     resource,
     ...(sampler ? { sampler } : {}),
+    // The limit is applied after scrubbing instead.
+    ...(valueLengthLimit === undefined ? {} : { spanLimits: { attributeValueLengthLimit: Infinity } }),
     spanProcessors,
     textMapPropagator: propagator,
   })
 
   const runtime: ActiveRuntime = {
+    displacedPropagator,
     fleet,
     instrumentations,
+    instrumentationsDisabled: false,
     logRecordProcessors,
     metricReaders,
     processListeners: undefined,
+    scope,
     sdk,
     shutdownPromise: undefined,
     spanProcessors,
@@ -505,32 +650,26 @@ export function start(): void {
   // without throwing): last-configure-wins is the accepted policy even when the
   // host app pre-registered its own globals — see PRP 032, Unknowns & Risks.
   globalsRegistrant = runtime
-  if (fleet === undefined) {
-    sdk.start()
-  } else {
-    // The Fleet client starts the SDK, so it knows the providers it registers, then puts the
-    // policy's gates on every exporter on them and joins the fleet.
-    const sdkStart: { started: boolean; threw: boolean } = { started: false, threw: false }
-    try {
-      fleet.start(() => {
-        sdkStart.started = true
-        try {
-          sdk.start()
-        } catch (e: unknown) {
-          sdkStart.threw = true
-          throw e
-        }
-      }, resource)
-    } catch (e: unknown) {
-      if (sdkStart.threw) {
-        throw e
-      }
-      warnUnmanaged(`Logfire Fleet could not start (${String(e)})`)
-      if (!sdkStart.started) {
-        sdk.start()
+  if (!logfireConfig.distributedTracing) {
+    propagation.disable()
+  }
+  try {
+    startSdk(sdk, fleet, resource)
+  } finally {
+    // A start that fails, or does nothing under OTEL_SDK_DISABLED, registers no propagator in its place.
+    if (displacedPropagator !== undefined && registeredPropagator() === undefined) {
+      propagation.setGlobalPropagator(displacedPropagator)
+    }
+  }
+  // A disabled SDK never shuts its processors down, so they stay with the configuration that used them before.
+  if (!getBooleanFromEnv('OTEL_SDK_DISABLED')) {
+    for (const processor of spanProcessors) {
+      if (processor instanceof ScopedSpanProcessor) {
+        processor.claim()
       }
     }
   }
+
   // registerInstrumentations assumes instances arrive enabled from their
   // constructor, so one disabled by an earlier generation's teardown (reuse
   // after a generation gap, or a shutdown() racing this configure) stays
@@ -539,7 +678,7 @@ export function start(): void {
     try {
       instrumentation.enable()
     } catch (e: unknown) {
-      diag.warn('logfire SDK: error enabling instrumentation', e)
+      diag.warn('logfire SDK: error enabling instrumentation', describeError(e))
     }
   }
   // Re-fetch after registration: the previous tracer permanently caches its
@@ -565,29 +704,34 @@ export function start(): void {
         try {
           reportError(UNCAUGHT_ERROR_MESSAGE, error, {})
         } catch (err: unknown) {
-          diag.warn('logfire: failed to report error', err)
+          diag.warn('logfire: failed to report error', describeError(err))
         }
         // `uncaughtExceptionMonitor` preserves Node's default crash behavior, so
         // async flush completion here is best-effort only.
         // eslint-disable-next-line no-void
         void forceFlushBestEffort(runtime, 'uncaughtExceptionMonitor')
       } catch (e: unknown) {
-        diag.warn('logfire SDK: error handling uncaughtExceptionMonitor', e)
+        diag.warn('logfire SDK: error handling uncaughtExceptionMonitor', describeError(e))
       }
     },
     unhandledRejection: (reason: unknown) => {
       try {
+        if (isTracingSuppressed(context.active())) {
+          // A report is exported as well, so a failure of the export itself goes to the diagnostic logger only.
+          diag.warn('logfire: unhandled rejection while exporting', describeError(reason))
+          return
+        }
         diag.error('logfire: caught unhandled rejection')
 
         try {
           reportError(UNHANDLED_REJECTION_MESSAGE, reason, {})
         } catch (err: unknown) {
-          diag.warn('logfire: failed to report error', err)
+          diag.warn('logfire: failed to report error', describeError(err))
         }
         // eslint-disable-next-line no-void
         void forceFlushBestEffort(runtime, 'unhandledRejection')
       } catch (e: unknown) {
-        diag.warn('logfire SDK: error handling unhandledRejection', e)
+        diag.warn('logfire SDK: error handling unhandledRejection', describeError(e))
       }
     },
   }

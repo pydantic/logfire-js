@@ -118,7 +118,7 @@ export interface CodeModeOptions<TOOLS extends ToolSet, RUNTIME_CONTEXT = unknow
   typeCheck?: 'every-snippet' | 'first-snippet' | 'off'
   /**
    * Milliseconds without a `run_code` call before the session is released (default 300,000; `Infinity` disables). It ends
-   * sessions of runs that stopped without `close()`, such as a stream cancelled without an abort signal. A later
+   * sessions of runs that stopped without `close()`, such as a cancelled stream that nothing else reads. A later
    * call gets a fresh session, and the model is told that earlier state is gone.
    */
   idleTimeout?: number
@@ -151,7 +151,11 @@ export interface CodeMode<TOOLS extends ToolSet = ToolSet> extends AsyncDisposab
   readonly tools: { run_code: Tool<RunCodeInput, unknown, RunCodeContext<TOOLS>> }
   /** Ends the session and, if code mode created it, the sandbox pool. Safe to call more than once. */
   close(): Promise<void>
-  /** Closes code mode once a streamText result settles, including on error and abort. */
+  /**
+   * Closes code mode once a streamText result settles, including on error and abort. It reads the result to its end, so
+   * the run also continues after the client disconnects. To stop it then, pass the request's signal to streamText as
+   * `abortSignal`.
+   */
   closeWhenDone(result: { finishReason: PromiseLike<unknown> }): Promise<void>
 }
 
@@ -472,7 +476,9 @@ const DEFAULT_OS_POLICY: OsPolicy = { datetime: 'call_host', sleep: 'call_host',
 const MAX_PENDING_SLEEPS = 100
 
 const SUSPENSION_LIMIT = /^suspension limit [0-9]+ exceeded$/u
-const SANDBOX_LIMIT_MARKERS = ['time limit exceeded', 'memory limit exceeded', 'suspension limit ']
+// Monty ends the whole worker when one allocation, such as a large tool result, passes the memory limit.
+const WORKER_OUT_OF_MEMORY = 'the worker exceeded its memory limit'
+const SANDBOX_LIMIT_MARKERS = ['time limit exceeded', 'memory limit exceeded', WORKER_OUT_OF_MEMORY, 'suspension limit ']
 const TIME_LIMIT_MESSAGE =
   'The code ran longer than its time limit and was stopped, so the session was reset. Re-run any imports, ' +
   'recreate any state you need, and make the code do less work per call.'
@@ -491,7 +497,10 @@ function isDurationExhausted(error: MontyRuntimeError): boolean {
  * inconsistent (docs/limitations/resource_limits.md). Matching a tool's own error by mistake only costs the REPL state.
  */
 function isMemoryExhausted(error: MontyRuntimeError): boolean {
-  return error.exception.typeName === 'MemoryError' && error.display('msg').startsWith('memory limit exceeded')
+  const message = error.display('msg')
+  return (
+    error.exception.typeName === 'MemoryError' && (message.startsWith('memory limit exceeded') || message.startsWith(WORKER_OUT_OF_MEMORY))
+  )
 }
 
 interface Failure {

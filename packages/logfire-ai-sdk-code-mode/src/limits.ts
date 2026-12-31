@@ -30,6 +30,7 @@ export interface CodeModeLimits {
   /**
    * Host interactions per session, which every tool call, sleep and future resolution uses (default 10,000).
    * Monty's own default of 1,000 would end a long agent run partway through.
+   * Logfire Agent Sandboxes has its own limit of 1,000 function calls per session.
    */
   suspensions?: number
 }

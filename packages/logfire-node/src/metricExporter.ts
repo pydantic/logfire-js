@@ -1,14 +1,14 @@
 import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-proto'
-import type { PeriodicExportingMetricReaderOptions, PushMetricExporter } from '@opentelemetry/sdk-metrics'
-import { PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics'
+import type { PeriodicExportingMetricReader, PeriodicExportingMetricReaderOptions, PushMetricExporter } from '@opentelemetry/sdk-metrics'
 
 import { logfireConfig } from './logfireConfig'
+import { RuntimeScope, ScopedMetricReader } from './runtimeScope'
 import { USER_AGENT } from './userAgent'
 import { VoidMetricExporter } from './VoidMetricExporter'
 
 export type PeriodicMetricReaderOptions = Omit<PeriodicExportingMetricReaderOptions, 'exporter'>
 
-export function metricExporter(): PushMetricExporter {
+export function metricExporter(scope: RuntimeScope = new RuntimeScope()): PushMetricExporter {
   if (!logfireConfig.sendToLogfire) {
     return new VoidMetricExporter()
   }
@@ -18,15 +18,15 @@ export function metricExporter(): PushMetricExporter {
     throw new Error('Logfire token is required')
   }
   return new OTLPMetricExporter({
-    headers: logfireConfig.authorizationHeaders,
+    headers: scope.bindHeaders(logfireConfig.authorizationHeaders),
     url: logfireConfig.metricExporterUrl,
     userAgent: USER_AGENT,
   })
 }
 
-export function periodicMetricReader(options?: PeriodicMetricReaderOptions): PeriodicExportingMetricReader {
-  return new PeriodicExportingMetricReader({
-    exporter: metricExporter(),
-    ...options,
-  })
+export function periodicMetricReader(
+  options?: PeriodicMetricReaderOptions,
+  scope: RuntimeScope = new RuntimeScope()
+): PeriodicExportingMetricReader {
+  return new ScopedMetricReader({ exporter: metricExporter(scope), ...options }, scope)
 }

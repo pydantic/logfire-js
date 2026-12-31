@@ -6,6 +6,8 @@ import { getNumberFromEnv, getStringFromEnv } from '@opentelemetry/core'
 import { AlwaysOffSampler, AlwaysOnSampler, ParentBasedSampler, TraceIdRatioBasedSampler } from '@opentelemetry/sdk-trace-base'
 import { createRequire } from 'node:module'
 
+import { describeError } from './describeError'
+
 /** The contract version of `@pydantic/logfire-fleet-otel`'s `LogfireFleet` this SDK calls. */
 export const FLEET_CONTRACT = 1
 
@@ -143,7 +145,7 @@ export function loadFleet(options: FleetOptions, env: NodeJS.ProcessEnv = proces
       missing
         ? `Logfire Fleet needs ${FLEET_PACKAGE}: \`npm install ${FLEET_PACKAGE}\`. If it is installed, a bundler or ` +
             `file tracer left it out of the deployment: pass it in, as \`fleet: { client }\`, and keep it external to a bundle`
-        : `${FLEET_PACKAGE} could not be loaded (${String(e)})`
+        : `${FLEET_PACKAGE} could not be loaded (${describeError(e)})`
     )
     return undefined
   }
@@ -161,7 +163,7 @@ export function loadFleet(options: FleetOptions, env: NodeJS.ProcessEnv = proces
   try {
     return fleet.logfireFleet(clientOptions)
   } catch (e: unknown) {
-    warnUnmanaged(`the Fleet client could not start (${String(e)})`)
+    warnUnmanaged(`the Fleet client could not start (${describeError(e)})`)
     return undefined
   }
 }
