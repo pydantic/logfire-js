@@ -487,7 +487,7 @@ describe('TailSamplingProcessor', () => {
     expect(downstream.calls).toHaveLength(3)
   })
 
-  test('emits pending spans for accepted traces and later children accepted from onStart', () => {
+  test('emits pending spans for accepted traces and later children accepted from onStart', async () => {
     const downstream = makeProcessor()
     const processor = new TailSamplingProcessor(
       downstream,
@@ -507,6 +507,7 @@ describe('TailSamplingProcessor', () => {
       startTime: [1001, 0],
     })
     processor.onStart(childA, ROOT_CONTEXT)
+    await Promise.resolve()
     expect(getPendingSpanNames(downstream.calls)).toEqual(['root', 'child a'])
 
     const childB = makeSpan({
@@ -517,10 +518,11 @@ describe('TailSamplingProcessor', () => {
       startTime: [1002, 0],
     })
     processor.onStart(childB, ROOT_CONTEXT)
+    await Promise.resolve()
     expect(getPendingSpanNames(downstream.calls)).toEqual(['root', 'child a', 'child b'])
   })
 
-  test('emits pending spans when a duration-threshold tail callback accepts a deferred trace', () => {
+  test('emits pending spans when a duration-threshold tail callback accepts a deferred trace', async () => {
     const downstream = makeProcessor()
     const tail = levelOrDuration({ durationThreshold: 2.0 }).tail
     if (tail === undefined) {
@@ -542,6 +544,7 @@ describe('TailSamplingProcessor', () => {
     })
     processor.onStart(child, ROOT_CONTEXT)
 
+    await Promise.resolve()
     expect(getPendingSpanNames(downstream.calls)).toEqual(['root', 'slow child'])
   })
 
@@ -595,7 +598,7 @@ describe('TailSamplingProcessor', () => {
     ])
   })
 
-  test('emits pending spans for later children after acceptance from onEnd', () => {
+  test('emits pending spans for later children after acceptance from onEnd', async () => {
     const downstream = makeProcessor()
     const processor = new TailSamplingProcessor(downstream, (info) => (info.event === 'end' && info.span.name === 'child a' ? 1.0 : 0.0), {
       deferredProcessor: new PendingSpanProcessor(downstream, { idGenerator: makeIdGenerator() }),
@@ -614,6 +617,7 @@ describe('TailSamplingProcessor', () => {
     processor.onStart(childA, ROOT_CONTEXT)
     childA.setRecording(false)
     processor.onEnd(childA)
+    await Promise.resolve()
     expect(getPendingSpanNames(downstream.calls)).toEqual(['root'])
     expect(downstream.calls).toContainEqual({ event: 'end', span: childA })
 
@@ -625,6 +629,7 @@ describe('TailSamplingProcessor', () => {
       startTime: [1002, 0],
     })
     processor.onStart(childB, ROOT_CONTEXT)
+    await Promise.resolve()
     expect(getPendingSpanNames(downstream.calls)).toEqual(['root', 'child b'])
   })
 
@@ -767,7 +772,7 @@ describe('TailSamplingProcessor', () => {
     expect(getPendingSpanNames(downstream.calls)).toEqual(['manual root'])
   })
 
-  test('emits a pending span for a child that starts after its accepted root ended', () => {
+  test('emits a pending span for a child that starts after its accepted root ended', async () => {
     const downstream = makeProcessor()
     const processor = new TailSamplingProcessor(downstream, () => 1.0, {
       deferredProcessor: new PendingSpanProcessor(downstream, { idGenerator: makeIdGenerator() }),
@@ -775,6 +780,7 @@ describe('TailSamplingProcessor', () => {
 
     const root = makeSpan({ attributes: { [ATTRIBUTES_SPAN_TYPE_KEY]: 'span' }, name: 'root', startTime: [1000, 0] })
     processor.onStart(root, ROOT_CONTEXT)
+    await Promise.resolve()
     expect(getPendingSpanNames(downstream.calls)).toEqual(['root'])
 
     root.setRecording(false)
@@ -789,10 +795,11 @@ describe('TailSamplingProcessor', () => {
       startTime: [1001, 0],
     })
     processor.onStart(lateChild, ROOT_CONTEXT)
+    await Promise.resolve()
     expect(getPendingSpanNames(downstream.calls)).toEqual(['root', 'late child'])
   })
 
-  test('bypasses the tail callback for a remote parent and emits pending spans for the span and its children', () => {
+  test('bypasses the tail callback for a remote parent and emits pending spans for the span and its children', async () => {
     const downstream = makeProcessor()
     const tail = vi.fn<() => number>(() => 0.0)
     const processor = new TailSamplingProcessor(downstream, tail, {
@@ -821,6 +828,7 @@ describe('TailSamplingProcessor', () => {
       traceId: remoteParent.traceId,
     })
     processor.onStart(child, ROOT_CONTEXT)
+    await Promise.resolve()
     processor.onEnd(child)
     processor.onEnd(entry)
 
@@ -959,6 +967,60 @@ describe('TailSamplingProcessor', () => {
     diagError.mockRestore()
   })
 
+  test('does not run the callback for spans that the callback starts itself', () => {
+    const downstream = makeProcessor()
+    const checked: string[] = []
+    const root = makeSpan({ name: 'root' })
+    const logged = makeSpan({ name: 'logged', parentSpanContext: root.spanContext(), spanId: 'logged0000000000' })
+    const processor: TailSamplingProcessor = new TailSamplingProcessor(downstream, ({ event, span }) => {
+      checked.push(`${span.name} ${event}`)
+      // A limit, so that a failure of this test ends.
+      if (checked.length < 10) {
+        processor.onStart(logged, ROOT_CONTEXT)
+        processor.onEnd(logged)
+      }
+      return event === 'end' ? 1.0 : 0.0
+    })
+
+    processor.onStart(root, ROOT_CONTEXT)
+    processor.onEnd(root)
+
+    expect(checked).toEqual(['root start', 'root end'])
+    // The span logged from the callback is still exported with the trace that was kept.
+    expect(downstream.calls.filter(({ event, span }) => event === 'end' && span === logged)).toHaveLength(2)
+  })
+
+  test('a processor that fails on one buffered span still receives the others', () => {
+    const diagError = vi.spyOn(diag, 'error').mockImplementation(() => undefined)
+    const ended: string[] = []
+    const failure = new Error('export failed')
+    const downstream = makeProcessor()
+    vi.mocked(downstream.onEnd).mockImplementation((span) => {
+      ended.push(span.name)
+      if (span.name === 'broken') {
+        throw failure
+      }
+    })
+    const processor = new TailSamplingProcessor(downstream, ({ span }) => (span.name === 'keep' ? 1.0 : 0.0))
+    const root = makeSpan({ name: 'root' })
+    const broken = makeSpan({ name: 'broken', parentSpanContext: root.spanContext(), spanId: 'broken0000000000' })
+    const sibling = makeSpan({ name: 'sibling', parentSpanContext: root.spanContext(), spanId: 'sibling000000000' })
+    const keep = makeSpan({ name: 'keep', parentSpanContext: root.spanContext(), spanId: 'keep000000000000' })
+
+    processor.onStart(root, ROOT_CONTEXT)
+    for (const span of [broken, sibling]) {
+      processor.onStart(span, ROOT_CONTEXT)
+      processor.onEnd(span)
+    }
+    expect(() => {
+      processor.onStart(keep, ROOT_CONTEXT)
+    }).not.toThrow()
+
+    expect(ended).toEqual(['broken', 'sibling'])
+    expect(diagError.mock.calls).toEqual([['logfire: processing a buffered span failed', failure]])
+    diagError.mockRestore()
+  })
+
   test('still reaches the deferred processor when the wrapped one rejects', async () => {
     const downstream = makeProcessor()
     const flushFailure = new Error('flush failed')
@@ -980,9 +1042,9 @@ describe('TailSamplingProcessor', () => {
   test('reports a rejection whose value is undefined, and keeps a first rejection of null', async () => {
     const downstream = makeProcessor()
     vi.mocked(downstream.forceFlush).mockRejectedValueOnce(undefined)
-    vi.mocked(downstream.shutdown).mockRejectedValueOnce(null)
+    vi.mocked(downstream.shutdown).mockRejectedValueOnce(new Error('wrapped shutdown failed'))
     const deferred = makeProcessor()
-    vi.mocked(deferred.shutdown).mockRejectedValueOnce(new Error('deferred shutdown failed'))
+    vi.mocked(deferred.shutdown).mockRejectedValueOnce(null)
     const processor = new TailSamplingProcessor(downstream, () => 1.0, { deferredProcessor: deferred })
 
     // `undefined` is a legal rejection value; reading the value as the failure sentinel would
@@ -992,7 +1054,7 @@ describe('TailSamplingProcessor', () => {
 
     // A first rejection of `null` wins over the second failure like any other first failure.
     await expect(processor.shutdown()).rejects.toEqual(new Error('null'))
-    expect(deferred.shutdown).toHaveBeenCalledTimes(1)
+    expect(downstream.shutdown).toHaveBeenCalledTimes(1)
   })
 
   test('shutdown with deferred pending processor does not double-shutdown the wrapped processor', async () => {

@@ -4,6 +4,7 @@ import { ceilCodePointBoundary, floorCodePointBoundary } from '../../formatter'
 import { attributeJsonReplacer } from '../../serializeAttributes'
 import { Evaluator } from '../Evaluator'
 import { registerEvaluator } from '../registry'
+import { keepSensitive } from '../scrubbing'
 import { deepEqual } from './Equals'
 
 /**
@@ -80,7 +81,10 @@ export class Contains extends Evaluator {
       if (ok) {
         return { value: true }
       }
-      return { reason: `Output string ${truncatedRepr(a, 100)} does not contain expected string ${truncatedRepr(b, 100)}`, value: false }
+      return {
+        reason: `Output string ${truncatedRepr(a, 100, String(output))} does not contain expected string ${truncatedRepr(b, 100, String(this.value))}`,
+        value: false,
+      }
     }
     if (Array.isArray(output)) {
       for (const item of output) {
@@ -190,7 +194,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-function truncatedRepr(value: unknown, maxLength: number): string {
+function truncatedRepr(value: unknown, maxLength: number, original = value): string {
   // `JSON.stringify` is not total, and both of its gaps arrive here as the evaluated output. It
   // hands back `undefined` rather than a string for `undefined`, a function or a symbol, and the
   // length check below reads `.length` outside the try, so an absent property took the evaluator
@@ -198,11 +202,13 @@ function truncatedRepr(value: unknown, maxLength: number): string {
   // `String(value)` flattened a whole object to `[object Object]` and lost the diagnostic; the
   // shared replacer carries the value instead.
   const repr = stringifyRepr(value)
+  const originalRepr = original === value ? repr : stringifyRepr(original)
   if (repr.length <= maxLength) {
-    return repr
+    return keepSensitive(repr, originalRepr)
   }
   const half = Math.floor(maxLength / 2)
-  return `${repr.slice(0, floorCodePointBoundary(repr, half))}...${repr.slice(ceilCodePointBoundary(repr, repr.length - half))}`
+  const excerpt = `${repr.slice(0, floorCodePointBoundary(repr, half))}...${repr.slice(ceilCodePointBoundary(repr, repr.length - half))}`
+  return keepSensitive(excerpt, originalRepr)
 }
 
 function stringifyRepr(value: unknown): string {

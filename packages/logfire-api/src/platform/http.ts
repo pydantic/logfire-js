@@ -64,6 +64,8 @@ export class PlatformAPIClient {
       const init: RequestInit = {
         headers,
         method: options.method ?? (options.body === undefined ? 'GET' : 'POST'),
+        // The base URL is configured explicitly, so a redirect is a configuration mistake that should be visible.
+        redirect: 'manual',
         signal: controller.signal,
       }
       if (options.body !== undefined) {
@@ -72,6 +74,12 @@ export class PlatformAPIClient {
       const response = await this.fetchImpl(this.buildUrl(path, options.query), init)
       if (response.status === 304) {
         return { notModified: true }
+      }
+      // Browsers hide the status of a redirect that they do not follow.
+      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+        throw new PlatformTransportError(
+          'Logfire platform API responded with a redirect, which is not followed. Set the base URL to the final URL of the API.'
+        )
       }
       if (!response.ok) {
         throw new PlatformHTTPError(response.status, response.statusText, await parseErrorDetail(response))
@@ -101,13 +109,22 @@ export class PlatformAPIClient {
   private buildHeaders(): Headers {
     const headers = new Headers()
     headers.set('Accept', 'application/json')
-    headers.set('Authorization', `bearer ${this.apiKey}`)
+    try {
+      headers.set('Authorization', `bearer ${this.apiKey}`)
+    } catch {
+      // The runtime's own error quotes the whole header value.
+      throw new PlatformConfigurationError('The Logfire API key contains characters that are not allowed in an HTTP header')
+    }
     headers.set('Content-Type', 'application/json')
     return headers
   }
 
   private buildUrl(path: string, query: PlatformRequestOptions['query']): string {
     const normalizedPath = path.startsWith('/') ? path : `/${path}`
+    // `encodeURIComponent` keeps dots, and `URL` resolves dot segments, so such an id would address another endpoint.
+    if (/\/(?:\.{1,2})?(?:\/|$)/u.test(normalizedPath.replace(/\?.*$/u, '').replace(/\/$/u, ''))) {
+      throw new PlatformConfigurationError("Logfire platform API identifiers must not be empty, '.', or '..'")
+    }
     const url = new URL(`${this.baseUrl}${normalizedPath}`)
     if (query !== undefined) {
       for (const [key, value] of Object.entries(query)) {

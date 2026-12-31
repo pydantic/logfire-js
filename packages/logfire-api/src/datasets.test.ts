@@ -240,6 +240,39 @@ describe('hosted datasets API client', () => {
     expect(calls[0]?.url).toBe('https://example.com/v1/datasets/dataset%2Fname/cases/case%2Fname/')
   })
 
+  it.each(['', '.', '..'])('rejects the id %j, which would address another endpoint', async (id) => {
+    const calls: CapturedRequest[] = []
+    const client = new LogfireAPIClient({ apiKey: 'lf-api-key', baseUrl: 'https://example.com', fetch: fetchSequence(calls, []) })
+
+    await expect(client.deleteCase('test-dataset', id)).rejects.toThrow(DatasetConfigurationError)
+    await expect(client.getDataset(id)).rejects.toThrow("identifiers must not be empty, '.', or '..'")
+    expect(calls).toEqual([])
+  })
+
+  it('reports an API key that is not a valid header value without quoting it', async () => {
+    const client = new LogfireAPIClient({
+      apiKey: 'lf-first-line\nsecond-line',
+      baseUrl: 'https://example.com',
+      fetch: fetchSequence([], []),
+    })
+
+    const error: unknown = await client.listDatasets().catch((reason: unknown) => reason)
+
+    expect(error).toBeInstanceOf(DatasetConfigurationError)
+    expect((error as Error).message).toBe('The Logfire API key contains characters that are not allowed in an HTTP header')
+  })
+
+  it('does not follow redirects', async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response(null, { headers: { Location: 'https://sso.test/' }, status: 302 }))
+    const client = new LogfireAPIClient({ apiKey: 'lf-api-key', baseUrl: 'https://example.com', fetch: fetchImpl })
+
+    await expect(client.listDatasets()).rejects.toThrow('Logfire platform API responded with a redirect, which is not followed.')
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(fetchImpl.mock.lastCall?.[1]?.redirect).toBe('manual')
+  })
+
   it('maps 404 dataset and case responses to domain errors', async () => {
     const datasetClient = new LogfireAPIClient({
       apiKey: 'lf-api-key',

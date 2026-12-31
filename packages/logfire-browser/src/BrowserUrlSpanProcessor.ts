@@ -155,7 +155,13 @@ function restoreOriginals(target: object | undefined, path: readonly unknown[], 
   return restored
 }
 
+// `logfire` writes this instead of the text that a custom pattern matched.
+const CUSTOM_PATTERN_LABEL = 'custom pattern'
+
 function isDefaultMatch(text: string): boolean {
+  if (text === CUSTOM_PATTERN_LABEL) {
+    return true
+  }
   // The trailing space keeps the scrubber from exempting a value that is only the matched word.
   const [, notes] = new LogfireAttributeScrubber().scrubValue([], `${text} `)
   return notes[0]?.matched_substring === text
