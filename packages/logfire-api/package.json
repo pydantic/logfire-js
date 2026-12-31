@@ -29,7 +29,7 @@
     "stats",
     "monitoring"
   ],
-  "version": "0.28.5",
+  "version": "0.28.6",
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",

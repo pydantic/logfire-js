@@ -1,5 +1,11 @@
 # @pydantic/logfire-api
 
+## 0.28.6
+
+### Patch Changes
+
+- 97dcdf3: Require `js-yaml` 4.3.3 or later, so that a crafted YAML eval dataset can no longer exhaust memory ([GHSA-2xrw-5p2q-h55j](https://github.com/advisories/GHSA-2xrw-5p2q-h55j)).
+
 ## 0.28.5
 
 ### Patch Changes
