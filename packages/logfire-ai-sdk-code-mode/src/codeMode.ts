@@ -29,7 +29,19 @@ import { resolveLimits } from './limits'
 import { pyIsBuiltin } from './python'
 import { CODE_DESCRIPTION, osRestriction, RESTART_DESCRIPTION, RUN_CODE_TOOL_NAME, runCodeDescription } from './prompt'
 import { toolStubs } from './stubs'
-import { byteLength, cutMiddle, describeStartedCalls, forModel, fromSandbox, preview, ValueTooLargeError } from './values'
+import {
+  boundedJson,
+  byteLength,
+  cutMiddle,
+  describeStartedCalls,
+  forModel,
+  fromSandbox,
+  MAX_DEPTH,
+  preview,
+  unsupportedInput,
+  ValueTooDeepError,
+  ValueTooLargeError,
+} from './values'
 
 /** Where code runs: a pool such as `agentSandboxes()`, `MontyRemote.create()` or `Monty.create()`. */
 export interface Sandboxes {
@@ -196,6 +208,9 @@ function keywordArguments(name: string, args: unknown[], maxBytes: number): Reco
     if (error instanceof ValueTooLargeError) {
       throw pythonError('ValueError', toolInputTooLarge(name, maxBytes))
     }
+    if (error instanceof ValueTooDeepError) {
+      throw pythonError('ValueError', `The arguments to ${name}() are nested more than ${String(MAX_DEPTH)} levels deep.`)
+    }
     throw error
   }
 }
@@ -213,30 +228,9 @@ function toolInputTooLarge(name: string, maxBytes: number): string {
   return `The arguments to ${name}() are more than ${String(maxBytes)} bytes of JSON, over the limit for one call.`
 }
 
-// `JSON.stringify` writes a Map or a Set as `{}`. They become a dict and a list, as `fromSandbox` converts the
-// Python dicts and sets that sandbox code passes to a tool. Each collection converts to one object per
-// serialization, so the cycle check of `JSON.stringify` also sees a cycle that runs only through Maps and Sets.
-function jsonCollections(): (key: string, value: unknown) => unknown {
-  const converted = new Map<Map<unknown, unknown> | Set<unknown>, unknown>()
-  return (_key, value) => {
-    if (!(value instanceof Map || value instanceof Set)) {
-      return value
-    }
-    let json = converted.get(value)
-    if (json === undefined) {
-      json =
-        value instanceof Map
-          ? Object.fromEntries([...(value as Map<unknown, unknown>)].map(([key, item]) => [String(key), item]))
-          : [...(value as Set<unknown>)]
-      converted.set(value, json)
-    }
-    return json
-  }
-}
-
-/** The JSON a tool result is sent as. Throws for a value with no JSON form, such as a bigint or a cycle. */
-function toolOutputJson(output: unknown): string {
-  const json = JSON.stringify(output ?? null, jsonCollections()) as string | undefined
+/** The JSON a tool result is sent as. Throws for one over the limits, or with no JSON form, such as a bigint or a cycle. */
+function toolOutputJson(output: unknown, maxBytes: number): string {
+  const json = boundedJson(output ?? null, maxBytes)
   // A function, a symbol, or a `toJSON()` that returns undefined gives no JSON text, and no error.
   if (json === undefined) {
     throw new TypeError(
@@ -810,6 +804,14 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
     try {
       result = forModel(fromSandbox(value, outputBytes))
     } catch (error) {
+      if (error instanceof ValueTooDeepError) {
+        throw new Error(
+          `The result is nested more than ${String(MAX_DEPTH)} levels deep, over the limit for what one snippet returns. ` +
+            'The code ran and its variables are still defined, so return a flatter value from them.' +
+            (replayed ? `\n\n${SESSION_RESET_MESSAGE}` : ''),
+          { cause: error }
+        )
+      }
       throw error instanceof ValueTooLargeError ? tooLarge : error
     }
     // Printed output is already cut at the same cap, so the cap applies to the result on its own. The conversion's
@@ -952,6 +954,10 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
     if (byteLength(JSON.stringify(kwargs)) > limits.toolInputBytes) {
       throw pythonError('ValueError', toolInputTooLarge(pythonName, limits.toolInputBytes))
     }
+    const unsupported = unsupportedInput(kwargs)
+    if (unsupported !== undefined) {
+      throw pythonError('ValueError', `The arguments to ${pythonName}() ${unsupported}.`)
+    }
     const validated = await untilAborted(Promise.resolve(asSchema(target.inputSchema).validate?.(kwargs)), snippet.signal)
     if (validated !== undefined && !validated.success) {
       throw pythonError('ValueError', `Invalid arguments for ${pythonName}(): ${validationMessage(validated.error)}`)
@@ -1028,24 +1034,26 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
           record.status = 'returned'
           let json: string
           try {
-            json = toolOutputJson(output)
+            json = toolOutputJson(output, limits.toolOutputBytes)
           } catch (error) {
-            const reason = error instanceof RangeError ? 'it is nested too deeply or contains itself' : errorMessage(error)
+            if (error instanceof ValueTooLargeError) {
+              record.outputPreview = `<more than ${String(limits.toolOutputBytes)} bytes, over the limit>`
+              throw pythonError(
+                'ValueError',
+                `${pythonName}() returned more than ${String(limits.toolOutputBytes)} bytes of JSON, over the limit for one call. ` +
+                  'The call ran, so do not repeat it to get the same result.'
+              )
+            }
+            const reason =
+              error instanceof ValueTooDeepError
+                ? `it is nested more than ${String(MAX_DEPTH)} levels deep`
+                : error instanceof RangeError
+                  ? 'it is nested too deeply or contains itself'
+                  : validationMessage(error)
             record.outputPreview = '<not JSON>'
             throw pythonError(
               'ValueError',
               `${pythonName}() returned a value that cannot be sent to the sandbox as JSON: ${reason}. ` +
-                'The call ran, so do not repeat it to get the same result.'
-            )
-          }
-          // Sized before it is parsed or kept, so sandbox code that catches the error and calls again cannot pile
-          // up rejected results on the host.
-          const outputBytes = byteLength(json)
-          if (outputBytes > limits.toolOutputBytes) {
-            record.outputPreview = `<${String(outputBytes)} bytes, over the limit>`
-            throw pythonError(
-              'ValueError',
-              `${pythonName}() returned ${String(outputBytes)} bytes of JSON, over the ${String(limits.toolOutputBytes)}-byte limit for one call. ` +
                 'The call ran, so do not repeat it to get the same result.'
             )
           }
