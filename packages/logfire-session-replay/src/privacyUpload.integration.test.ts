@@ -390,3 +390,114 @@ it('keeps secrets out of message copies that look like frames', async () => {
     }))
   )
 })
+
+it('checks each URL policy independently, including quoted credentials without queries', async () => {
+  const { body, events } = await recordUpload(
+    (replay) => {
+      replay.captureError('GET /public?x= then /private?code=fixtureA')
+      replay.captureError("fetch('https://john:fixtureB@private.test/path')")
+    },
+    { redactUrlPatterns: [/^\/private\?code=fixtureA$/u, /^https:\/\/john:fixtureB@private\.test\/path$/u] }
+  )
+  expect(body).not.toContain('fixture')
+  expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual([
+    { tag: CustomTag.Error, payload: { message: 'GET /public?x= then http://localhost:3000/private' } },
+    { tag: CustomTag.Error, payload: { message: "fetch('https://private.test/path')" } },
+  ])
+})
+
+it('checks original query labels and formatted console context before removing URLs', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  try {
+    const { body, events } = await recordUpload(
+      (replay) => {
+        replay.captureError('GET /x?password=\nfixtureA')
+        console.warn('GET /x?password', 'fixtureB')
+        console.warn('pass%s=%s', 'word', 'fixtureC')
+        console.warn('%s%s: %s', 'pass', 'word', 'fixtureD')
+        console.warn('pass%cword=%s', 'color: red', 'fixtureE')
+        console.warn(['GET /x?password', 'fixtureF'])
+        console.warn('GET /x?pin_label', 'fixtureG')
+        console.warn('api', 'key', 'fixtureH')
+        console.warn('GET /x?code=', 'fixtureI')
+        console.warn(['GET /x?code=', 'fixtureJ'])
+        console.warn('GET /x?q=hello%20world', 'status 404')
+      },
+      { captureConsole: true, scrubber: new LogfireAttributeScrubber(['pin_label']) }
+    )
+    expect(body).not.toContain('fixture')
+    expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual([
+      { tag: CustomTag.Error, payload: { message: '[Scrubbed]' } },
+      ...[2, 3, 4, 3, 1, 2, 3, 2, 1].map((length) => ({
+        tag: CustomTag.Console,
+        payload: { level: 'warn', args: Array<string>(length).fill('[Scrubbed]') },
+      })),
+      { tag: CustomTag.Console, payload: { level: 'warn', args: ['GET http://localhost:3000/x', 'status 404'] } },
+    ])
+  } finally {
+    warn.mockRestore()
+  }
+})
+
+it('recognizes the message in an automatic stack despite a browser prefix', async () => {
+  const { body, events } = await recordUpload(() => {
+    const error = new Error('password:\n    at fixture (/app.js:1:2)')
+    error.stack = `Error: ${error.message}\n    at load (/app.js:3:4)`
+    window.dispatchEvent(new ErrorEvent('error', { error, message: `Uncaught Error: ${error.message}` }))
+  })
+  expect(body).not.toContain('fixture')
+  expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual([
+    { tag: CustomTag.Error, payload: { message: '[Scrubbed]', stack: '[Scrubbed]\n    at load (/app.js:3:4)' } },
+  ])
+})
+
+it('does not inject private page paths into relative URLs in error or console text', async () => {
+  const initial = location.href
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  try {
+    history.replaceState(null, '', '/reset/fixtureA/fixtureB')
+    const { body, events } = await recordUpload(
+      (replay) => {
+        replay.captureError('GET ?code=fixtureC')
+        console.warn('GET #code=fixtureD')
+        replay.captureError('GET checkout?code=fixtureE')
+      },
+      { captureConsole: true, transformUrl: (url) => url.replace(/\/reset\/.*/u, '/reset') }
+    )
+    expect(body).not.toContain('fixture')
+    expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual([
+      { tag: CustomTag.Error, payload: { message: 'GET http://localhost:3000/' } },
+      { tag: CustomTag.Console, payload: { level: 'warn', args: ['GET http://localhost:3000/'] } },
+      { tag: CustomTag.Error, payload: { message: 'GET http://localhost:3000/checkout' } },
+    ])
+  } finally {
+    history.replaceState(null, '', initial)
+    warn.mockRestore()
+  }
+})
+
+it('preserves unchanged JSON text and large integer literals with scrubbing off', async () => {
+  const message = ' [ 9007199254740993, "password" ]'
+  const { events } = await recordUpload(
+    (replay) => {
+      replay.captureError(message)
+    },
+    { scrubber: NoopScrubber, redactUrlPatterns: [] }
+  )
+  expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual([
+    { tag: CustomTag.Error, payload: { message } },
+  ])
+})
+
+it('preserves frame locations for percent-encoded queries and drops shadowed JSON fields', async () => {
+  const { body, events } = await recordUpload((replay) => {
+    replay.captureError({ message: 'boom', stack: 'Error: boom\n    at run (/app?foo=%cd:1:2)' })
+    replay.captureError(String.raw`{"a":"pass\u0077ord=fixtureA","a":0}`)
+    replay.captureError(String.raw`{"a":"xyz\u003fcode=fixtureB","a":0}`)
+  })
+  expect(body).not.toContain('fixture')
+  expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual([
+    { tag: CustomTag.Error, payload: { message: 'boom', stack: 'Error: boom\n    at run (http://localhost:3000/app:1:2)' } },
+    ...Array.from({ length: 2 }, () => ({ tag: CustomTag.Error, payload: { message: '{"a":0}' } })),
+  ])
+})

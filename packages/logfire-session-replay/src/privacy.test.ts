@@ -333,3 +333,25 @@ describe('truncateText', () => {
     expect(cutText('abc\u{1F600}def', 4)).toEqual(['abc', 5])
   })
 })
+
+it('only withholds an ambiguous tail for a URL selected by the policy', () => {
+  const text = 'GET /public?code= fixture then /private?code=fixture'
+  expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe('GET https://app.example.test/public')
+  expect(redactUrlsInText(text, [/^\/private/u], baseUrl)).toBe('GET /public?code= fixture then https://app.example.test/private')
+})
+
+it('reconsiders quoted candidates inside excluded URL tokens', () => {
+  expect(redactUrlsInText('GET /public?x=abc,"/private?code=fixture"', [/^\/private/u], baseUrl)).toBe(
+    'GET /public?x=abc,"https://app.example.test/private"'
+  )
+})
+
+it('starts each line independently after discarding an ambiguous query tail', () => {
+  const text = 'GET /public?code= fixture\nGET /private?code=fixture'
+  expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe('GET https://app.example.test/public\nGET https://app.example.test/private')
+})
+
+it('bounds repeated scans of overlapping malformed queries', () => {
+  const text = ' /public?x=['.repeat(5000) + ' then /private?code=fixture'
+  expect(redactUrlsInText(text, [/^\/private/u], baseUrl)).toBe('[REDACTED]')
+})

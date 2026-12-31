@@ -57,3 +57,27 @@ it('keeps frame locations outside queries and applies each policy independently'
     { numRuns: 500 }
   )
 })
+
+it('matches only the requested URL after an excluded URL, with or without a query', () => {
+  fc.assert(
+    fc.property(
+      fc.constantFrom('/public?x=', '/public?x=""', '/public?x=[]', '/public?x=one', '/public#x=', '/public?x=[bad', '/public?x="bad'),
+      fc.oneof(wrapper, fc.constant(["fetch('", "', {})"])),
+      fc.constantFrom('https://john:fixture@private.test/path', '//john:fixture@private.test/path'),
+      fc.constantFrom('', '?code=fixture', '#code=fixture'),
+      (first, [left, right], base, tail) => {
+        const prefix = 'GET ' + first + ' then ' + left
+        const url = base + tail
+        expect(
+          replaceUrlsInText(
+            prefix + url + right,
+            () => '[removed]',
+            false,
+            (candidate) => candidate === url
+          )
+        ).toBe(prefix + '[removed]' + right)
+      }
+    ),
+    { numRuns: 500 }
+  )
+})

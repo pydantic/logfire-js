@@ -21,7 +21,8 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
     return event
   }
   const fields = payload as Record<string, unknown>
-  const baseUrl = window.location.href
+  // A relative URL in text must never inherit sensitive segments from the page path.
+  const baseUrl = window.location.origin === 'null' ? window.location.href : window.location.origin
   const call = { sensitive: false }
   const scrub = (value: string, path: (string | number)[]): string => {
     const result = scrubber.scrubText(path, value)
@@ -33,23 +34,24 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
   const clean = (key: string, text: string): string => {
     try {
       const stackTrace = key === 'exception.stacktrace'
-      const context = { hiddenLabel: false }
       const redact = (value: string) => {
         const redacted = redactUrlsInText(value, patterns, baseUrl, { stackTrace })
-        // A query label can describe a value supplied as a later console argument.
-        if (redacted !== value && (value.includes('%') || /[=?:#]\s*$/u.test(value))) {
+        // An incomplete URL can continue in another argument or a JSON sibling.
+        if (key === 'console.args' && redacted !== value && /[=?:#]\s*$|%(?![\da-fA-F]{2})[scdifOo]/u.test(value)) {
           call.sensitive = true
-          context.hiddenLabel = true
+          return SCRUBBED
         }
         return redacted
       }
       if (!stackTrace && /^\s*[[{]/u.test(text)) {
         const json = cleanJson(text, key, redact, scrub)
         if (json !== undefined) {
-          return context.hiddenLabel ? SCRUBBED : json
+          return json
         }
       }
-      return scrub(redact(text), [key])
+      // A URL may contain the only sensitive label for the following text.
+      // Redact the scrubber output too, including any custom replacement.
+      return redact(scrub(text, [key]))
     } catch {
       call.sensitive = true
       return SCRUBBED
@@ -70,19 +72,26 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
         // A message can itself contain frame-shaped lines. Replace its known copy
         // before letting the stack parser decide which lines are frames.
         if (typeof message === 'string' && message !== '' && call.sensitive) {
-          const start = text.indexOf(message)
-          if (start >= 0 && !text.slice(0, start).includes('\n')) {
-            const tail = text.slice(start + message.length)
+          // ErrorEvent.message can include a browser prefix missing from Error.stack.
+          const copy = text.startsWith(message) ? message : message.replace(/^Uncaught (?:\(in promise\) )?/u, '')
+          const start = text.indexOf(copy)
+          if (copy !== '' && start >= 0 && !text.slice(0, start).includes('\n')) {
+            const tail = text.slice(start + copy.length)
             if (tail === '' || /^\r?\n/u.test(tail)) {
               return String(sanitized['message']) + (tail === '' ? '' : clean('exception.stacktrace', tail))
             }
+          }
+          // With no reliable boundary a multiline message can masquerade as frames.
+          if (message.includes('\n')) {
+            return SCRUBBED
           }
         }
         return clean('exception.stacktrace', text)
       })
     }
   } else if (data['tag'] === CustomTag.Console && Array.isArray(fields['args'])) {
-    const args = fields['args'].map((arg: unknown) => {
+    const original: unknown[] = fields['args']
+    const args = original.map((arg) => {
       if (typeof arg !== 'string') {
         call.sensitive = true
         return SCRUBBED
@@ -92,7 +101,19 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
       }
       return clean('console.args', arg)
     })
-    // Labels and substitutions need not be adjacent or even in the format string.
+    // Inspect the rendered context without recording it or coercing application objects again.
+    if (!call.sensitive && args.length > 1 && original.every((arg): arg is string => typeof arg === 'string')) {
+      try {
+        const { text, consumed } = formatConsoleText(original)
+        scrub([text, ...original.slice(consumed)].join(' '), ['console.args'])
+        // A substitution can supply part of a URL, including its query value.
+        if (consumed > 1 && redactUrlsInText(text, patterns, baseUrl) !== text) {
+          call.sensitive = true
+        }
+      } catch {
+        call.sensitive = true
+      }
+    }
     if (call.sensitive && args.length > 1) {
       args.fill(SCRUBBED)
     }
@@ -101,6 +122,24 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
     return event
   }
   return { ...event, data: { ...data, payload: sanitized } }
+}
+
+// The recorder has already serialized and bounded each argument. Browser %c
+// consumes a style argument without adding visible text.
+function formatConsoleText(args: string[]): { text: string; consumed: number } {
+  let index = 1
+  const text = (args[0] ?? '').replace(/%[%scdifOo]/gu, (token) => {
+    if (token === '%%') {
+      return '%'
+    }
+    const value = args[index]
+    if (value === undefined) {
+      return token
+    }
+    index++
+    return token === '%c' ? '' : value
+  })
+  return { text, consumed: index }
 }
 
 // Parse the bounded JSON representation, never the application's live objects. Scanning
@@ -117,7 +156,7 @@ function cleanJson(
   } catch {
     return undefined
   }
-  const state = { sensitiveValue: false }
+  const state = { sensitiveValue: false, changed: false }
   const visit = (value: unknown, path: (string | number)[]): unknown => {
     if (Array.isArray(value)) {
       return value.map((item: unknown, index) => visit(item, [...path, index]))
@@ -127,7 +166,8 @@ function cleanJson(
       for (const [name, item] of Object.entries(value)) {
         const fieldPath = [...path, name]
         // The key itself may contain the match. Do not copy it or merge distinct fields.
-        if (redact(name) !== name || scrub(name, fieldPath) !== name) {
+        if (scrub(name, fieldPath) !== name || redact(name) !== name) {
+          state.changed = true
           continue
         }
         entries.push([name, visit(item, fieldPath)])
@@ -135,16 +175,36 @@ function cleanJson(
       return Object.fromEntries(entries)
     }
     const original = typeof value === 'string' ? value : String(value)
-    const redacted = redact(original)
-    const result = scrub(redacted, path)
-    if (result !== redacted) {
+    if (scrub(original, path) !== original) {
       state.sensitiveValue = true
     }
-    return result === original ? value : result
+    const redacted = redact(original)
+    if (redacted === original) {
+      return value
+    }
+    state.changed = true
+    if (redacted === SCRUBBED) {
+      state.sensitiveValue = true
+    }
+    return redacted
   }
   // A matched value can be the label of a sibling (for example FormData entries).
   const sanitized = visit(parsed, [key])
-  return state.sensitiveValue ? SCRUBBED : JSON.stringify(sanitized)
+  if (state.sensitiveValue) {
+    return SCRUBBED
+  }
+  // JSON.parse loses integer precision and duplicate keys. Only reuse the original
+  // spelling when both policies also accept the unparsed text.
+  if (!state.changed) {
+    if (scrub(text, [key]) !== text) {
+      return SCRUBBED
+    }
+    // Escapes can hide sensitive content in a shadowed duplicate field.
+    if (!text.includes('\\') && redact(text) === text) {
+      return text
+    }
+  }
+  return JSON.stringify(sanitized)
 }
 
 // The text is cut before redaction, which bounds the work on an oversized message, and the marker is

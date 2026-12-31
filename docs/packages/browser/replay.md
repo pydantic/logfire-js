@@ -72,14 +72,20 @@ enabled. These replay-package defaults are inherited when browser options are
 omitted.
 
 Replay applies the browser SDK's `scrubbing` settings to error messages, stack
-messages, and console arguments after URL redaction. Stack frames retain file
+messages, and console arguments before URL redaction. Replay also checks
+console arguments together with format substitutions applied. Stack frames retain file
 paths and locations. Setting `scrubbing: false` disables sensitive-data
 scrubbing for both spans and replay. URL redaction is independent.
 
 Replay replaces sensitive text with `[Scrubbed]` and omits object fields whose
 names match sensitive patterns. When a JSON value matches, replay masks the
-whole argument because that value can label a sibling. Replay scrubs multiline messages together between
-stack frames. If a console call has multiple arguments and one is sensitive,
+whole argument because that value can label a sibling. Replay checks multiline
+messages together between stack frames. If it cannot separate a sensitive
+multiline message from its stack, it withholds the stack. Relative URLs in
+error and console text resolve against the page origin to avoid adding private
+page paths. Malformed, deeply nested URLs can cause a whole line to be withheld.
+
+If a console call has multiple arguments and one is sensitive,
 truncated, or omitted, replay masks all of them. A label and its value can
 appear in separate arguments. A single console object over 1,024 UTF-16 code
 units when serialized appears as `[Omitted]` to avoid recording partial JSON.

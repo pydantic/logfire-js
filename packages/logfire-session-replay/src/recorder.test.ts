@@ -793,6 +793,22 @@ describe('startRecording', () => {
     expect(mutation.data.adds[0]?.node.attributes.action).toBe('/checkout?token=add')
   })
 
+  it('redacts opaque URL payloads when the page has no origin', () => {
+    const emitted: RrwebEvent[] = []
+    startRecordingForTest({ emit: (event) => emitted.push(event), redactUrlPatterns: [/.+/u] })
+    vi.stubGlobal('window', { location: new URL('file:///example') })
+    try {
+      emitFromRrweb({
+        type: EventType.Custom,
+        timestamp: 1,
+        data: { tag: CustomTag.Error, payload: { message: 'data:text/plain,fixture' } },
+      })
+      expect(emitted[0]?.data).toEqual({ tag: CustomTag.Error, payload: { message: 'data:' } })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('redacts URLs in error messages, sources, stacks, and console arguments at the custom-event boundary', () => {
     const emitted: RrwebEvent[] = []
     startRecordingForTest({ emit: (event) => emitted.push(event), redactUrlPatterns: [/.+/u] })
@@ -828,7 +844,7 @@ describe('startRecording', () => {
       data: {
         tag: CustomTag.Error,
         payload: {
-          message: 'GET https://api.example.test/x failed',
+          message: '[Scrubbed]',
           source: 'https://app.example.test/app.js',
           stack: 'Error: boom\n    at load (https://app.example.test/app.js:10:5)',
         },
@@ -836,7 +852,7 @@ describe('startRecording', () => {
     })
     expect(emitted[1]).toEqual({
       ...consoleEvent,
-      data: { tag: CustomTag.Console, payload: { level: 'error', args: ['fetch https://api.example.test/x failed', '42'] } },
+      data: { tag: CustomTag.Console, payload: { level: 'error', args: ['[Scrubbed]', '[Scrubbed]'] } },
     })
     expect(emitted[2]).toBe(network)
     expect(error.data.payload.source).toBe('https://app.example.test/app.js?token=secret')
@@ -1093,7 +1109,7 @@ describe('startRecording', () => {
   it('bounds error messages and stacks after redacting their URLs', () => {
     const emitted: RrwebEvent[] = []
     startRecordingForTest({ emit: (event) => emitted.push(event), redactUrlPatterns: [/.+/u] })
-    const message = `GET https://api.example.test/x?token=secret failed ${'m'.repeat(2000)}`
+    const message = `GET https://api.example.test/x?token=sample failed ${'m'.repeat(2000)}`
     const stack = `Error: boom\n${'    at load (https://app.example.test/app.js?token=secret:10:5)\n'.repeat(200)}`
     const error = {
       type: EventType.Custom,
@@ -1111,7 +1127,7 @@ describe('startRecording', () => {
       data: {
         tag: CustomTag.Error,
         payload: {
-          message: `GET https://api.example.test/x failed ${'m'.repeat(1024 - 'GET https://api.example.test/x?token=secret failed '.length)}...(+${String(message.length - 1024)} chars)`,
+          message: `GET https://api.example.test/x failed ${'m'.repeat(1024 - 'GET https://api.example.test/x?token=sample failed '.length)}...(+${String(message.length - 1024)} chars)`,
           stack: `Error: boom\n${'    at load (https://app.example.test/app.js:10:5)\n'.repeat(keptFrames)}${partialFrame.replace(/\?token=[^:]*/u, '')}...(+${String(stack.length - 8192)} chars)`,
         },
       },

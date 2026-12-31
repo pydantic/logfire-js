@@ -26,8 +26,7 @@ function queryEnd(line: string, start: number, position: number): number {
       continue
     }
     if (depth === 0 && /\s/u.test(char)) {
-      // An empty parameter followed by a space may introduce a sensitive value.
-      return previous === '=' ? line.length : i
+      return i
     }
     if (depth === 0 && char === wrapper) {
       // A comma can separate JSON strings or belong to an unquoted query value.
@@ -91,6 +90,8 @@ export function replaceUrlsInText(
     .split('\n')
     .map((line) => {
       const isV8Frame = stackTrace && V8_FRAME_LINE_PATTERN.test(line)
+      paths.lastIndex = 0
+      let scanned = 0
       let result = ''
       let copied = 0
       let match: RegExpExecArray | null
@@ -98,9 +99,18 @@ export function replaceUrlsInText(
         const prefix = match.at(1)
         const start = match.index + (prefix?.length ?? 0)
         let end = paths.lastIndex
-        if (line[end] === '?' || line[end] === '#') {
+        const hasQuery = line[end] === '?' || line[end] === '#'
+        if (hasQuery) {
           end = queryEnd(line, start, end)
-          paths.lastIndex = end
+          // Nested malformed URLs can cause repeated scans of the same suffix.
+          // Bound work per line and withhold ambiguous data on exhaustion.
+          scanned += end - start
+          if (scanned > 8 * line.length) {
+            return '[REDACTED]'
+          }
+          // Only commit to the full extent after a policy match. A quoted or
+          // malformed query can contain another independently selected URL.
+          paths.lastIndex++
         } else if (prefix !== undefined && !line.startsWith('//', start) && !/https?:\/\//iu.test(match[0])) {
           continue
         }
@@ -113,11 +123,26 @@ export function replaceUrlsInText(
             end--
           }
         }
+        // Apostrophes are valid path characters. Only strip a paired outer quote.
+        if (!hasQuery && line[start - 1] === "'") {
+          const closing = line.slice(start, end).search(/'[)}\].!?:;,]*$/u)
+          if (closing >= 0) {
+            end = start + closing
+          }
+        }
         const full = line.slice(start, end)
-        if (matches !== undefined && !matches(full) && !full.split(EMBEDDED_URL_BOUNDARY).some(matches)) {
+        // A second URL separated by whitespace is independent, even when an
+        // unmatched quote made the query scan extend to the end of the line.
+        if (matches !== undefined && !matches(full) && !full.split(/\s/u, 1)[0]?.split(EMBEDDED_URL_BOUNDARY).some(matches)) {
           continue
         }
+        paths.lastIndex = Math.max(paths.lastIndex, end)
         result += line.slice(copied, start) + redactPath(full, redact)
+        // A space after '=' can introduce an unquoted value. Only discard the
+        // ambiguous tail once the policy has selected this URL for redaction.
+        if (hasQuery && full.endsWith('=') && /\s/u.test(line.charAt(end))) {
+          return result
+        }
         copied = end
       }
       return result + line.slice(copied)

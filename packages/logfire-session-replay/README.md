@@ -330,8 +330,10 @@ only `transformUrl` is set, and not with `redactUrlPatterns: []` alone. Replay e
 URLs. Error messages and stacks in replay error events are limited to 1,024 and
 8,192 characters.
 
-After URL redaction, replay scrubs error messages, stack messages, and console
-arguments with Logfire's default sensitive-data patterns. Stack frames keep
+Replay checks error messages, stack messages, and console arguments for
+sensitive data before removing URLs so query labels can protect related values.
+It also checks console arguments together with format substitutions applied.
+Standalone replay uses Logfire's default sensitive-data patterns. Stack frames keep
 file paths and locations. The browser integration uses the browser SDK's
 configured scrubber, including `scrubbing: false`. Standalone callers can
 supply a `scrubber` that implements `scrubText(path, text)`. If that method is
@@ -340,8 +342,13 @@ input masking work independently of scrubbing.
 
 Replay replaces sensitive text with `[Scrubbed]` and omits object fields whose
 names match sensitive patterns. When a JSON value matches, replay masks the
-whole argument because that value can label a sibling. Replay scrubs multiline messages together between
-stack frames. If a console call has multiple arguments and one is sensitive,
+whole argument because that value can label a sibling. Replay checks multiline
+messages together between stack frames. If it cannot separate a sensitive
+multiline message from its stack, it withholds the stack. Relative URLs in
+error and console text resolve against the page origin to avoid adding private
+page paths. Malformed, deeply nested URLs can cause a whole line to be withheld.
+
+If a console call has multiple arguments and one is sensitive,
 truncated, or omitted, replay masks all of them. A label and its value can
 appear in separate arguments. A single console object over 1,024 UTF-16 code
 units when serialized appears as `[Omitted]` to avoid recording partial JSON.
