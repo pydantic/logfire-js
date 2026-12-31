@@ -15,6 +15,20 @@ export function copyValue<T>(original: T): CopiedValue<T> {
   const pending: (() => void)[] = []
   let sharesInstances = false
 
+  const register = <C extends object>(value: object, copied: C): C => {
+    copies.set(value, copied)
+    pending.push(() => {
+      for (const key of Reflect.ownKeys(value)) {
+        const descriptor = Object.getOwnPropertyDescriptor(value, key) as PropertyDescriptor
+        if ('value' in descriptor) {
+          descriptor.value = copy(descriptor.value)
+        }
+        Object.defineProperty(copied, key, descriptor)
+      }
+    })
+    return copied
+  }
+
   const copy = (value: unknown): unknown => {
     if (typeof value !== 'object' || value === null) {
       return value
@@ -24,8 +38,7 @@ export function copyValue<T>(original: T): CopiedValue<T> {
     }
     const prototype = Object.getPrototypeOf(value) as object | null
     if (prototype === Map.prototype) {
-      const map = new Map<unknown, unknown>()
-      copies.set(value, map)
+      const map = register(value, new Map<unknown, unknown>())
       pending.push(() => {
         for (const [key, item] of value as Map<unknown, unknown>) {
           map.set(copy(key), copy(item))
@@ -34,8 +47,7 @@ export function copyValue<T>(original: T): CopiedValue<T> {
       return map
     }
     if (prototype === Set.prototype) {
-      const set = new Set<unknown>()
-      copies.set(value, set)
+      const set = register(value, new Set<unknown>())
       pending.push(() => {
         for (const item of value as Set<unknown>) {
           set.add(copy(item))
@@ -44,34 +56,20 @@ export function copyValue<T>(original: T): CopiedValue<T> {
       return set
     }
     if (prototype === Date.prototype) {
-      const date = new Date((value as Date).getTime())
-      copies.set(value, date)
-      return date
+      return register(value, new Date((value as Date).getTime()))
     }
     if (prototype === ArrayBuffer.prototype) {
-      const buffer = (value as ArrayBuffer).slice(0)
-      copies.set(value, buffer)
-      return buffer
+      return register(value, (value as ArrayBuffer).slice(0))
     }
     if (ArrayBuffer.isView(value) && isBuiltInView(value, prototype)) {
       const view = copyView(value, copy(value.buffer) as ArrayBuffer)
+      // Not `register`: the property keys of a view include every element.
       copies.set(value, view)
       return view
     }
     const isArray = Array.isArray(value) && isBuiltInArrayPrototype(prototype)
     if (isArray || prototype === null || Object.getPrototypeOf(prototype) === null) {
-      const record = isArray ? [] : (Object.create(prototype) as object)
-      copies.set(value, record)
-      pending.push(() => {
-        for (const key of Reflect.ownKeys(value)) {
-          const descriptor = Object.getOwnPropertyDescriptor(value, key) as PropertyDescriptor
-          if ('value' in descriptor) {
-            descriptor.value = copy(descriptor.value)
-          }
-          Object.defineProperty(record, key, descriptor)
-        }
-      })
-      return record
+      return register(value, isArray ? [] : (Object.create(prototype) as object))
     }
     sharesInstances = true
     return value

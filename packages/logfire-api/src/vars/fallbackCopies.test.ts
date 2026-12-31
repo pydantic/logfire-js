@@ -209,6 +209,19 @@ describe('code default isolation', () => {
     expect([value.index, value.input, value.groups?.['word']]).toEqual([1, 'abc', 'b'])
   })
 
+  it('keeps the extra properties of maps, sets, dates and buffers', async () => {
+    const metadata = { source: 'default' }
+    const decorated = [new Map([['a', 1]]), new Set(['a']), new Date(0), new ArrayBuffer(2)].map((item) =>
+      Object.assign(item, { metadata })
+    )
+    const variable = defineVar<typeof decorated>('decorated', { codec: { parse: rejectValue }, default: () => decorated })
+
+    const { value } = await variable.get()
+
+    expect(value.map((item) => item.metadata)).toEqual([metadata, metadata, metadata, metadata])
+    expect(value.some((item, index) => item === decorated[index] || item.metadata === metadata)).toBe(false)
+  })
+
   it('keeps instances of array and buffer subclasses usable', async () => {
     class Tags extends Array<string> {
       readonly #label = 'tags'
