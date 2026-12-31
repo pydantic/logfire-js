@@ -7,7 +7,7 @@ import { MockLanguageModelV4 } from 'ai/test'
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest'
 import { z } from 'zod'
 
-import type { Sandboxes } from './codeMode'
+import type { CodeMode, Sandboxes } from './codeMode'
 
 import { withCodeMode } from './withCodeMode'
 
@@ -211,6 +211,59 @@ describe('withCodeMode', () => {
     const { text } = await agent.generate({ prompt: 'go' })
 
     expect(parsed(text)).toEqual({ type: 'json', value: 42 })
+  })
+
+  test.each(['the tools it was given', 'the tools of the agent'])(
+    'keeps an approval that prepareCall adds to run_code from %s',
+    async (source) => {
+      const sandboxes = new TrackingSandboxes()
+      const listed: { tools?: unknown } = {}
+      const agent = withCodeMode(
+        {
+          model: oneSnippetModel('1'),
+          stopWhen: stepCountIs(3),
+          tools: { note },
+          prepareCall: (args) => {
+            const given = (source === 'the tools of the agent' ? listed.tools : args.tools) as NonNullable<typeof args.tools> &
+              CodeMode['tools']
+            return { ...args, tools: { ...given, run_code: { ...given.run_code, needsApproval: true } } }
+          },
+        },
+        { tools: { add }, sandboxes }
+      )
+      listed.tools = agent.tools
+
+      const { content } = await agent.generate({ prompt: 'go' })
+
+      expect(content.map(({ type }) => type)).toEqual(['tool-call', 'tool-approval-request'])
+      expect(sandboxes.checkouts).toBe(0)
+    }
+  )
+
+  test('keeps an execute function that prepareCall wraps', async () => {
+    const seen: string[] = []
+    const agent = withCodeMode(
+      {
+        model: oneSnippetModel('40 + 2'),
+        stopWhen: stepCountIs(3),
+        tools: { note },
+        prepareCall: (args) => {
+          const given = args.tools as NonNullable<typeof args.tools> & CodeMode['tools']
+          const { execute } = given.run_code
+          const wrapped: typeof execute = (input, options) => {
+            seen.push(input.code)
+            return execute?.(input, options)
+          }
+          return { ...args, tools: { ...given, run_code: { ...given.run_code, execute: wrapped } } }
+        },
+      },
+      { tools: { add }, sandboxes: new TrackingSandboxes() }
+    )
+
+    const { text } = await agent.generate({ prompt: 'go' })
+
+    expect(parsed(text)).toEqual({ type: 'json', value: 42 })
+    expect(seen).toEqual(['40 + 2'])
   })
 
   test.each([{ note }, {}])('has no run_code in a call whose prepareCall leaves it out', async (allowed) => {

@@ -147,11 +147,13 @@ export class CodeModeAgent<
         const prepared = await prepareCall(args)
         // Code mode reads this object at each nested call, and none runs before prepareCall returns.
         Object.assign(telemetry, this.#telemetry(prepared))
-        // A prepareCall can limit the tools of one call, so run_code stays out when it is not returned. A returned one can
-        // be the inert one that `agent.tools` lists.
-        return prepared.tools !== undefined && Object.hasOwn(prepared.tools, RUN_CODE_TOOL_NAME)
-          ? { ...prepared, tools: { ...prepared.tools, ...code.tools } }
-          : prepared
+        // A prepareCall can limit the tools of one call, so run_code stays out when it is not returned.
+        const returned = prepared.tools?.run_code
+        // It gets this call's run_code, and can change it, for example to require approval. Only the inert one that
+        // `agent.tools` lists has no session.
+        return prepared.tools === undefined || returned === undefined || returned.execute !== this.#settings.tools?.run_code.execute
+          ? prepared
+          : { ...prepared, tools: { ...prepared.tools, run_code: { ...returned, execute: code.tools.run_code.execute } } }
       }
     }
     return new ToolLoopAgent(settings)
