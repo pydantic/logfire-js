@@ -167,7 +167,10 @@ function recognize(line: string, start: number, cursor: number, frame: boolean):
             continue
           }
         }
-        if (!/\w/u.test(line.charAt(end + 1))) {
+        // Apostrophes are valid path characters, even before punctuation.
+        // Stop at a wrapper boundary or the start of another quoted argument.
+        const suffix = line.slice(end + 1)
+        if (/^[)\]}.!,;:]*(?:$|[\s"<>`])/u.test(suffix) || /^[,;]['"{[]/u.test(suffix) || /^:\d+:\d+\b/u.test(suffix)) {
           break
         }
       }

@@ -157,3 +157,25 @@ it('keeps apostrophes in URL credentials inside the candidate passed to the poli
     { numRuns: 300 }
   )
 })
+
+it('includes punctuation after a path apostrophe when applying an anchored URL policy', () => {
+  fc.assert(
+    fc.property(
+      fc.constantFrom('https://api.example.test', '//api.example.test', ''),
+      fc.constantFrom(...Array.from('!$&()*+,;=:@-._~%/')),
+      fc.constantFrom('?code=fixture', '#fixture'),
+      (origin, punctuation, tail) => {
+        const url = origin + "/x'" + punctuation + 'b' + tail
+        expect(
+          replaceUrlsInText(
+            "GET '" + url + "' failed",
+            () => '[removed]',
+            false,
+            (candidate) => candidate === url
+          )
+        ).toBe("GET '[removed]' failed")
+      }
+    ),
+    { numRuns: 300 }
+  )
+})

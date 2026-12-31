@@ -394,3 +394,8 @@ it('processes long lists of independent quoted URLs within the scan budget', () 
   expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe(Array<string>(10000).fill("'https://app.example.test/items'").join(','))
   expect(performance.now() - start).toBeLessThan(1000)
 })
+
+it('keeps path punctuation after an apostrophe while removing the query', () => {
+  const text = "GET 'https://api.example.test/x'!b?code=fixture' failed"
+  expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe("GET 'https://api.example.test/x'!b' failed")
+})
