@@ -41,14 +41,15 @@ export function normalizeScriptSourceUrl(value: unknown, pageUrlPolicy?: PageUrl
   try {
     const baseUrl = getCurrentPageUrl()
     const url = baseUrl === undefined ? new URL(value) : new URL(value, baseUrl)
+    if (pageUrlPolicy !== undefined && isPageUrl(url)) {
+      // The application decides on the whole URL, as it does for the URL of the page.
+      const reported = pageUrlPolicy(url)
+      return reported === undefined ? undefined : capCodePoints(reported, MAX_SCRIPT_SOURCE_URL_CODE_POINTS)
+    }
     url.search = ''
     url.hash = ''
     url.username = ''
     url.password = ''
-    if (pageUrlPolicy !== undefined && isPageUrl(url)) {
-      const reported = pageUrlPolicy(url)
-      return reported === undefined ? undefined : capCodePoints(reported, MAX_SCRIPT_SOURCE_URL_CODE_POINTS)
-    }
     if (url.protocol === 'http:' || url.protocol === 'https:') {
       return capCodePoints(url.href, MAX_SCRIPT_SOURCE_URL_CODE_POINTS)
     }

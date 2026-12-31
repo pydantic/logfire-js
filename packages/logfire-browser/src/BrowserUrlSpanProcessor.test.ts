@@ -107,6 +107,9 @@ describe('BrowserUrlSpanProcessor', () => {
     ],
     ['an empty quoted value', 'go {url.full} now', { 'url.full': '""' }, 'go  now', 'go  now'],
     ['a one-letter query', 'Q {url.query} items in queue', { 'url.query': 'e' }, 'Q e items in queue', 'Q [REDACTED] items in queue'],
+    ['a short query', 'Q {url.query}, max=10 x=1', { 'url.query': 'x=1' }, 'Q x=1, max=10 x=1', 'Q [REDACTED], max=10 [REDACTED]'],
+    ['a short part of a word', 'Q {url.query} box=1 x=12', { 'url.query': 'x=1' }, 'Q x=1 box=1 x=12', 'Q [REDACTED] box=1 x=12'],
+    ['a short query with special characters', 'Q {url.query}', { 'url.query': '?.*' }, 'Q ?.*', 'Q [REDACTED]'],
     ['a shortened value', 'Q {url.query}', { 'url.query': 'a'.repeat(3_000) }, `Q ${'a'.repeat(900)}...`, 'Q {url.query}'],
     [
       'quoted JSON',

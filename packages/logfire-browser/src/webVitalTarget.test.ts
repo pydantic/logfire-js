@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 import { afterEach, describe, expect, it } from 'vite-plus/test'
 
+import { getSelector } from './webVitalSelector'
 import { generateComponentTarget, generateDefaultTarget, generateStableDefaultTarget, splitWebVitalTarget } from './webVitalTarget'
 
 function render(html: string): void {
@@ -59,7 +60,11 @@ describe('generateComponentTarget', () => {
   it('scrubs the whole name before it limits the target', () => {
     render(`<div data-logfire-component="correct horse ${'n'.repeat(100)} password" data-test="target"></div>`)
 
-    expect(generateComponentTarget(element('target'))).toBe("[Scrubbed due to 'password']")
+    expect(generateComponentTarget(element('target'))).toBe("component:[Scrubbed due to 'password']")
+    expect(splitWebVitalTarget(generateDefaultTarget(element('target')))).toEqual({
+      selector: getSelector(element('target'), false),
+      target: "component:[Scrubbed due to 'password']",
+    })
   })
 
   it('does not use a name of more than 1,000 characters', () => {

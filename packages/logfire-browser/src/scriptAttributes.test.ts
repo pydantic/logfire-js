@@ -3,6 +3,15 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 import { MAX_SCRIPT_SOURCE_URL_CODE_POINTS, normalizeScriptSourceUrl } from './scriptAttributes'
 
 describe('page URLs of inline scripts', () => {
+  it('gives the policy the whole page URL', () => {
+    vi.stubGlobal('location', { href: 'https://app.example/reports' })
+    const policy = vi.fn<(url: URL) => string | undefined>((url) => (url.search === '' ? url.href : undefined))
+    const source = 'https://app.example/reports?private=1#top'
+
+    expect(normalizeScriptSourceUrl(source, policy)).toBeUndefined()
+    expect(policy.mock.calls[0]?.[0].href).toBe(source)
+  })
+
   afterEach(() => {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()

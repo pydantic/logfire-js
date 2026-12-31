@@ -169,6 +169,18 @@ function sanitizeNestedUrls(value: string): string {
 const MAX_WHOLE_VALUE_LENGTH = 1_000
 const MIN_DISTINCT_LENGTH = 4
 
+const WORD_CHARACTER = String.raw`[\p{L}\p{N}_]`
+
+/** A query such as `e` is also a part of ordinary words, so a value next to another word character stays. */
+function replaceWholeWords(text: string, value: string, replacement: string): string {
+  const isWordCharacter = new RegExp(WORD_CHARACTER, 'u')
+  const characters = Array.from(value)
+  const before = isWordCharacter.test(characters[0] ?? '') ? `(^|[^\\p{L}\\p{N}_])` : '()'
+  const after = isWordCharacter.test(characters.at(-1) ?? '') ? `(?!${WORD_CHARACTER})` : ''
+  const literal = value.replace(/[$()*+./?[\\\]^{|}]/gu, String.raw`\$&`)
+  return text.replace(new RegExp(`${before}${literal}${after}`, 'gu'), (_match, preceding: string) => `${preceding}${replacement}`)
+}
+
 /** The message repeats the value of each attribute that its template names. */
 function sanitizeMessage(attributes: Attributes): void {
   const message = attributes['logfire.msg']
@@ -195,13 +207,7 @@ function sanitizeMessage(attributes: Attributes): void {
       return
     }
     sanitized =
-      value.length < MIN_DISTINCT_LENGTH
-        ? // A query such as `e` is also a part of ordinary words.
-          sanitized
-            .split(/(\w+)/u)
-            .map((part) => (part === value ? replacement : part))
-            .join('')
-        : sanitized.replaceAll(value, () => replacement)
+      value.length < MIN_DISTINCT_LENGTH ? replaceWholeWords(sanitized, value, replacement) : sanitized.replaceAll(value, () => replacement)
   }
   attributes['logfire.msg'] = repeated.length === 0 ? sanitized : sanitizeText(sanitized)
 }

@@ -31,7 +31,8 @@ export function generateComponentTarget(node: Node | null): string | undefined {
     }
     // Scrubbed before it is cut, because the patterns match on the whole name.
     const [scrubbed] = logfireApiConfig.scrubber.scrubValue(['web_vital', 'target'], target)
-    return scrubbed.slice(0, MAX_TARGET_LENGTH)
+    // A redacted target still needs the prefix, which tells it apart from a selector.
+    return `${scrubbed.startsWith(TARGET_PREFIX) ? '' : TARGET_PREFIX}${scrubbed}`.slice(0, MAX_TARGET_LENGTH)
   } catch {
     // A failed lookup must not suppress the selector fallback.
     return undefined
