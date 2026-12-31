@@ -432,7 +432,9 @@ function stringifyArg(value: unknown): string {
     return truncate(value.stack ?? `${value.name}: ${value.message}`)
   }
   try {
-    return truncate(JSON.stringify(value))
+    // A partial JSON object loses field boundaries before the recorder can scrub it.
+    const json = JSON.stringify(value) as string | undefined
+    return json !== undefined && json.length <= MAX_ARG_LENGTH ? json : '[Omitted]'
   } catch {
     return Object.prototype.toString.call(value)
   }

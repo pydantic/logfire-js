@@ -138,6 +138,16 @@ describe('BrowserUrlSpanProcessor', () => {
     expect(attributes).toEqual({ 'callback.url': 'https://app.example/reset', 'link.kind': 'follows' })
   })
 
+  it('keeps URL boundaries in quoted and structured error text', () => {
+    const span = {
+      attributes: { 'exception.message': `GET "/items?q='one two'&code=private" {"a":"/a?x=1","b":"/b?y=2"}` },
+      events: [],
+      links: [],
+    } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(span.attributes['exception.message']).toBe('GET "/items" {"a":"/a","b":"/b"}')
+  })
+
   it('removes a stack trace query that contains an apostrophe', () => {
     const span = {
       attributes: { 'exception.stacktrace': "Error: GET 'https://api.example.com/x?name=O'Reilly&token=secret' failed" },

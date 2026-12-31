@@ -264,9 +264,7 @@ describe('public browser configure startup ordering', () => {
     // Shutdown uploads the promoted buffer.
     const events = replayFetch.mock.calls.flatMap(([, init]) => decodeReplayEvents(init?.body))
     const errorEvents = events.filter((event) => event.type === 5 && event.data?.tag === CustomTag.Error)
-    expect(errorEvents.map((event) => event.data?.payload?.message)).toEqual([
-      scrub ? "[Scrubbed due to 'orderRef']" : 'handled password=fixtureId',
-    ])
+    expect(errorEvents.map((event) => event.data?.payload?.message)).toEqual([scrub ? '[Scrubbed]' : 'handled password=fixtureId'])
     expect(JSON.stringify(events).includes('fixtureId')).toBe(!scrub)
     expect(JSON.stringify(events)).not.toContain('fixtureCode')
   })

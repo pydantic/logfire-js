@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { gunzipSync, strFromU8 } from 'fflate'
 import { afterEach, expect, it, vi } from 'vitest'
 
+import { LogfireAttributeScrubber, NoopScrubber } from '../../logfire-api/src/AttributeScrubber'
 import { startSessionReplay } from './index'
 import { CustomTag, EventType, IncrementalSource } from './types'
 import type { ChunkEnvelope, SessionReplayConfig } from './types'
@@ -104,27 +105,22 @@ it('scrubs automatic errors, rejections and opt-in console arguments before uplo
       {
         tag: CustomTag.Error,
         payload: {
-          message: "[Scrubbed due to 'password']",
-          stack: "[Scrubbed due to 'password']\n    at run (http://localhost:3000/auth.js:2:3)",
+          message: '[Scrubbed]',
+          stack: '[Scrubbed]\n    at run (http://localhost:3000/auth.js:2:3)',
           source: 'http://localhost:3000/app.js',
         },
       },
       { tag: CustomTag.Error, payload: { message: '[object Object]' } },
-      { tag: CustomTag.Error, payload: { message: "[Scrubbed due to 'api_key']" } },
+      { tag: CustomTag.Error, payload: { message: '[Scrubbed]' } },
       {
         tag: CustomTag.Error,
-        payload: { message: "[Scrubbed due to 'password']", stack: "[Scrubbed due to 'cookie']" },
+        payload: { message: '[Scrubbed]', stack: '[Scrubbed]' },
       },
       {
         tag: CustomTag.Console,
         payload: {
           level: 'warn',
-          args: [
-            "[Scrubbed due to 'cookie']",
-            JSON.stringify({ password: "[Scrubbed due to 'password']" }),
-            'GET http://localhost:3000/checkout',
-            'ok',
-          ],
+          args: ['[Scrubbed]', '{}', 'GET http://localhost:3000/checkout', 'ok'],
         },
       },
     ])
@@ -143,7 +139,7 @@ it('scrubs reported errors even with URL redaction disabled', async () => {
   )
   expect(body).not.toContain('fixtureValue')
   expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual([
-    { tag: CustomTag.Error, payload: { message: "[Scrubbed due to 'password']" } },
+    { tag: CustomTag.Error, payload: { message: '[Scrubbed]' } },
     { tag: CustomTag.Error, payload: { message: 'GET /items?page=2' } },
   ])
 })
@@ -163,4 +159,76 @@ it('withholds text when the configured scrubber throws', async () => {
   )
   expect(body).not.toContain('fixtureValue')
   expect(events.map((event) => event.data)).toContainEqual({ tag: CustomTag.Error, payload: { message: '[Scrubbed]' } })
+})
+
+it('keeps URL and scrubbing decisions separate across console fields and substitutions', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  try {
+    const { body, events } = await recordUpload(
+      () => {
+        console.warn({ url: '/foo?q=abc', password: 'my fixtureA' })
+        console.warn({ url: '/foo?q="abc def"&code=fixtureB' })
+        console.warn({ password: 123456, 'http.url': 'password=fixtureC', count: 2 })
+        console.warn('password=%s', 'fixtureD')
+        console.warn('count=%d', 42)
+        console.warn({ url: '/items?q=fixtureE', padding: 'x'.repeat(1024) })
+      },
+      { captureConsole: true }
+    )
+    expect(body).not.toContain('fixture')
+    expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual(
+      [
+        [JSON.stringify({ url: 'http://localhost:3000/foo' })],
+        [JSON.stringify({ url: 'http://localhost:3000/foo' })],
+        [JSON.stringify({ 'http.url': '[Scrubbed]', count: 2 })],
+        ['[Scrubbed]', '[Scrubbed]'],
+        ['count=%d', '42'],
+        ['[Omitted]'],
+      ].map((args) => ({ tag: CustomTag.Console, payload: { level: 'warn', args } }))
+    )
+  } finally {
+    warn.mockRestore()
+  }
+})
+
+it('never echoes a custom pattern match in error or console text', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  try {
+    const { events } = await recordUpload(
+      (replay) => {
+        replay.captureError({ message: 'PIN 123456', stack: 'Error: PIN 123456\n    at run (/app.js:1:2)' })
+        console.warn('123456', { count: 123456, '123456': 'private' })
+      },
+      { captureConsole: true, scrubber: new LogfireAttributeScrubber(['\\d{6}']) }
+    )
+    expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual([
+      { tag: CustomTag.Error, payload: { message: '[Scrubbed]', stack: '[Scrubbed]\n    at run (/app.js:1:2)' } },
+      { tag: CustomTag.Console, payload: { level: 'warn', args: ['[Scrubbed]', JSON.stringify({ count: '[Scrubbed]' })] } },
+    ])
+  } finally {
+    warn.mockRestore()
+  }
+})
+
+it('keeps console substitutions when scrubbing is off and tests each URL against the configured patterns', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  try {
+    const { events } = await recordUpload(
+      () => {
+        console.warn('password=%s', 'visible', { url: '/public?x=a', more: '/private?code=fixture' })
+      },
+      { captureConsole: true, scrubber: NoopScrubber, redactUrlPatterns: [/^\/private/u] }
+    )
+    expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual([
+      {
+        tag: CustomTag.Console,
+        payload: {
+          level: 'warn',
+          args: ['password=%s', 'visible', JSON.stringify({ url: '/public?x=a', more: 'http://localhost:3000/private' })],
+        },
+      },
+    ])
+  } finally {
+    warn.mockRestore()
+  }
 })

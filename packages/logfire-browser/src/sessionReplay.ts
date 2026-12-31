@@ -71,7 +71,7 @@ export interface BrowserSessionReplayPackageConfig {
   captureNavigation?: boolean
   captureGlobalErrors?: boolean
   ignoreUrlPatterns?: RegExp[]
-  scrubber?: Pick<BaseScrubber, 'scrubValue'>
+  scrubber?: Pick<BaseScrubber, 'scrubValue' | 'scrubText'>
   redactUrlPatterns?: RegExp[]
   transformUrl?: (url: string) => string
   onError?: (error: unknown) => void

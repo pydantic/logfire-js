@@ -38,6 +38,9 @@ export interface AttributeScrubber {
  * Base interface for attribute scrubbers with safe keys
  */
 export interface BaseScrubber extends AttributeScrubber {
+  /** Scrub untrusted text without attribute exemptions or copying matches into the replacement. */
+  scrubText?(path: JsonPath, text: string): string
+
   /**
    * List of keys that are considered safe and do not need scrubbing
    */
@@ -194,6 +197,25 @@ export class LogfireAttributeScrubber implements BaseScrubber {
     return [scrubbedValue as T, scrubbedNotes] as const
   }
 
+  /** Free text can contain a complete secret, including a match for the entire string. */
+  scrubText(path: JsonPath, text: string): string {
+    const clean = (line: string): string => {
+      const match = this.findMatch(line)
+      if (match === null) {
+        return line
+      }
+      const replacement = this.callback?.({ path, patternMatch: match, value: line })
+      return typeof replacement === 'string' ? replacement : '[Scrubbed]'
+    }
+    if (path.length === 1 && path[0] === EXCEPTION_STACKTRACE_KEY) {
+      return text
+        .split('\n')
+        .map((line) => (isStackFrameLine(line) ? line : clean(line)))
+        .join('\n')
+    }
+    return clean(text)
+  }
+
   private findMatch(text: string): RegExpMatchArray | null {
     return text.match(this.pattern) ?? text.match(CAMEL_CASE_ID_TOKEN_PATTERN)
   }
@@ -314,6 +336,10 @@ export class NoopAttributeScrubber implements BaseScrubber {
    * List of keys that are considered safe and don't need scrubbing
    */
   SAFE_KEYS: string[] = []
+
+  scrubText(_path: JsonPath, text: string): string {
+    return text
+  }
 
   /**
    * Returns the value unchanged with no scrubbing notes.

@@ -203,7 +203,7 @@ export interface SessionReplayConfig {
   captureGlobalErrors?: boolean
   ignoreUrlPatterns?: RegExp[]
   /** Scrubber for error and console text. Defaults to Logfire's standard sensitive-data patterns. */
-  scrubber?: Pick<BaseScrubber, 'scrubValue'>
+  scrubber?: Pick<BaseScrubber, 'scrubValue' | 'scrubText'>
   redactUrlPatterns?: RegExp[]
   /**
    * Rewrites each page, navigation, network, and DOM attribute URL after `redactUrlPatterns` has

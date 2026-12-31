@@ -127,6 +127,10 @@ describe('redactUrlsInText', () => {
     ['target=/orders?q="one"&other=two', 'target=https://app.example.test/orders'],
     ['GET checkout?code=<one>&other=two', 'GET https://app.example.test/current/checkout'],
     ['GET checkout?code="one two"&next=three failed', 'GET https://app.example.test/current/checkout failed'],
+    ["GET /items?q='one two'&code=private", 'GET https://app.example.test/items'],
+    ['GET ?filters[id]=private', 'GET https://app.example.test/current/page'],
+    ['GET #code=private', 'GET https://app.example.test/current/page'],
+    [JSON.stringify({ url: '/foo?q="abc def"&code=private' }), JSON.stringify({ url: 'https://app.example.test/foo' })],
     ['GET ?code=one', 'GET https://app.example.test/current/page'],
     ['GET ../orders?q=`one`#two', 'GET https://app.example.test/orders'],
     ['GET https://example.test/x?q=a"b&next=c failed', 'GET https://example.test/x failed'],
@@ -134,6 +138,15 @@ describe('redactUrlsInText', () => {
     expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe(expected)
     expect(redactUrlsInText(text, [/^https:\/\/other/u], baseUrl)).toBe(text)
     expect(redactUrlsInText(text, [], baseUrl)).toBe(text)
+  })
+
+  it('tests quoted URLs separately against anchored patterns', () => {
+    const text = 'GET "https://a.com/x?code=fixture" and <https://a.com/x?code=fixture>'
+    expect(redactUrlsInText(text, [/^https:\/\/a\.com\/x\?code=\w+$/u], baseUrl)).toBe('GET "https://a.com/x" and <https://a.com/x>')
+    const json = JSON.stringify({ url: '/public?x=', more: '/private?code=fixture' })
+    expect(redactUrlsInText(json, [/^\/private/u], baseUrl)).toBe(
+      JSON.stringify({ url: '/public?x=', more: 'https://app.example.test/private' })
+    )
   })
 
   it('protects inline script payloads and relative frame URLs while respecting capture settings', () => {

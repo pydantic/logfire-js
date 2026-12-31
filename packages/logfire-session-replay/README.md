@@ -330,6 +330,12 @@ configured scrubber, including `scrubbing: false`. Standalone callers can
 supply a Logfire attribute scrubber through `scrubber`. URL redaction and
 input masking work independently of scrubbing.
 
+Replay replaces sensitive text with `[Scrubbed]` and omits object fields whose
+names match sensitive patterns. For a redacted console format string, replay
+also masks its substitution arguments. Console objects that exceed 1,024
+UTF-16 code units when serialized appear as `[Omitted]` so partial JSON cannot
+hide field boundaries.
+
 `maskAllImages` defaults to the value of `maskAllText`, so images are masked by
 default. Before upload, the recorder replaces the image sources of `img`
 (`src`), `input type="image"` (`src`), SVG `<image>` and `<feImage>` (`href` and

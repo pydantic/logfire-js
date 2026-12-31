@@ -432,12 +432,24 @@ function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unknown>, {
   const fields = payload as Record<string, unknown>
   const baseUrl = window.location.href
   const clean = (key: string, text: string): string => {
-    const redacted = redactUrlsInText(text, patterns, baseUrl, { stackTrace: key === 'exception.stacktrace' })
     try {
-      // The span scrubber recognizes stack frames by attribute key. Never send its match notes.
-      const [attributes] = scrubber.scrubValue([], { [key]: redacted })
-      const value = attributes[key]
-      return typeof value === 'string' ? value : '[Scrubbed]'
+      const redact = (value: string) => redactUrlsInText(value, patterns, baseUrl, { stackTrace: key === 'exception.stacktrace' })
+      const scrub = (value: string, path: (string | number)[]): string => {
+        if (scrubber.scrubText !== undefined) {
+          return scrubber.scrubText(path, value)
+        }
+        // Older custom scrubbers only support attribute records.
+        const [attributes] = scrubber.scrubValue([], { [key]: value })
+        const result = attributes[key]
+        return typeof result === 'string' ? result : '[Scrubbed]'
+      }
+      if (/^\s*[[{]/u.test(text)) {
+        const json = cleanJson(text, key, redact, scrub)
+        if (json !== undefined) {
+          return json
+        }
+      }
+      return scrub(redact(text), [key])
     } catch {
       return '[Scrubbed]'
     }
@@ -455,14 +467,55 @@ function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unknown>, {
       sanitized['stack'] = boundText(fields['stack'], MAX_ERROR_STACK_LENGTH, (text) => clean('exception.stacktrace', text))
     }
   } else if (data['tag'] === CustomTag.Console && Array.isArray(fields['args'])) {
-    sanitized = {
-      ...fields,
-      args: fields['args'].map((arg: unknown) => (typeof arg === 'string' ? clean('console.args', arg) : arg)),
+    const args = fields['args'].map((arg: unknown) => (typeof arg === 'string' ? clean('console.args', arg) : '[Scrubbed]'))
+    // A redacted format string can identify sensitive values supplied in separate arguments.
+    const format: unknown = fields['args'][0]
+    if (typeof format === 'string' && format !== args[0]) {
+      const substitutions = format.match(/%[sdifoOc]/gu)?.length ?? 0
+      args.fill('[Scrubbed]', 1, 1 + substitutions)
     }
+    sanitized = { ...fields, args }
   } else {
     return event
   }
   return { ...event, data: { ...data, payload: sanitized } }
+}
+
+// Parse the bounded JSON representation, never the application's live objects. Scanning
+// serialized JSON as one URL can swallow sibling keys and miss escaped query delimiters.
+function cleanJson(
+  text: string,
+  key: string,
+  redact: (text: string) => string,
+  scrub: (text: string, path: (string | number)[]) => string
+): string | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  const visit = (value: unknown, path: (string | number)[]): unknown => {
+    if (Array.isArray(value)) {
+      return value.map((item: unknown, index) => visit(item, [...path, index]))
+    }
+    if (typeof value === 'object' && value !== null) {
+      const entries: [string, unknown][] = []
+      for (const [name, item] of Object.entries(value)) {
+        const fieldPath = [...path, name]
+        // The key itself may contain the match. Do not copy it or merge distinct fields.
+        if (redact(name) !== name || scrub(name, fieldPath) !== name) {
+          continue
+        }
+        entries.push([name, visit(item, fieldPath)])
+      }
+      return Object.fromEntries(entries)
+    }
+    const original = typeof value === 'string' ? value : String(value)
+    const result = scrub(redact(original), path)
+    return result === original ? value : result
+  }
+  return JSON.stringify(visit(parsed, [key]))
 }
 
 // The text is cut before redaction, which bounds the work on an oversized message, and the marker is

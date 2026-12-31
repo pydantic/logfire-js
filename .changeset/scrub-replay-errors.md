@@ -1,6 +1,7 @@
 ---
+'logfire': patch
 '@pydantic/logfire-browser': patch
 '@pydantic/logfire-session-replay': patch
 ---
 
-Scrub sensitive data in replay error messages, stacks, and opt-in console arguments. Update both packages to apply the browser SDK's scrubbing settings to replay. Browser tracing and replay also redact more relative URLs and queries containing quotes or angle brackets.
+Scrub replay error messages, stack messages, and opt-in console arguments without including sensitive matches in replacement text. Replay omits sensitive object fields and oversized console objects. Update both browser and replay packages to apply the browser SDK's scrubbing settings. Browser tracing and replay also redact more relative URLs and queries containing quotes or angle brackets.

@@ -1,8 +1,11 @@
-// Once a query or fragment starts, quotes, backticks and angle brackets can be part of
-// the value. Include quoted parameter values with spaces and the rest of the URL token.
-// Data URLs can contain spaces too, so discard the rest of that line.
-const TEXT_URL_PATTERN =
-  /\bdata:[^\s,:]*,.*|(?:https?:\/\/|(^|[[\s("'@=:<`,])(?:[\w.-]*\/|[\w.-]+(?=[?#]\S)|(?=\?[\w.-]+=|#\/)))[^\s"<>`?#]*(?:[?#](?:="[^"]*"|=<[^<>]*>|=`[^`]*`|\S)*)?/giu
+// A delimiter inside a query can be part of a value. Match quoted values first,
+// including spaces, but leave a closing wrapper or JSON field boundary outside
+// the URL so each URL gets its own policy check. Data URLs can span the line.
+const URL_PATH =
+  /\bdata:[^\s,:]*,.*|(?:https?:\/\/|(^|[[\s("'@=:<`,])(?:[\w.-]*\/|[\w.-]+(?=[?#]\S)|(?=[?#][[\]\w.-]+=|#\/)))[^\s"<>`?#]*/iu
+const URL_QUERY_OR_FRAGMENT =
+  /[?#](?:=\\"[^"]*\\"|="(?!,\s*")[^"]*"|='[^']*'|=<[^<>]*>|=`[^`]*`|(?!["'>`](?:[\s,}\]]|[.!?:;]?(?:\s|$)))\S)*/u
+const TEXT_URL_PATTERN = new RegExp(`(?:${URL_PATH.source})(?:${URL_QUERY_OR_FRAGMENT.source})?`, 'giu')
 const EMBEDDED_URL_BOUNDARY = /(?=https?:\/\/)/iu
 const LOCATION_SUFFIX_PATTERN = /:\d+:\d+\)?$/u
 // Firefox and Safari put @ immediately before the frame URL. V8 starts the line with at.

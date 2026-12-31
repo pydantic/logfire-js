@@ -196,7 +196,7 @@ if (scenario === 'default') {
   assertDeepEqual(
     'opt-in console arguments',
     consoleEvents.map((event) => event.data.payload.args),
-    [["[Scrubbed due to 'secret']", JSON.stringify({ scenario })]]
+    [['[Scrubbed]', JSON.stringify({ scenario })]]
   )
   assertDeepEqual('raw initial rendered text', initialText, ['initial-visible-secret'])
   assert(mutationText.includes('mutated-visible-secret'), 'mutated rendered text opt-in marker missing')

@@ -76,6 +76,12 @@ messages, and console arguments after URL redaction. Stack frames retain file
 paths and locations. Setting `scrubbing: false` disables sensitive-data
 scrubbing for both spans and replay. URL redaction is independent.
 
+Replay replaces sensitive text with `[Scrubbed]` and omits object fields whose
+names match sensitive patterns. For a redacted console format string, replay
+also masks its substitution arguments. Console objects that exceed 1,024
+UTF-16 code units when serialized appear as `[Omitted]` so partial JSON cannot
+hide field boundaries.
+
 `maskAllInputs` masks radio, checkbox, hidden input, and option values even when
 text masking is off. Radio buttons and checkboxes keep their checked state.
 
