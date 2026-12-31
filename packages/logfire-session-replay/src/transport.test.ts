@@ -40,6 +40,7 @@ function makeConfig(fetchImpl: typeof fetch): ResolvedSessionReplayConfig {
     onErrorSampleRate: 1,
     maskAllText: true,
     maskAllInputs: true,
+    maskAllImages: true,
     maskTextSelector: '',
     blockSelector: '',
     flushIntervalMs: 5_000,
@@ -338,6 +339,40 @@ describe('ReplayTransport full mode', () => {
     expect(calls[0]!.init.headers).toEqual({
       Authorization: 'Bearer write-token',
       'X-CSRF': 'csrf-token',
+      'Content-Type': 'application/json',
+      'Content-Encoding': 'gzip',
+    })
+  })
+
+  it.each([
+    ['a string', 'write-token\n'],
+    ['a provider', async () => '  write-token\r\n'],
+  ])('trims whitespace around a direct token from %s', async (_source, token) => {
+    const { calls, fetchImpl } = recordingFetch()
+    const transport = new ReplayTransport({ ...makeConfig(fetchImpl), token }, 'sess-trim-token', 'full', null)
+    transport.add(fullSnapshot)
+    await transport.flush()
+
+    expect(calls[0]!.init.headers).toEqual({
+      Authorization: 'Bearer write-token',
+      'Content-Type': 'application/json',
+      'Content-Encoding': 'gzip',
+    })
+  })
+
+  it('keeps caller Authorization headers when the direct token is only whitespace', async () => {
+    const { calls, fetchImpl } = recordingFetch()
+    const transport = new ReplayTransport(
+      { ...makeConfig(fetchImpl), headers: async () => ({ authorization: 'Bearer caller-token' }), token: '\n' },
+      'sess-blank-token',
+      'full',
+      null
+    )
+    transport.add(fullSnapshot)
+    await transport.flush()
+
+    expect(calls[0]!.init.headers).toEqual({
+      authorization: 'Bearer caller-token',
       'Content-Type': 'application/json',
       'Content-Encoding': 'gzip',
     })

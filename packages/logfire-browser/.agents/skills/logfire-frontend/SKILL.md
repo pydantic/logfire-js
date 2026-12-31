@@ -27,6 +27,14 @@ write token, server environment variable, or `.logfire` credential is unsuitable
 for browser code. The frontend application owns service identity. If no supported
 public API/tool can manage it, use the UI; do not invent a private endpoint.
 
+If the restricted token is missing, finish the checks that can run without it.
+Before verifying ingestion, ask the user to open the selected application's
+**Browser setup** section and click **Copy token**. The token is public by
+design, so it can go in tracked configuration like the other frontend options.
+If the application already keeps per-environment values in the framework's
+browser-exposed environment configuration, follow that pattern and name the
+exact variable and the local file or deployment setting where it goes.
+
 ## Match capture to the request
 
 Read [browser setup](./references/setup.md), then the applicable section of
@@ -46,8 +54,8 @@ sampling, and metric capture are separate decisions. Do not promise that
 `minLevel` filters automatic spans, that a trace sampler retains an entire browser
 session, or that every handled application failure is captured automatically.
 
-Session replay is Early Access; check availability for the target organization
-and keep an existing application rollout flag. Mask text and inputs, leave
+Session replay is in beta and available on every plan. If the application already
+has a rollout flag for it, keep the flag. Mask text and inputs, leave
 console capture off, and block sensitive regions before recording them. Review
 attributes and URLs separately from visible-text masking. Add normalized route
 templates and opaque user IDs only when useful; names and emails are optional

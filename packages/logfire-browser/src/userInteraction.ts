@@ -3,14 +3,88 @@ import type { Span } from '@opentelemetry/api'
 import { diag, trace } from '@opentelemetry/api'
 
 import type { Instrumentation } from '@opentelemetry/instrumentation'
+import { UserInteractionInstrumentation } from '@opentelemetry/instrumentation-user-interaction'
+import type { UserInteractionInstrumentationConfig } from '@opentelemetry/instrumentation-user-interaction'
 
-const USER_INTERACTION_INSTRUMENTATION = '@opentelemetry/instrumentation-user-interaction'
+export const USER_INTERACTION_INSTRUMENTATION = '@opentelemetry/instrumentation-user-interaction'
 
 type CreateSpan = (element: unknown, eventName: string, parentSpan?: Span) => Span | undefined
 
+type ListenerMethod = (
+  this: EventTarget,
+  type: string,
+  listener: EventListenerOrEventListenerObject | null,
+  options?: boolean | AddEventListenerOptions
+) => void
+type ListenerPatch = (original: ListenerMethod) => ListenerMethod
+
 interface UserInteractionInternals {
+  _wrappedListeners?: WeakMap<object, unknown>
+  _patchAddEventListener?: () => ListenerPatch
+  _patchRemoveEventListener?: () => ListenerPatch
   _createSpan?: CreateSpan
   _isEnabled?: boolean
+  _patchHistoryApi?: () => void
+}
+
+export function createUserInteractionInstrumentation(config?: UserInteractionInstrumentationConfig): Instrumentation | undefined {
+  if (config?.enabled === false) {
+    return undefined
+  }
+  // OpenTelemetry wraps add before remove. If only add succeeds, the application
+  // cannot detach its listeners because the browser registered different callbacks.
+  if (!isZoneAvailable() && typeof EventTarget !== 'undefined') {
+    for (const method of ['addEventListener', 'removeEventListener']) {
+      if (Object.getOwnPropertyDescriptor(EventTarget.prototype, method)?.configurable === false) {
+        diag.warn(`logfire-browser: cannot wrap ${method}; skipping interaction tracing`)
+        return undefined
+      }
+    }
+  }
+
+  // With enabled: true the base constructor patches EventTarget before the listener maps
+  // exist. Defer enable() to registerInstrumentations so a failed patch cannot strand
+  // every listener on a partially constructed instance.
+  const instrumentation = new UserInteractionInstrumentation({ ...config, enabled: false })
+  const internals = instrumentation as unknown as UserInteractionInternals
+  separateListenerPhases(internals)
+  const patchHistory = internals._patchHistoryApi
+  if (typeof patchHistory === 'function') {
+    internals._patchHistoryApi = () => {
+      try {
+        patchHistory.call(instrumentation)
+      } catch (error) {
+        // History only adds the navigation destination to an interaction.
+        diag.warn('logfire-browser: could not instrument the History API', error)
+      }
+    }
+  }
+  return instrumentation
+}
+
+function separateListenerPhases(instrumentation: UserInteractionInternals): void {
+  const { _patchAddEventListener, _patchRemoveEventListener, _wrappedListeners } = instrumentation
+  if (!_patchAddEventListener || !_patchRemoveEventListener || !(_wrappedListeners instanceof WeakMap)) {
+    return
+  }
+  // OpenTelemetry keys listeners by callback, event type and target, omitting capture.
+  // Give capture its own registry but inherit the shared event-to-span map so both
+  // phases of a click run in one span, including when a once listener removes itself.
+  const capture = Object.create(instrumentation) as UserInteractionInternals
+  capture._wrappedListeners = new WeakMap()
+  function byPhase(patch: () => ListenerPatch): () => ListenerPatch {
+    return () => (original) => {
+      const onCapture = patch.call(capture)(original)
+      const onBubble = patch.call(instrumentation)(original)
+      return function (type, listener, options) {
+        const useCapture = typeof options === 'boolean' ? options : Boolean(options?.capture)
+        const handler = useCapture ? onCapture : onBubble
+        handler.call(this, type, listener, options)
+      }
+    }
+  }
+  instrumentation._patchAddEventListener = byPhase(_patchAddEventListener)
+  instrumentation._patchRemoveEventListener = byPhase(_patchRemoveEventListener)
 }
 
 /**
@@ -48,6 +122,12 @@ export function collapseUserInteractionSpans(instrumentations: readonly Instrume
         if (recordListenerEnd !== undefined) {
           listenerSpan.end = recordListenerEnd
           listenerEnds.set(listenerSpan, recordListenerEnd)
+        }
+        // The instrumentation renames the active span when a listener changes the history. Each
+        // listener span forwards the rename to the previous one, so it reaches the recording span.
+        listenerSpan.updateName = (name) => {
+          parentSpan.updateName(name)
+          return listenerSpan
         }
         return listenerSpan
       }

@@ -23,8 +23,11 @@ export const IncrementalSource = {
   Input: 5,
   TouchMove: 6,
   MediaInteraction: 7,
+  StyleSheetRule: 8,
   Drag: 12,
+  StyleDeclaration: 13,
   Selection: 14,
+  AdoptedStyleSheet: 15,
 } as const
 
 export const MouseInteractions = {
@@ -101,8 +104,7 @@ export interface ChunkEnvelope {
 }
 
 /**
- * Early Access session replay recorder configuration. Keep browser replay
- * rollout behind an application flag.
+ * Session replay recorder configuration (Beta).
  */
 export interface SessionReplayConfig {
   /**
@@ -138,6 +140,12 @@ export interface SessionReplayConfig {
    */
   getSessionAttributes?: () => SessionAttributesInput
 
+  /**
+   * Start recording at once. Defaults to true. With `false`, nothing is recorded, sampled, stored, or
+   * uploaded until `start()` is called, for example after the user consents to replay.
+   */
+  autoStart?: boolean
+
   /** Probability of recording each new browser session in full. */
   sessionSampleRate?: number
   /** Probability of buffering each otherwise-unsampled session for uncaught error promotion. */
@@ -150,6 +158,15 @@ export interface SessionReplayConfig {
   maskAllText?: boolean
   /** Mask the values of all inputs, including hidden inputs. Defaults to true. */
   maskAllInputs?: boolean
+  /**
+   * Replace image sources with a gray placeholder before upload, so playback loads no recorded
+   * image. Covers `img` and `input type="image"` sources, `srcset`, `<picture>` sources, SVG
+   * `<image>` links, video posters, `background` attributes, image preload links, inline styles
+   * that could reference a URL, and image URLs in readable stylesheets. Stylesheets keep
+   * `@font-face` sources, `@import` and `@namespace` URLs, and `data:` URLs. Video and audio
+   * sources, `<object>`, and `<embed>` are not covered. Defaults to the value of `maskAllText`.
+   */
+  maskAllImages?: boolean
   maskTextSelector?: string
   blockSelector?: string
 
@@ -208,6 +225,7 @@ export interface ResolvedSessionReplayConfig {
   onErrorSampleRate: number
   maskAllText: boolean
   maskAllInputs: boolean
+  maskAllImages: boolean
   maskTextSelector: string
   blockSelector: string
   flushIntervalMs: number

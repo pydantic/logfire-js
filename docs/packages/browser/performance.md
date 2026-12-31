@@ -29,6 +29,14 @@ OpenTelemetry spans named `web_vital.lcp`, `web_vital.inp`, `web_vital.cls`,
 `web_vital.fcp`, and `web_vital.ttfb`. These point events carry exact
 `logfire.span_type = 'log'`.
 
+After the browser restores a page from the back/forward cache, the SDK reports
+the Web Vitals of the restored page with
+`web_vital.navigation_type = 'back-forward-cache'`. A restore has no document
+request, so the SDK reports no TTFB for it: no `web_vital.ttfb` span and no
+`logfire.browser.web_vital.ttfb` histogram point. For the same reason, the FCP
+and LCP spans of a restore have no `web_vital.fcp.time_to_first_byte` or
+`web_vital.lcp.time_to_first_byte` attribute.
+
 ### Captured attributes
 
 Every Web Vital span includes `web_vital.name`, `web_vital.value`,
@@ -38,9 +46,11 @@ interaction, and start-time fields as `web_vital.navigation_*`. Attribution fiel
 `web_vital.lcp.target`, `web_vital.inp.target`, and
 `web_vital.cls.largest_shift_target`.
 When INP attribution identifies a culprit Long Animation Frame script, the INP
-span also includes its normalized source URL, bounded function name, invoker,
-and duration as `web_vital.inp.script.*` attributes. These diagnostic fields
-remain span-only and are not added to Web Vitals metrics.
+span also includes its normalized source URL, bounded function name, invoker
+type, and duration as `web_vital.inp.script.*` attributes. Use
+`web_vital.inp.script.invoker_type` to group scripts by how they ran, such as
+`event-listener` or `module-script`. Logfire omits the raw invoker because it
+can contain URLs or element IDs. These fields appear only on spans.
 
 `rum.webVitals` implies default `rum.session` behavior so Web Vital spans get
 session and URL attributes. To sanitize URLs while reporting Web Vitals, pass
@@ -63,10 +73,109 @@ logfire.configureFrontend({
 })
 ```
 
+### Target names
+
+Web Vitals report the element behind LCP, INP, and the largest layout shift in
+`web_vital.lcp.target`, `web_vital.inp.target`, and
+`web_vital.cls.largest_shift_target`. By default the value is the CSS selector
+that `web-vitals` generates, such as `div.card.wide>p.title` or
+`#:r1:>span`. A selector follows the markup: it changes when class names
+change, and an id that a framework generates at render time gives a different
+value on each page view, so the same element does not group across builds or
+sessions.
+
+To give an element a stable name, add `data-logfire-component` to it or to an
+element that contains it:
+
+```html
+<section data-logfire-component="MessageList">
+  <div class="card wide"><p class="title">...</p></div>
+</section>
+```
+
+Every Web Vital target inside that section is reported as
+`component:MessageList`. The nearest named ancestor wins, an empty value is
+skipped, and the target is limited to 100 characters. Use names that are the
+same for every user and build, and put no user data in them. Name the
+components that you want to tell apart: a name on a page-level wrapper gives
+every unnamed element inside it that one name, which is a coarser group than
+the selectors it replaces. An element with no named ancestor keeps its CSS
+selector, so an application that does not use the attribute reports the same
+targets as before.
+
+A named target also keeps the CSS selector of the element, in
+`web_vital.lcp.target_selector`, `web_vital.inp.target_selector`, and
+`web_vital.cls.largest_shift_target_selector`. Group by the target, and read
+the selector to find which element inside the component a record is about. A
+target that is a selector has no `target_selector` attribute.
+
+To change the naming, pass `rum.webVitals.generateTarget`, which replaces the
+default. It receives the DOM node, and a return value of `undefined` falls back
+to the `web-vitals` selector, so `generateTarget: () => undefined` reports CSS
+selectors for every element. The SDK adds no `target_selector` attribute to a
+target that your function returns.
+
+If IDs or class names contain user data, return a safe value for every node,
+such as `generateTarget: (node) => node?.nodeName ?? 'unknown'`. This setting
+applies only to Web Vitals. To avoid XPath collection on interaction spans,
+disable `@opentelemetry/instrumentation-user-interaction` in `autoInstrumentations`.
+
+### Stable selectors
+
+`web-vitals` ends a selector at the first element that has an id. When a
+framework generates that id at render time, the selector changes between page
+views: `#:r1:>span` on one view is `#:r3:>span` on the next. To leave those ids
+out of the selector, set `stableSelectors`:
+
+```ts
+logfire.configure({
+  traceUrl: '/logfire-proxy/v1/traces',
+  rum: {
+    webVitals: {
+      stableSelectors: true,
+    },
+  },
+})
+```
+
+The SDK then treats an element with a generated id as an element with no id,
+and the selector continues to the next ancestor that has a stable id, or to the
+document: `#:r1:>span` becomes `#app>div.card>span`. The 100-character limit
+stays. A selector with no generated id in it is not changed.
+
+The SDK detects these ids:
+
+| Source                                                 | Examples                                                                                           |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------- |
+| React `useId`, and ids that a library builds on it     | `:r1:`, `:R1mcq:`, `«r1»`, `_r_1_`, `radix-:r1:`, `headlessui-menu-button-:r1:`, `react-aria-:r1:` |
+| Counter ids from Radix UI, Headless UI, and React Aria | `radix-1`, `headlessui-menu-button-1`, `react-aria-1`                                              |
+
+Limits:
+
+- An id from a different generator is not detected, and neither is a React id
+  with a custom `identifierPrefix`. The selector keeps those ids.
+- A hand-written id that matches a pattern is skipped: an id that holds a
+  React-style token, such as `tab-:r2:`, or an id that starts with `radix`,
+  `headlessui`, or `react-aria` and ends with a number, such as
+  `radix-demo-2`. The selector then holds the tag and class names of that
+  element and continues to the next ancestor id, so it is longer but stays
+  stable.
+- Class names stay in the selector. Class names that a build tool generates
+  still change between builds; use `data-logfire-component` for those elements.
+- `web-vitals` does not ask the SDK for a target in two cases, so these targets
+  can still hold a generated id: an LCP element that was removed from the page
+  is reported by its id, and an INP target that was removed is reported by the
+  selector that the browser recorded.
+
+The option changes the selector only. A component name still wins, and its
+`target_selector` attribute holds the selector with no generated id. With your
+own `generateTarget`, the option applies where that function returns
+`undefined`.
+
 ### Observer options
 
 Web Vitals observers live for the page lifetime. The first successful startup
-fixes `reportAllChanges`, `generateTarget`,
+fixes `reportAllChanges`, `generateTarget`, `stableSelectors`,
 `includeProcessedEventEntries`, and `reportSoftNavs`; later `configure()` calls can update the tracer
 and metric destination but ignore changed observer options with a diagnostic
 warning. If the initial lazy load or observer startup fails, a later
@@ -145,14 +254,110 @@ soft navigation requires a user interaction, URL change, and resulting paint,
 so browser detection can differ from application router events. Enabling it
 also finalizes the initial navigation when the first soft navigation occurs.
 Soft-navigation LCP considers newly painted content, which can differ from a
-cold load of the same URL, and soft-navigation TTFB is reported as `0` rather
-than as request latency.
+cold load of the same URL. A soft navigation has no document request, so the SDK
+reports no TTFB for it: no `web_vital.ttfb` span and no
+`logfire.browser.web_vital.ttfb` histogram point. For the same reason, the FCP
+and LCP spans of a soft navigation have no `web_vital.fcp.time_to_first_byte` or
+`web_vital.lcp.time_to_first_byte` attribute.
 
 Soft-navigation spans use the metric's sanitized navigation URL. They carry
 `logfire.page.route` when the SDK observed a route for that navigation, and omit
 it otherwise. Web Vitals metrics do not carry the route. To add a
 low-cardinality route dimension to metrics, derive it from the metric's
 `navigationURL` in `rum.webVitals.metrics.attributes`.
+
+### Routes that redirect before the first input
+
+An application can show a route that redirects to another route before the
+user does anything, such as a sign-in callback that exchanges a code and then
+opens the app. The browser measures one LCP for the whole document, so by
+default that LCP belongs to the first route, even when a later route painted
+the largest element. Enable `routeClock` to give each route its own time:
+
+```js
+logfire.configure({
+  traceUrl: '/client-traces',
+  rum: {
+    session: { getRouteName },
+    webVitals: {
+      routeClock: true,
+    },
+  },
+})
+```
+
+With `routeClock`, a route that hands the screen to another route before the
+first `keydown` or `click` reports a `route_handoff` span when the handoff
+happens:
+
+- `logfire.page.route` and `logfire.page.url.*` describe the route that
+  handed off.
+- `route_handoff.duration` is the time in milliseconds from the start of that
+  route (the document start, or the activation of a prerendered document) to
+  the URL change.
+- `route_handoff.to_route` is the next route, and `route_handoff.index` is the
+  position in a redirect chain, 0 for the landing route.
+
+A URL change that keeps the route, such as a query-string update, is not a
+handoff. A redirect while the browser prerenders the document is not a
+handoff either, because the user does not see it. A synthetic `click()` from
+application code does not end the handoff period. A route change after the first input follows the user, and
+`reportSoftNavs` reports those navigations.
+
+When the winning LCP paint belongs to a later route, the `web_vital.lcp` span
+describes that route:
+
+- `logfire.page.route` and `logfire.page.url.*` are the painting route.
+- `web_vital.value` and `web_vital.rating` are measured from the start of
+  that route. `web_vital.lcp.document_value` keeps the browser's value.
+- `web_vital.lcp.resource_load_delay`, `web_vital.lcp.resource_load_duration`,
+  and `web_vital.lcp.element_render_delay` still add up to the value. Time
+  before the route started leaves the earliest part first.
+- `web_vital.lcp.clock` is `route`, `web_vital.lcp.page_index` is the
+  route's position in the chain, and `web_vital.lcp.landing_route` is the
+  first route.
+- The span has no `web_vital.delta` and no `web_vital.lcp.time_to_first_byte`.
+
+Every LCP span of a document that handed off carries
+`web_vital.lcp.handed_off: true`. When the landing route painted the winning
+element before it handed off, the span keeps the browser's value and
+describes the landing route.
+If the paint time is unknown, the span stays as it is. Web Vitals metrics
+always record the browser's value. A document that starts hidden, or a
+prerendered document that activates in a hidden tab, gets no handoff spans,
+because the browser reports no LCP for it.
+
+The route clock has these limits:
+
+- A page without a route name is compared by origin and path. A hash change
+  is not a new page for it, so a hash router needs `getRouteName`.
+- The page that added the winning element to the DOM owns the LCP, also when
+  the element paints after the handoff. The tracker records added elements
+  until the first input. An element added after a URL change, before the
+  tracker reads the route one task later, counts for the next page if the URL
+  change started one. An element added before the URL change counts for the
+  earlier page. If the tracker cannot
+  tell, for example because the element was removed before the report, the
+  span keeps the document clock. A router that changes the route before the
+  outgoing page stops adding content can still credit that content to the next
+  route.
+- A trusted `keydown` or `click`, a Back or Forward press, or a hidden page
+  ends the handoff period. A paint after a Back or Forward press keeps the
+  document clock. A navigation on `pointerdown` before a click counts as a
+  handoff, because web-vitals also keeps observing LCP after it. Without the
+  Navigation API, a Back press that changes only the hash looks like a hash
+  redirect and counts as a handoff.
+- Only the first `configure()` of a document tracks handoffs, also when it
+  cannot track because the page is hidden. A later `configure()` keeps the
+  document clock. So does a first `configure()` after the first input, in a
+  browser that exposes the `first-input` entry, such as Chromium. Call
+  `configure()` at startup. A first `configure()` after a redirect treats the
+  current page as the landing page and measures it from the document start.
+- An application capture listener that the page adds before `configure()` can
+  navigate on the first input before the tracker sees that input. A redirect
+  that was still pending then is not reported.
+- In a browser without the Navigation API, a hash change is timed when its
+  `hashchange` event arrives, which can be later than the URL change.
 
 ## Long Animation Frames
 

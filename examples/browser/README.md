@@ -10,9 +10,7 @@ This example exercises the browser SDK from a real tab:
 - Optional `sessionReplay` records rrweb chunks through the local replay proxy.
 - The page buttons create manual spans, fetch spans, an intentional layout shift, and a reported error.
 
-Session replay is experimental while Logfire Platform replay ingest and playback
-are still behind a feature flag. Use replay against a Platform build where that
-feature is enabled.
+Session replay is in beta and available on every Logfire plan.
 
 Build the workspace packages once from the repository root:
 

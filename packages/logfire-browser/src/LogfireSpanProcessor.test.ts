@@ -2,10 +2,11 @@
 import type { Context } from '@opentelemetry/api'
 import { ROOT_CONTEXT } from '@opentelemetry/api'
 import type { ReadableSpan, Span, SpanProcessor } from '@opentelemetry/sdk-trace-web'
-import { configureLogfireApi } from 'logfire'
+import { InMemorySpanExporter, SimpleSpanProcessor, WebTracerProvider } from '@opentelemetry/sdk-trace-web'
+import { configureLogfireApi, TailSamplingProcessor } from 'logfire'
 import { describe, expect, it, vi } from 'vite-plus/test'
 
-import { LogfireSpanProcessor } from './LogfireSpanProcessor'
+import { HttpSpanNameProcessor, InteractionSpanNameProcessor, LogfireSpanProcessor } from './LogfireSpanProcessor'
 
 function makeWrapped(): SpanProcessor & { started: Span[] } {
   const started: Span[] = []
@@ -21,66 +22,409 @@ function makeWrapped(): SpanProcessor & { started: Span[] } {
 }
 
 function makeSpan(attributes: Record<string, unknown>, name = 'GET'): Span {
-  return { attributes, name } as unknown as Span
+  const span = {
+    attributes,
+    name,
+    setAttribute(key: string, value: unknown) {
+      attributes[key] = value
+      return span
+    },
+    updateName(value: string) {
+      span.name = value
+      return span
+    },
+  }
+  return span as unknown as Span
 }
 
-describe('LogfireSpanProcessor', () => {
-  it('appends the path to fetch span names', () => {
-    const wrapped = makeWrapped()
-    const processor = new LogfireSpanProcessor(wrapped, false)
-    const span = makeSpan({ 'http.url': 'https://example.com/api/thing?q=1' })
+describe('HttpSpanNameProcessor', () => {
+  it('keeps the method-only name and puts the path in the message', () => {
+    const processor = new HttpSpanNameProcessor()
+    const span = makeSpan({ 'http.request.method': 'GET', 'url.full': 'https://example.com/api/thing?q=1' })
 
     processor.onStart(span, ROOT_CONTEXT)
 
-    expect(span.name).toBe('GET /api/thing')
-    expect(wrapped.onStart).toHaveBeenCalledTimes(1)
+    expect(span.name).toBe('GET')
+    expect(span.attributes).toEqual({
+      'http.request.method': 'GET',
+      'logfire.msg': 'GET /api/thing',
+      'url.full': 'https://example.com/api/thing?q=1',
+    })
   })
 
-  it('appends the path from url.full to fetch span names', () => {
-    const wrapped = makeWrapped()
-    const processor = new LogfireSpanProcessor(wrapped, false)
-    const span = makeSpan({ 'url.full': 'https://example.com/api/thing?q=1' })
+  it('reads the old HTTP attributes', () => {
+    const processor = new HttpSpanNameProcessor()
+    const span = makeSpan({ 'http.method': 'GET', 'http.url': 'https://example.com/api/thing' }, 'HTTP GET')
 
     processor.onStart(span, ROOT_CONTEXT)
 
-    expect(span.name).toBe('GET /api/thing')
-    expect(wrapped.onStart).toHaveBeenCalledTimes(1)
+    expect(span.name).toBe('HTTP GET')
+    expect(span.attributes['logfire.msg']).toBe('HTTP GET /api/thing')
   })
 
   it('prefers url.full over http.url', () => {
-    const wrapped = makeWrapped()
-    const processor = new LogfireSpanProcessor(wrapped, false)
-    const span = makeSpan({ 'http.url': 'https://example.com/old', 'url.full': 'https://example.com/new' })
+    const processor = new HttpSpanNameProcessor()
+    const span = makeSpan({ 'http.request.method': 'GET', 'http.url': 'https://example.com/old', 'url.full': 'https://example.com/new' })
 
     processor.onStart(span, ROOT_CONTEXT)
 
-    expect(span.name).toBe('GET /new')
+    expect(span.attributes['logfire.msg']).toBe('GET /new')
   })
 
-  it('leaves the name alone when http.url is not an absolute url', () => {
-    const wrapped = makeWrapped()
-    const processor = new LogfireSpanProcessor(wrapped, false)
-    const span = makeSpan({ 'http.url': '/api/thing' })
+  it('appends the application URL template to the name and sets url.template', () => {
+    const getUrlTemplate = vi.fn<(url: URL, method: string) => string | undefined>(() => '/projects/{id}')
+    const processor = new HttpSpanNameProcessor(getUrlTemplate)
+    const span = makeSpan({ 'http.request.method': 'POST', 'url.full': 'https://example.com/projects/42?q=1' }, 'POST')
+
+    processor.onStart(span, ROOT_CONTEXT)
+
+    expect(getUrlTemplate).toHaveBeenCalledWith(new URL('https://example.com/projects/42?q=1'), 'POST')
+    expect(span.name).toBe('POST /projects/{id}')
+    expect(span.attributes['url.template']).toBe('/projects/{id}')
+    expect(span.attributes['logfire.msg']).toBe('POST /projects/42')
+  })
+
+  it('keeps the method-only name when the template callback returns nothing, an empty string, or throws', () => {
+    const callbacks: (() => string | undefined)[] = [
+      () => undefined,
+      () => '',
+      () => {
+        throw new Error('boom')
+      },
+    ]
+    for (const callback of callbacks) {
+      const processor = new HttpSpanNameProcessor(callback)
+      const span = makeSpan({ 'http.request.method': 'GET', 'url.full': 'https://example.com/api/thing' })
+
+      expect(() => {
+        processor.onStart(span, ROOT_CONTEXT)
+      }).not.toThrow()
+      expect(span.name).toBe('GET')
+      expect(span.attributes['url.template']).toBeUndefined()
+      expect(span.attributes['logfire.msg']).toBe('GET /api/thing')
+    }
+  })
+
+  it('leaves spans without a method alone', () => {
+    const getUrlTemplate = vi.fn<(url: URL, method: string) => string | undefined>(() => '/x')
+    const processor = new HttpSpanNameProcessor(getUrlTemplate)
+    const span = makeSpan({ 'url.full': 'https://example.com/api/thing' }, 'checkout')
+
+    processor.onStart(span, ROOT_CONTEXT)
+
+    expect(span.name).toBe('checkout')
+    expect(span.attributes).toEqual({ 'url.full': 'https://example.com/api/thing' })
+    expect(getUrlTemplate).not.toHaveBeenCalled()
+  })
+
+  it('leaves Logfire spans with HTTP attributes alone', () => {
+    const getUrlTemplate = vi.fn<(url: URL, method: string) => string | undefined>(() => '/x')
+    const processor = new HttpSpanNameProcessor(getUrlTemplate)
+    const attributes = {
+      'http.request.method': 'GET',
+      'logfire.msg': 'loading GET',
+      'logfire.msg_template': 'loading {http.request.method}',
+      'url.full': 'https://example.com/api/thing',
+    }
+    const span = makeSpan({ ...attributes }, 'loading {http.request.method}')
+
+    processor.onStart(span, ROOT_CONTEXT)
+
+    expect(span.name).toBe('loading {http.request.method}')
+    expect(span.attributes).toEqual(attributes)
+    expect(getUrlTemplate).not.toHaveBeenCalled()
+  })
+
+  it('leaves the span alone when the url is not an absolute url', () => {
+    const processor = new HttpSpanNameProcessor()
+    const span = makeSpan({ 'http.method': 'GET', 'http.url': '/api/thing' })
 
     expect(() => {
       processor.onStart(span, ROOT_CONTEXT)
     }).not.toThrow()
     expect(span.name).toBe('GET')
-    expect(wrapped.onStart).toHaveBeenCalledTimes(1)
+    expect(span.attributes['logfire.msg']).toBeUndefined()
   })
 
-  it('leaves the name alone when http.url is not a string', () => {
-    const wrapped = makeWrapped()
-    const processor = new LogfireSpanProcessor(wrapped, false)
-    const span = makeSpan({ 'http.url': 42 })
+  it('leaves the span alone when the url is not a string', () => {
+    const processor = new HttpSpanNameProcessor()
+    const span = makeSpan({ 'http.method': 'GET', 'http.url': 42 })
 
     expect(() => {
       processor.onStart(span, ROOT_CONTEXT)
     }).not.toThrow()
     expect(span.name).toBe('GET')
-    expect(wrapped.onStart).toHaveBeenCalledTimes(1)
+    expect(span.attributes['logfire.msg']).toBeUndefined()
   })
 
+  it('keeps the message and template on a span that tail sampling keeps at its end', () => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new WebTracerProvider({
+      spanProcessors: [
+        new HttpSpanNameProcessor(() => '/api/{id}'),
+        new TailSamplingProcessor(new LogfireSpanProcessor(new SimpleSpanProcessor(exporter), false), ({ event }) =>
+          event === 'end' ? 1 : 0
+        ),
+      ],
+    })
+
+    provider
+      .getTracer('test')
+      .startSpan('HTTP GET', { attributes: { 'http.method': 'GET', 'http.url': 'https://example.com/api/42' } })
+      .end()
+
+    const [span] = exporter.getFinishedSpans()
+    expect(span?.name).toBe('HTTP GET /api/{id}')
+    expect(span?.attributes).toEqual({
+      'http.method': 'GET',
+      'http.url': 'https://example.com/api/42',
+      'logfire.msg': 'HTTP GET /api/42',
+      'url.template': '/api/{id}',
+    })
+  })
+})
+
+describe('InteractionSpanNameProcessor', () => {
+  it('names the span by event type and puts the target XPath in the message', () => {
+    const processor = new InteractionSpanNameProcessor()
+    const span = makeSpan({ event_type: 'click', target_element: 'BUTTON', target_xpath: '//div[2]/button[1]' }, 'click')
+
+    processor.onStart(span, ROOT_CONTEXT)
+
+    expect(span.name).toBe('click')
+    expect(span.attributes).toEqual({
+      event_type: 'click',
+      'logfire.msg': 'click //div[2]/button[1]',
+      target_element: 'BUTTON',
+      target_xpath: '//div[2]/button[1]',
+    })
+  })
+
+  it('uses the event type as the message when the XPath is empty', () => {
+    const processor = new InteractionSpanNameProcessor()
+    const span = makeSpan({ event_type: 'submit', target_xpath: '' }, 'submit')
+
+    processor.onStart(span, ROOT_CONTEXT)
+
+    expect(span.name).toBe('submit')
+    expect(span.attributes['logfire.msg']).toBe('submit')
+  })
+
+  it('keeps the event-type name when a listener navigates and puts the destination path in the message', () => {
+    const processor = new InteractionSpanNameProcessor()
+    const span = makeSpan({ event_type: 'click', target_xpath: '//*[@id="open"]' }, 'click')
+
+    processor.onStart(span, ROOT_CONTEXT)
+    span.updateName('Navigation: /projects/123#tab?q=secret')
+
+    expect(span.name).toBe('click')
+    expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"] → /projects/123')
+  })
+
+  it('passes other renames of an interaction span through', () => {
+    const processor = new InteractionSpanNameProcessor()
+    const span = makeSpan({ event_type: 'click', target_xpath: '//button[1]' }, 'click')
+
+    processor.onStart(span, ROOT_CONTEXT)
+    span.updateName('checkout click')
+
+    expect(span.name).toBe('checkout click')
+    expect(span.attributes['logfire.msg']).toBe('click //button[1]')
+  })
+
+  it('leaves spans without interaction attributes alone', () => {
+    const processor = new InteractionSpanNameProcessor()
+    const span = makeSpan({ event_type: 'click' }, 'checkout')
+
+    processor.onStart(span, ROOT_CONTEXT)
+
+    expect(span.name).toBe('checkout')
+    expect(span.attributes).toEqual({ event_type: 'click' })
+  })
+
+  it('leaves Logfire spans with interaction attributes alone', () => {
+    const processor = new InteractionSpanNameProcessor()
+    const attributes = {
+      event_type: 'click',
+      'logfire.msg': 'clicked //button[1]',
+      'logfire.msg_template': 'clicked {target_xpath}',
+      target_xpath: '//button[1]',
+    }
+    const span = makeSpan({ ...attributes }, 'clicked {target_xpath}')
+
+    processor.onStart(span, ROOT_CONTEXT)
+
+    expect(span.name).toBe('clicked {target_xpath}')
+    expect(span.attributes).toEqual(attributes)
+  })
+
+  it('keeps the event-type name and message on a span that tail sampling keeps at its end', () => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new WebTracerProvider({
+      spanProcessors: [
+        new InteractionSpanNameProcessor(),
+        new TailSamplingProcessor(new LogfireSpanProcessor(new SimpleSpanProcessor(exporter), false), ({ event }) =>
+          event === 'end' ? 1 : 0
+        ),
+      ],
+    })
+
+    const click = provider.getTracer('test').startSpan('click', { attributes: { event_type: 'click', target_xpath: '//*[@id="save"]' } })
+    click.updateName('Navigation: /projects/42')
+    click.end()
+
+    const [span] = exporter.getFinishedSpans()
+    expect(span?.name).toBe('click')
+    expect(span?.attributes).toEqual({
+      event_type: 'click',
+      'logfire.msg': 'click //*[@id="save"] → /projects/42',
+      target_xpath: '//*[@id="save"]',
+    })
+  })
+
+  it.each([
+    ['//*[@id="password=customer-secret"]', 'password'],
+    ['//*[@id="auth-button"]', 'auth'],
+    ['//*[@id="session-menu"]/li[2]', 'session'],
+  ])('scrubs the XPath %s in both the target_xpath attribute and the message', (targetXPath, match) => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new WebTracerProvider({
+      spanProcessors: [new InteractionSpanNameProcessor(), new LogfireSpanProcessor(new SimpleSpanProcessor(exporter), false)],
+    })
+
+    provider
+      .getTracer('test')
+      .startSpan('click', { attributes: { event_type: 'click', target_xpath: targetXPath } })
+      .end()
+
+    const [span] = exporter.getFinishedSpans()
+    expect(span?.attributes).toEqual({
+      event_type: 'click',
+      'logfire.msg': `click [Scrubbed due to '${match}']`,
+      'logfire.scrubbed': JSON.stringify([{ matched_substring: match, path: ['attributes', 'target_xpath'] }]),
+      target_xpath: `[Scrubbed due to '${match}']`,
+    })
+  })
+
+  it('keeps the destination path when it scrubs the XPath in the message', () => {
+    const exporter = new InMemorySpanExporter()
+    const provider = new WebTracerProvider({
+      spanProcessors: [new InteractionSpanNameProcessor(), new LogfireSpanProcessor(new SimpleSpanProcessor(exporter), false)],
+    })
+
+    const click = provider
+      .getTracer('test')
+      .startSpan('click', { attributes: { event_type: 'click', target_xpath: '//*[@id="password"]' } })
+    click.updateName('Navigation: /projects/42')
+    click.end()
+
+    const [span] = exporter.getFinishedSpans()
+    expect(span?.attributes['logfire.msg']).toBe("click [Scrubbed due to 'password'] → /projects/42")
+  })
+
+  it('builds the destination path in the message with the given callback', () => {
+    const getDestinationPath = vi.fn<(url: URL) => string | undefined>((url) => url.pathname.replace(/\/[^/]+$/u, '/{code}'))
+    const processor = new InteractionSpanNameProcessor(getDestinationPath)
+    const span = makeSpan({ event_type: 'click', target_xpath: '//*[@id="open"]' }, 'click')
+
+    processor.onStart(span, ROOT_CONTEXT)
+    span.updateName('Navigation: /auth/device/ABCD-1234#top?q=secret')
+
+    expect(getDestinationPath).toHaveBeenCalledTimes(1)
+    expect(getDestinationPath.mock.calls[0]?.[0].pathname).toBe('/auth/device/ABCD-1234')
+    expect(getDestinationPath.mock.calls[0]?.[0].search).toBe('')
+    expect(span.name).toBe('click')
+    expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"] → /auth/device/{code}')
+  })
+
+  it('keeps the XPath in both places when the application declares target_xpath safe', () => {
+    configureLogfireApi({ scrubbing: { safeKeys: ['target_xpath'] } })
+    try {
+      const exporter = new InMemorySpanExporter()
+      const provider = new WebTracerProvider({
+        spanProcessors: [new InteractionSpanNameProcessor(), new LogfireSpanProcessor(new SimpleSpanProcessor(exporter), false)],
+      })
+
+      provider
+        .getTracer('test')
+        .startSpan('click', { attributes: { event_type: 'click', target_xpath: '//*[@id="password"]' } })
+        .end()
+
+      const [span] = exporter.getFinishedSpans()
+      expect(span?.attributes).toEqual({
+        event_type: 'click',
+        'logfire.msg': 'click //*[@id="password"]',
+        target_xpath: '//*[@id="password"]',
+      })
+    } finally {
+      configureLogfireApi({ scrubbing: {} })
+    }
+  })
+
+  it('passes a destination path that starts with two slashes as a path', () => {
+    const getDestinationPath = vi.fn<(url: URL) => string | undefined>((url) => url.pathname)
+    const processor = new InteractionSpanNameProcessor(getDestinationPath)
+    const span = makeSpan({ event_type: 'click', target_xpath: '//*[@id="open"]' }, 'click')
+
+    processor.onStart(span, ROOT_CONTEXT)
+    span.updateName('Navigation: //evil.example/x')
+
+    expect(getDestinationPath.mock.calls[0]?.[0].host).toBe('localhost')
+    expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"] → //evil.example/x')
+  })
+
+  it('passes the whole destination URL to the callback, as for the page attributes', () => {
+    vi.stubGlobal('location', { href: 'https://app.example.com/documents/customer-secret?private=1#top' })
+    try {
+      const getDestinationPath = vi.fn<(url: URL) => string | undefined>((url) =>
+        url.searchParams.has('private') ? '/documents/{id}' : url.pathname
+      )
+      const processor = new InteractionSpanNameProcessor(getDestinationPath)
+      const span = makeSpan({ event_type: 'click', target_xpath: '//*[@id="open"]' }, 'click')
+
+      processor.onStart(span, ROOT_CONTEXT)
+      span.updateName('Navigation: /documents/customer-secret#top?private=1')
+
+      expect(getDestinationPath.mock.calls[0]?.[0].href).toBe('https://app.example.com/documents/customer-secret?private=1#top')
+      expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"] → /documents/{id}')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('drops an earlier destination when a later navigation has no path', () => {
+    const processor = new InteractionSpanNameProcessor((url) => (url.pathname === '/private' ? undefined : url.pathname))
+    const span = makeSpan({ event_type: 'click', target_xpath: '//*[@id="open"]' }, 'click')
+
+    processor.onStart(span, ROOT_CONTEXT)
+    span.updateName('Navigation: /projects/42')
+    expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"] → /projects/42')
+    span.updateName('Navigation: /private')
+
+    expect(span.name).toBe('click')
+    expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"]')
+  })
+
+  it('leaves the destination out of the message when the callback returns no path or throws', () => {
+    for (const getDestinationPath of [
+      () => undefined,
+      () => {
+        throw new Error('boom')
+      },
+    ]) {
+      const processor = new InteractionSpanNameProcessor(getDestinationPath)
+      const span = makeSpan({ event_type: 'click', target_xpath: '//*[@id="open"]' }, 'click')
+
+      processor.onStart(span, ROOT_CONTEXT)
+      span.updateName('Navigation: /projects/123')
+
+      expect(span.name).toBe('click')
+      expect(span.attributes['logfire.msg']).toBe('click //*[@id="open"]')
+    }
+  })
+})
+
+describe('LogfireSpanProcessor', () => {
   it('scrubs spans before export but keeps the SDK session and URL attributes', () => {
     const wrapped = makeWrapped()
     const processor = new LogfireSpanProcessor(wrapped, false)
@@ -92,7 +436,10 @@ describe('LogfireSpanProcessor', () => {
         'logfire.session_replay.id': 'recording-1',
         'logfire.page.url.full': 'https://app.example.com/?page_secret=kept',
         'web_vital.lcp.url': 'https://cdn.example.com/a.jpg?secret=kept',
+        'web_vital.lcp.landing_route': '/auth/callback',
+        'route_handoff.to_route': '/auth/authenticate',
         'browser.main_thread_window.script.0.source_url': 'https://app.example.com/auth.js',
+        'url.template': '/auth/sessions/{id}',
         'app.url': 'https://app.example.com/?secret=abc',
         'app.password': 'hunter2',
       },
@@ -111,7 +458,10 @@ describe('LogfireSpanProcessor', () => {
       'logfire.session_replay.id': 'recording-1',
       'logfire.page.url.full': 'https://app.example.com/?page_secret=kept',
       'web_vital.lcp.url': 'https://cdn.example.com/a.jpg?secret=kept',
+      'web_vital.lcp.landing_route': '/auth/callback',
+      'route_handoff.to_route': '/auth/authenticate',
       'browser.main_thread_window.script.0.source_url': 'https://app.example.com/auth.js',
+      'url.template': '/auth/sessions/{id}',
       'app.url': "[Scrubbed due to 'secret']",
       'app.password': "[Scrubbed due to 'password']",
       'logfire.scrubbed': JSON.stringify([
@@ -173,13 +523,14 @@ describe('LogfireSpanProcessor', () => {
     expect(span.links[0]?.attributes).toEqual({ 'logfire.session_replay.id': "[Scrubbed due to 'session']" })
   })
 
-  it('renames interaction spans from the event type and target', () => {
+  it('leaves interaction span names to InteractionSpanNameProcessor', () => {
     const wrapped = makeWrapped()
     const processor = new LogfireSpanProcessor(wrapped, false)
-    const span = makeSpan({ event_type: 'click', target_xpath: '//button[1]' })
+    const span = makeSpan({ event_type: 'click', target_xpath: '//button[1]' }, 'click')
 
     processor.onStart(span, ROOT_CONTEXT)
 
-    expect(span.name).toBe('click //button[1]')
+    expect(span.name).toBe('click')
+    expect(span.attributes).toEqual({ event_type: 'click', target_xpath: '//button[1]' })
   })
 })

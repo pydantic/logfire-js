@@ -17,7 +17,7 @@ Add these options to your application's existing `configureFrontend()` call.
 Use `profile: 'errors'` when the application needs errors and the replays around
 them, not performance data.
 
-Replay requires Early Access and the optional replay package. Review its
+Replay requires the optional replay package. Review its
 [privacy controls](replay.md#privacy-controls) before enabling it.
 
 ```bash
@@ -94,6 +94,9 @@ promise rejections as error-level spans named `Uncaught error` and
 `Unhandled promise rejection`. The application does not need its own `error` or
 `unhandledrejection` listener. Resource load failures, such as a broken image,
 are not reported. Pass `captureGlobalErrors: false` to turn global capture off.
+
+For a `DOMException`, the exception event uses the name, such as
+`NotFoundError`, for `exception.type` instead of the legacy numeric code.
 
 Errors that the SDK raises about itself, such as an invalid configuration or a
 lost replay chunk, carry the span attribute `logfire.sdk.internal = true`. Use it

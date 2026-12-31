@@ -2,13 +2,9 @@
 
 Browser session replay recorder for Logfire.
 
-This package supports Logfire Early Access session replay. Keep browser replay
-rollout behind your own application flag and expect minor API, ingest, and UI
-behavior changes before Beta.
-
-> **Early Access pricing:** Session replay is free during Early Access. Pricing
-> has not been announced and will be published before General Availability
-> (GA). Session replay will become a paid feature in a later release.
+Session replay is in beta and available on every Logfire plan. Its API and
+behavior can change between releases. See [Pricing](https://pydantic.dev/pricing)
+for the replay units that each plan includes.
 
 This package records rrweb events, batches them into Logfire replay chunks, and
 uploads gzip-compressed JSON envelopes to a replay upload endpoint. It is
@@ -40,6 +36,7 @@ const replay = startSessionReplay({
   // These are the privacy-safe defaults; they are shown for emphasis.
   maskAllText: true,
   maskAllInputs: true,
+  maskAllImages: true,
   blockSelector: '[data-logfire-block]',
 
   distinctId: currentUser?.id,
@@ -132,6 +129,35 @@ failures are reported through `onError`. Without `getDistinctId`, the same
 snapshot's `id` is also sent as `meta.distinctId`. With `getDistinctId`, the
 two values are reported independently. Receivers that do not recognize
 `meta.user` can ignore it; the envelope version is unchanged.
+
+## Consent
+
+To record only after the user consents, create the replay with
+`autoStart: false`. Until `start()` is called, the replay attaches no rrweb
+observers or listeners, makes no sampling decision, writes nothing to
+`sessionStorage` or `localStorage`, drops errors passed to `captureError()`, and
+sends nothing.
+
+```ts
+const replay = startSessionReplay({ replayUrl: '/logfire/replay', autoStart: false })
+
+// When the user consents:
+await replay.start()
+
+// When the user withdraws consent:
+await replay.stop({ discard: true })
+```
+
+`start()` is idempotent, and a no-op on a replay that started automatically or
+was stopped. `stop()` is final: the replay does not restart, and a new
+`startSessionReplay()` call can take over the page. `stop({ discard: true })`
+detaches the recorder, drops buffered events and queued chunks, and starts no
+further upload or retry; a request already on the wire completes, and the
+dropped chunks are not reported to `onError`. It also withdraws a recording
+that an earlier graceful `stop()`, a page hide, or a session change is still
+uploading. The replay's own identifiers (recording id, sampling mode, sequence
+record) stay in `sessionStorage` and `localStorage`; they hold no recorded
+content.
 
 ## Direct Token Escape Hatch
 
@@ -255,10 +281,14 @@ not retry them.
 
 ## Privacy
 
+Replay clears `srcdoc` and `ping` in snapshots and later DOM updates, even
+when text masking and URL redaction are off. Embedded HTML can contain a
+second copy of private text, and playback does not need link tracking URLs.
+
 The recorder masks all rendered text and input values by default
 (`maskAllText: true`, `maskAllInputs: true`). `maskAllInputs` also masks
 hidden input values. `maskAllText` also masks the text-bearing attributes
-`title`, `alt`, `aria-label`, `aria-description`, `aria-placeholder`,
+`title`, `alt`, `content`, `aria-label`, `aria-description`, `aria-placeholder`,
 `aria-roledescription`, `aria-valuetext`, `label`, `placeholder`, the value of
 `button`, `submit`, and `reset` inputs, and `data-*` attributes. So that styled
 states and themes replay correctly, `data-*` values that are empty, `true`, or
@@ -275,13 +305,70 @@ Network and navigation capture remain on, but query strings and fragments are
 removed from rrweb page metadata, captured network/navigation URLs, and URL
 attributes (`href`, `src`, `srcset`, `poster`, `data`, `xlink:href`, and
 similar) by the default `redactUrlPatterns` value. URLs with an opaque scheme,
-such as `mailto:`, `tel:`, `data:`, and `blob:`, keep only the scheme. An inline
+such as `mailto:`, `tel:`, `data:`, and `blob:`, keep only the scheme. An
+`href` or `xlink:href` that points to a plain element id in the same page,
+such as SVG `<use href="#icon">` or `<a href="#section">`, keeps that fragment,
+when the recording holds the element with that id, because it loads nothing
+and reveals no more than the recorded DOM does. A reference to a missing
+element, or to one inside `blockSelector` or `rr-block` content, is redacted.
+An anchor is recorded as the page URL, with its query removed, plus the
+fragment. Fragments with `/`, `?`, `=`, or other characters, such as hash
+routes, are still redacted. `transformUrl` runs on the result, fragment
+included. An inline
 `style` value that could reference a URL, because it contains `url`,
 `image-set`, `src(`, or a backslash escape, is removed whole, so such elements
 can lose background images or other styling in replays. This also applies when
 only `transformUrl` is set, and not with `redactUrlPatterns: []` alone. Replay envelope `meta.urls` contains those same sanitized captured
 URLs. Error messages and stacks in replay error events are limited to 1,024 and
 8,192 characters.
+
+`maskAllImages` defaults to the value of `maskAllText`, so images are masked by
+default. Before upload, the recorder replaces the image sources of `img`
+(`src`), `input type="image"` (`src`), SVG `<image>` and `<feImage>` (`href` and
+`xlink:href`), and `link rel="preload" as="image"` (`href`) with a gray `data:`
+placeholder, and empties `srcset`, `imagesrcset`, `poster`, and `background`.
+Every recorded `img` gets a placeholder `src`, also one whose source came from
+`srcset` or a `<picture>` source alone. This applies to full snapshots, added
+nodes, and attribute mutations. An attribute mutation finds its element through
+rrweb's mirror; when the element is unknown, its `src` is masked anyway.
+
+An `img` placeholder is a gray SVG with the image's natural size, so playback
+lays it out as the page laid out the image: its `width` and `height`
+attributes, CSS, responsive layout, and later changes to them still apply. An
+image that is still loading, such as a lazy image or one a script adds, gets a
+`src` mutation with its sized placeholder once it loads. Until then, and for an
+image that never loads, the placeholder is a 1x1 gray PNG, which takes the size
+the image's attributes and CSS give it. `input type="image"` and SVG `<image>`
+placeholders are always the 1x1 PNG; an SVG `<image>` is sized by its own
+`width` and `height` attributes.
+
+With `maskAllImages`, an inline `style` that could reference a URL is removed
+whole, as described below, even with `redactUrlPatterns: []`.
+
+In stylesheets, the recorder replaces each image URL with the gray PNG
+placeholder and keeps the rest of the rule, so its other declarations still
+apply in playback. An image URL is a `url()` value, or a string in
+`image-set()` or `src()`. This covers `<style>` elements, linked stylesheets
+that rrweb can read and inline, and rules that a script changes through the
+CSSOM: `insertRule()`, `replace()`, `replaceSync()`, `style.setProperty()`,
+and adopted stylesheets. Stylesheets keep `@font-face` sources and `@import`
+and `@namespace` URLs, which load no image, and `data:` URLs, which load
+nothing from the network. A reference to an element of the page, such as
+`url(#blur)`, is recorded as `#blur`. In a linked stylesheet, rrweb resolves
+such a reference against the stylesheet address, so the recorder masks it. A
+comment that could hold a URL is emptied. The recorder reads the text nodes of one
+`<style>` element as one stylesheet, so an image URL split across two text
+nodes is still replaced. A linked stylesheet that rrweb cannot
+read, such as a cross-origin one without CORS, stays a link to its address,
+and playback loads it with its image URLs. A string that a custom property holds, such as `--avatar: "/a.png"`,
+can become an image URL through `var()` in a rule that the recorder does not
+see. So a custom property string that looks like a URL, a path, or an image
+file name is masked, in stylesheets and in inline styles.
+
+Not covered: `<video>`, `<audio>`, and `<source>` `src`, `<object>`, and
+`<embed>`; block them with `blockSelector` when their URLs are private. Set
+`maskAllImages: false` to keep image URLs (still subject to
+`redactUrlPatterns`) while text stays masked.
 
 Paths can also carry private values, such as reset tokens or email addresses.
 Use `transformUrl` to rewrite them. It runs after `redactUrlPatterns` on page

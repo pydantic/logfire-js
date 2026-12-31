@@ -77,6 +77,28 @@ describe('message template nested field access', () => {
   })
 })
 
+describe('message template format specs', () => {
+  test('applies a precision spec to a number', () => {
+    expect(format('price is {price:.2f}', { price: 4.5678 })).toBe('price is 4.57')
+  })
+
+  test('applies a spec after the debug format', () => {
+    expect(format('{price=:.1f}', { price: 4.5678 })).toBe('price=4.6')
+  })
+
+  test('applies a spec to a nested field', () => {
+    expect(format('{order.total:.2f}', { order: { total: 9.5 } })).toBe('9.50')
+  })
+
+  test('ignores a spec it does not understand', () => {
+    expect(format('{name:>8}', { name: 'ab' })).toBe('ab')
+  })
+
+  test.each(['.2%', '.2e', '.>8', ',.2f', '.101f'])('leaves a number unrounded for the unsupported spec %s', (spec) => {
+    expect(format(`{value:${spec}}`, { value: 0.1234 })).toBe('0.1234')
+  })
+})
+
 describe('truncateString', () => {
   test('does not split a surrogate pair at either cut', () => {
     // One emoji straddles the head cut (index 48) and one the tail cut (length - 48), so

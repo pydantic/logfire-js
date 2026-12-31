@@ -1,5 +1,77 @@
 # @pydantic/logfire-api
 
+## 0.28.5
+
+### Patch Changes
+
+- 3aa147b: Report DOM exceptions by name in exception events. For example, a missing node now appears as `NotFoundError` instead of `8`.
+
+## 0.28.4
+
+### Patch Changes
+
+- 3fb7d83: Normalize Windows file paths in exception fingerprints, so frames under `src/` or `node_modules/` group the same way as on other platforms. Existing fingerprints of errors raised on Windows can change once.
+
+## 0.28.3
+
+### Patch Changes
+
+- 8c37e40: Prevent a non-string log message from causing the entire OTLP JSON batch to be rejected. Passing an `Error` to a log helper records the exception under the name `Error`, including errors from iframes. Other non-string messages use `Invalid log message` and keep the original value in a scrubbed attribute when possible. Empty strings use the same fallback name and template.
+  
+  Caller-supplied `logfire.span_type` attributes can no longer bypass scrubbing in manual logs and spans.
+
+## 0.28.2
+
+### Patch Changes
+
+- 08f7455: Require `logfire-cli` 0.1.22 or later, so `npx logfire init` refuses to write a project write token into a credentials file that Git already tracks.
+
+## 0.28.1
+
+### Patch Changes
+
+- f1ee3ad: Apply format specs in message templates, so `{value:.2f}` formats the number instead of falling back to the raw template.
+
+## 0.28.0
+
+### Minor Changes
+
+- 553fdc3: Replace the JavaScript CLI with the native Logfire CLI. `npx logfire` now runs the `logfire-cli` package, installed as an optional dependency, so commands such as `npx logfire wizard` are available. If optional dependencies are skipped or the platform is unsupported, the SDK still works but `npx logfire` reports that the CLI is unavailable. Update scripts that use the old commands: `projects use/new` becomes `init use/new --name`, `projects list` becomes `mcp projects`, `clean` becomes `project clean`, and `read-tokens create` becomes `token read` for the connected project. There is no `--save` option or exact replacement for `projects status`. Run `npx logfire auth` again to store your login in the OS credential store. Existing project credentials still work.
+
+## 0.27.0
+
+### Minor Changes
+
+- 63fa180: Treat a blank `LOGFIRE_SEND_TO_LOGFIRE` as unset. With the `if-token-present` default, Node.js now exports when a write token is available, including one from local project credentials. If you use a blank value to disable export, set `LOGFIRE_SEND_TO_LOGFIRE=false` before upgrading.
+
+### Patch Changes
+
+- 63fa180: Trim Logfire credentials and endpoint overrides before choosing a region or sending a request. Treat blank API keys as missing, and use the effective managed-variable API key for both authorization and region selection. Skip blank Node.js minimum levels and Node.js and Worker deployment environment labels. In Node.js, empty OpAMP settings no longer trigger a Fleet configuration-change warning when their effective values stay the same.
+
+## 0.26.5
+
+### Patch Changes
+
+- c7e5fcc: Prevent OpenTelemetry baggage from setting reserved online evaluation and Logfire log attributes, while preserving `logfire.variables.*` labels.
+
+## 0.26.4
+
+### Patch Changes
+
+- 4a5cc45: Stop scrubbing SQL text in `db.query.text`. The scrubber's safe keys had drifted from the Python SDK, so a pg or mysql span lost its query whenever a table name matched a pattern, such as `llm_credentials` or `human_sessions`. The safe keys now also include `error.type`, `event.name`, `rpc.method`, and the `gen_ai` attributes for tool names, tool call IDs, token counts, models, the provider, and the conversation ID, as in the Python SDK.
+
+## 0.26.3
+
+### Patch Changes
+
+- 9b571d5: Send pending spans under tail sampling for every span whose trace is not buffered. Tail sampling does not buffer a trace continued from a remote parent, such as a request carrying `traceparent` from a browser or another service. It passed the spans of such a trace to the exporter but not to its pending-span processor, so a long request and the spans inside it did not show in the Logfire live view until they ended. They now get their pending spans when they start, as spans of a kept trace do. A span that starts after its kept trace's root ended now gets one too.
+
+## 0.26.2
+
+### Patch Changes
+
+- 134b53b: Treat a blank `LOGFIRE_BASE_URL` as unset, so the base URL falls back to local credentials or the token's region instead of becoming empty
+
 ## 0.26.1
 
 ### Patch Changes

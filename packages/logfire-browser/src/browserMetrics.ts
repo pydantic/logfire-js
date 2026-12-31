@@ -262,7 +262,8 @@ export async function startBrowserMetrics(options: BrowserMetricsOptions, resour
     },
     async forceFlush() {
       if (shutdownPromise !== undefined) {
-        return shutdownPromise
+        await shutdownPromise
+        return
       }
       await meterProvider.forceFlush()
     },

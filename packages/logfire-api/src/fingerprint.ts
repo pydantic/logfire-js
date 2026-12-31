@@ -1,3 +1,4 @@
+import { isErrorObject } from './isErrorObject'
 import { murmurhash3x64128 } from './murmurhash'
 
 interface StackFrame {
@@ -94,7 +95,9 @@ function isV8Header(line: string, error: Error | undefined): boolean {
  * portable across different environments.
  */
 function extractModuleName(filePath: string): string {
+  // Windows paths use backslashes, which the prefix rules below would never match.
   return filePath
+    .replaceAll('\\', '/')
     .replace(/^file:\/\//u, '')
     .replace(/^.*?\/node_modules\//u, '')
     .replace(/^.*?\/(src\/)/u, '$1')
@@ -146,7 +149,7 @@ export function canonicalizeError(error: Error, seen: WeakSet<Error> = new WeakS
 
   if (error instanceof AggregateError && Array.isArray(error.errors)) {
     const errorStrings = error.errors
-      .filter((e): e is Error => e instanceof Error)
+      .filter(isErrorObject)
       .map((e) => canonicalizeError(e, seen))
       .sort()
 
@@ -156,7 +159,7 @@ export function canonicalizeError(error: Error, seen: WeakSet<Error> = new WeakS
     }
   }
 
-  if (error.cause instanceof Error) {
+  if (isErrorObject(error.cause)) {
     lines.push('----CAUSE----')
     lines.push(canonicalizeError(error.cause, seen))
   }

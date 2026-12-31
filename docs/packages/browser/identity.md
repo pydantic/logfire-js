@@ -419,3 +419,55 @@ root `+layout.svelte`, and pass the same `getRouteName` to
 SvelteKit sets `route.id` to `null` when no route matches, so the recipe uses
 `/*` for not-found pages. `afterNavigate` runs after the new page renders, so spans that start during
 that render get the previous route. `$lib/logfire-route` refers to that shared module.
+
+## Request span names
+
+Fetch and XHR spans are named by the request method only, such as `GET` or
+`HTTP GET`, depending on the instrumentation version. The OpenTelemetry HTTP
+conventions forbid the URL path in the span name, because every distinct URL
+would make a new span name. The span message shows the method and the concrete
+path, such as `GET /projects/123`, and the URL stays in `url.full` or `http.url`.
+
+Set `getUrlTemplate` to add the endpoint to the name. The SDK appends the
+returned template, such as `GET /projects/{id}`, and sets it as `url.template`.
+
+```ts
+logfire.configureFrontend({
+  ...frontendOptions,
+  getUrlTemplate: (url) => {
+    if (url.origin !== window.location.origin) {
+      return undefined
+    }
+    if (/^\/api\/projects\/[^/]+\/$/u.test(url.pathname)) {
+      return '/api/projects/{id}/'
+    }
+    return undefined
+  },
+})
+```
+
+The callback has this contract:
+
+- Return a template, never the concrete path. Replace ids, slugs, names, and
+  user data with placeholders such as `{id}`.
+- Return `undefined` for a URL without a template. The span keeps the
+  method-only name.
+- The SDK calls the callback at the start of every fetch and XHR span. Keep it
+  synchronous and cheap.
+
+## Interaction span names
+
+User interaction spans are named by the event type only, such as `click`. The
+target element's XPath would make one span name per element, so it stays in
+the `target_xpath` attribute, and the span message shows both, such as
+`click //*[@id="save"]`. To find the interactions with one element, filter on
+`target_xpath`. Scrubbing applies to the XPath, because an element id can hold
+application data. When it redacts `target_xpath`, the message shows the same
+redacted value, such as `click [Scrubbed due to 'password']`. If your element
+ids never hold sensitive data, add `target_xpath` to `scrubbing.safeKeys` to
+keep the XPath in both places and filter on any element. When the listener
+changes the URL with the History API, the name stays `click`, and the message
+adds the destination path, such as `click //*[@id="open"] → /projects/123`.
+With `rum.session` on, that path is the `path` value from `urlAttributes`, so a
+callback that redacts page paths also redacts it. With `urlAttributes: false`,
+the message has no destination path.

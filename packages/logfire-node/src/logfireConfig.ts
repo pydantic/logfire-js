@@ -34,6 +34,43 @@ export interface AdvancedLogfireConfigOptions {
    * Defaults to the `LOGFIRE_PENDING_SPANS` environment variable, or `true`.
    */
   pendingSpans?: boolean
+  /**
+   * Whether `configure()` installs process listeners for `beforeExit`, `SIGTERM`, `uncaughtExceptionMonitor`
+   * and `unhandledRejection`. They shut the SDK down on exit, and report uncaught errors. On
+   * `SIGTERM` they shut the SDK down when no other `SIGTERM` listener exists, and otherwise only flush and leave
+   * shutdown to the application.
+   *
+   * Set to `false` to install none of them, or pass an object to turn off single listeners. A key that is
+   * missing from the object means on, so `{ sigterm: false }` leaves only the `SIGTERM` handling to the
+   * application and keeps the other three listeners.
+   *
+   * When the application owns its shutdown, it must call `shutdown()` at the end of its own shutdown, after the
+   * last span it records. Without the `unhandledRejection` listener, Node's default applies: an unhandled
+   * rejection crashes the process.
+   *
+   * Each `configure()` call applies its own value, so pass the same value on every call to keep listeners off.
+   *
+   * Defaults to `true`.
+   */
+  processHooks?: boolean | ProcessHooksOptions
+}
+
+/**
+ * Turns single process listeners on or off. A missing key means on.
+ */
+export interface ProcessHooksOptions {
+  /** Shut the SDK down, which flushes pending data, on `beforeExit`. */
+  beforeExit?: boolean
+  /** Shut the SDK down on `SIGTERM`, then re-raise the signal when no other `SIGTERM` listener exists. */
+  sigterm?: boolean
+  /** Report an uncaught exception from an `uncaughtExceptionMonitor` listener. Node still crashes. */
+  uncaughtException?: boolean
+  /**
+   * Report an unhandled rejection. The listener also stops Node from crashing on it. When it is off, Node crashes.
+   * The `uncaughtException` listener, if on, records the rejection, but the process usually exits before the record
+   * is exported.
+   */
+  unhandledRejection?: boolean
 }
 
 export interface CodeSource {
@@ -95,7 +132,7 @@ export interface LogfireConfigOptions {
    */
   distributedTracing?: boolean
   /**
-   * Directory containing `.logfire` project credentials written by `npx logfire projects use/new`.
+   * Directory containing `.logfire` project credentials written by `npx logfire init`.
    * Defaults to `LOGFIRE_CREDENTIALS_DIR`, then `.logfire` in the current working directory.
    */
   dataDir?: string
@@ -153,6 +190,7 @@ export interface LogfireConfigOptions {
   metrics?: false | MetricsOptions
   /**
    * The node auto instrumentations to use. See [Node Auto Instrumentations](https://opentelemetry.io/docs/languages/js/libraries/#registration) for more information.
+   * Logfire sets `maskStatement: true` for `@opentelemetry/instrumentation-mysql2` unless this map sets it.
    */
   nodeAutoInstrumentations?: InstrumentationConfigMap
   /**
@@ -176,7 +214,7 @@ export interface LogfireConfigOptions {
   scrubbing?: false | logfireApi.ScrubbingOptions
   /**
    * Whether to send logs to logfire.dev.
-   * Defaults to the `LOGFIRE_SEND_TO_LOGFIRE` environment variable if set, otherwise defaults to True. If if-token-present is provided, logs will only be sent if a token is present.
+   * Defaults to the `LOGFIRE_SEND_TO_LOGFIRE` environment variable if nonblank, otherwise to `'if-token-present'`.
    */
   sendToLogfire?: 'if-token-present' | boolean
   /**
@@ -217,6 +255,24 @@ const DEFAULT_AUTO_INSTRUMENTATION_CONFIG: InstrumentationConfigMap = {
   },
 }
 
+const MYSQL2_INSTRUMENTATION = '@opentelemetry/instrumentation-mysql2'
+
+/**
+ * mysql2 can format bound parameter values into `db.query.text`, and the scrubber treats that
+ * attribute as safe so SQL text survives. Masking literals keeps parameter values out of it.
+ * This default merges into a user-supplied map, unlike the others, so passing any map does not
+ * silently turn masking off; an explicit `maskStatement: false` still wins. `undefined` counts as
+ * unset, because the instrumentation reads it as `false`.
+ */
+function resolveNodeAutoInstrumentations(config: InstrumentationConfigMap | undefined): InstrumentationConfigMap {
+  const resolved = config ?? DEFAULT_AUTO_INSTRUMENTATION_CONFIG
+  const mysql2Config = resolved[MYSQL2_INSTRUMENTATION]
+  return {
+    ...resolved,
+    [MYSQL2_INSTRUMENTATION]: { ...mysql2Config, maskStatement: mysql2Config?.maskStatement ?? true },
+  }
+}
+
 /**
  * Recognise the boolean spellings the Python SDK accepts. `_check_bool` in `config_params.py`
  * lowercases and takes `1`/`true`/`t` and `0`/`false`/`f`, and raises on anything else rather
@@ -242,6 +298,11 @@ function readNonEmptyEnv(env: NodeJS.ProcessEnv, key: string): string | undefine
   return value === undefined || value.trim() === '' ? undefined : value
 }
 
+function trimNonEmpty(value: string | undefined): string | undefined {
+  const trimmed = value?.trim()
+  return trimmed === '' ? undefined : trimmed
+}
+
 function readServiceNameEnv(env: NodeJS.ProcessEnv): string | undefined {
   return readNonEmptyEnv(env, 'LOGFIRE_SERVICE_NAME') ?? readNonEmptyEnv(env, 'OTEL_SERVICE_NAME')
 }
@@ -264,6 +325,7 @@ export interface LogfireConfig {
   distributedTracing: boolean
   dataDir: string
   pendingSpans: boolean
+  processHooks: Required<ProcessHooksOptions>
   idGenerator: IdGenerator
   instrumentations: Instrumentation[]
   jsonSchema: JsonSchemaMode
@@ -299,6 +361,7 @@ const DEFAULT_LOGFIRE_CONFIG: LogfireConfig = {
   distributedTracing: true,
   dataDir: '.logfire',
   pendingSpans: true,
+  processHooks: resolveProcessHooks(true),
   idGenerator: new logfireApi.ULIDGenerator(),
   instrumentations: [],
   jsonSchema: 'rich',
@@ -325,10 +388,10 @@ export function configure(config: LogfireConfigOptions = {}): void {
   const { baggage, errorFingerprinting, jsonSchema, minLevel, otelScope, sampling, scrubbing, ...cnf } = config
 
   const env = process.env
-  const envMinLevel = env['LOGFIRE_MIN_LEVEL']
+  const envMinLevel = readNonEmptyEnv(env, 'LOGFIRE_MIN_LEVEL')
   const console = 'console' in cnf ? cnf.console : parseBooleanEnv(env['LOGFIRE_CONSOLE'], 'LOGFIRE_CONSOLE')
   // A blank code token counts as unset, like a blank LOGFIRE_TOKEN, so it falls back to the env and local credentials.
-  const codeToken = typeof cnf.token === 'string' ? cnf.token.trim() || undefined : cnf.token
+  const codeToken = typeof cnf.token === 'string' ? trimNonEmpty(cnf.token) : cnf.token
   const shouldReadLocalCredentials =
     codeToken === undefined && readNonEmptyEnv(env, 'LOGFIRE_TOKEN') === undefined && cnf.sendToLogfire !== false
 
@@ -377,15 +440,18 @@ export function configure(config: LogfireConfigOptions = {}): void {
   const dataDir = resolveCredentialsDir(cnf.dataDir, env)
   const localCredentials = shouldReadLocalCredentials ? readLocalProjectCredentials(dataDir) : undefined
   const token = codeToken ?? envToken?.trim() ?? localCredentials?.token.trim()
-  const apiKey = cnf.apiKey ?? env['LOGFIRE_API_KEY']
+  const variables = cnf.variables
+  const remoteVariables = variables !== undefined && variables !== false && !('config' in variables) ? variables : undefined
+  const apiKey = trimNonEmpty(remoteVariables?.apiKey) ?? trimNonEmpty(cnf.apiKey) ?? trimNonEmpty(env['LOGFIRE_API_KEY'])
   const sendToLogfire = resolveSendToLogfire(cnf.sendToLogfire, token)
   const baseUrl = resolveBaseUrl(env, cnf.advanced?.baseUrl, token, sendToLogfire, localCredentials?.logfire_api_url)
-  const deploymentEnvironment = cnf.environment ?? env['LOGFIRE_ENVIRONMENT']
+  const deploymentEnvironment = cnf.environment ?? readNonEmptyEnv(env, 'LOGFIRE_ENVIRONMENT')
   const serviceName = cnf.serviceName ?? readServiceNameEnv(env)
   const serviceVersion = cnf.serviceVersion ?? readServiceVersionEnv(env) ?? logfireApi.readInjectedRelease()
   const variablesBaseUrl =
-    apiKey !== undefined && apiKey !== '' ? logfireApi.resolveBaseUrl(process.env, cnf.advanced?.baseUrl, apiKey) : cnf.advanced?.baseUrl
-  if (requiresRemoteVariables(cnf.variables) && (apiKey === undefined || apiKey === '')) {
+    remoteVariables?.baseUrl ??
+    (apiKey !== undefined ? logfireApi.resolveBaseUrl(env, cnf.advanced?.baseUrl, apiKey) : cnf.advanced?.baseUrl)
+  if (remoteVariables !== undefined && apiKey === undefined) {
     throw new Error('Remote variables require an API key. Set LOGFIRE_API_KEY or pass apiKey to configure().')
   }
 
@@ -406,13 +472,14 @@ export function configure(config: LogfireConfigOptions = {}): void {
     distributedTracing: resolveDistributedTracing(cnf.distributedTracing),
     idGenerator: cnf.advanced?.idGenerator ?? new logfireApi.ULIDGenerator(),
     pendingSpans: resolvePendingSpans(cnf.advanced?.pendingSpans),
+    processHooks: resolveProcessHooks(cnf.advanced?.processHooks ?? true),
     instrumentations: cnf.instrumentations ?? [],
     jsonSchema: jsonSchema ?? logfireConfig.jsonSchema,
     logsExporterUrl: `${baseUrl}/${LOGS_ENDPOINT_PATH}`,
     metricExporterUrl: `${baseUrl}/${METRIC_ENDPOINT_PATH}`,
     metrics: cnf.metrics,
     minLevel: logfireConfig.minLevel,
-    nodeAutoInstrumentations: cnf.nodeAutoInstrumentations ?? DEFAULT_AUTO_INSTRUMENTATION_CONFIG,
+    nodeAutoInstrumentations: resolveNodeAutoInstrumentations(cnf.nodeAutoInstrumentations),
     resourceAttributes: cnf.resourceAttributes ?? {},
     sampling: resolveSampling(sampling),
     sendToLogfire,
@@ -458,6 +525,9 @@ function configureSharedApi(apiConfig: logfireApi.LogfireApiConfigOptions, minLe
  */
 function resolveSampling(option: SamplingOptions | undefined): SamplingOptions | undefined {
   if (option) {
+    if (option.head !== undefined && !(option.head >= 0 && option.head <= 1)) {
+      throw new Error(`Expected sampling.head to be a number between 0 and 1, got ${String(option.head)}`)
+    }
     return option
   }
   const envRate = process.env['LOGFIRE_TRACE_SAMPLE_RATE']?.trim()
@@ -490,19 +560,19 @@ function resolveBaseUrl(
   if (!sendToLogfire) {
     return ''
   }
+  const configuredBaseUrl = passedUrl?.trim() ?? trimNonEmpty(env['LOGFIRE_BASE_URL'])
   if (typeof token === 'function') {
-    const baseUrl = passedUrl ?? env['LOGFIRE_BASE_URL']
-    if (baseUrl === undefined || baseUrl === '') {
+    if (configuredBaseUrl === undefined || configuredBaseUrl === '') {
       throw new Error('advanced.baseUrl or LOGFIRE_BASE_URL is required when token is a function.')
     }
-    return removeTrailingSlash(baseUrl)
+    return removeTrailingSlash(configuredBaseUrl)
   }
   if (token === undefined || token === '') {
     return ''
   }
-  const configuredBaseUrl = passedUrl ?? env['LOGFIRE_BASE_URL'] ?? localCredentialsBaseUrl
-  if (configuredBaseUrl !== undefined && configuredBaseUrl !== '') {
-    return removeTrailingSlash(configuredBaseUrl)
+  const baseUrl = configuredBaseUrl ?? localCredentialsBaseUrl?.trim()
+  if (baseUrl !== undefined && baseUrl !== '') {
+    return removeTrailingSlash(baseUrl)
   }
   return logfireApi.resolveBaseUrl(env, undefined, token)
 }
@@ -514,7 +584,7 @@ function removeTrailingSlash(url: string): string {
 function resolveAuthorizationHeaders(token: LogfireToken | undefined): AuthorizationHeaders {
   if (typeof token === 'function') {
     return async () => ({
-      Authorization: await token(),
+      Authorization: (await token()).trim(),
     })
   }
   return {
@@ -544,6 +614,14 @@ function resolvePendingSpans(option: AdvancedLogfireConfigOptions['pendingSpans'
   return true
 }
 
-function requiresRemoteVariables(options: VariablesConfigOptions): boolean {
-  return options !== undefined && options !== false && !('config' in options)
+function resolveProcessHooks(option: boolean | ProcessHooksOptions): Required<ProcessHooksOptions> {
+  if (typeof option === 'boolean') {
+    return { beforeExit: option, sigterm: option, uncaughtException: option, unhandledRejection: option }
+  }
+  return {
+    beforeExit: option.beforeExit ?? true,
+    sigterm: option.sigterm ?? true,
+    uncaughtException: option.uncaughtException ?? true,
+    unhandledRejection: option.unhandledRejection ?? true,
+  }
 }

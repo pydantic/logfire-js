@@ -35,6 +35,14 @@ beforeAll(() => {
       },
       '@opentelemetry/instrumentation-xml-http-request': { enabled: false },
     },
+    rum: {
+      session: {
+        urlAttributes: (url) => {
+          const path = url.pathname.replace(/^\/share\/[^/]+/u, '/share/{token}')
+          return { full: `${url.origin}${path}`, path }
+        },
+      },
+    },
     spanProcessors: [new SimpleSpanProcessor(exporter)],
     traceUrl: '/client-traces',
   })
@@ -57,12 +65,99 @@ beforeEach(() => {
 describe('browser user interaction spans', () => {
   it('exports a click span for a listener registered right after configure', async () => {
     const button = document.createElement('button')
+    button.id = 'save'
     document.body.append(button)
 
     button.click()
     await nextTask()
 
+    const clicks = clickSpans()
+    expect(clicks).toHaveLength(1)
+    expect(clicks[0]?.attributes['target_xpath']).toBe('//*[@id="save"]')
+    expect(clicks[0]?.attributes['logfire.msg']).toBe('click //*[@id="save"]')
+  })
+
+  it('keeps capture and bubble registrations independent for the same callback', async () => {
+    const button = document.createElement('button')
+    document.body.append(button)
+    const listener = vi.fn<() => void>()
+    button.addEventListener('click', listener, { capture: true, once: true })
+    button.addEventListener('click', listener)
+    button.addEventListener('click', listener, { capture: false })
+    button.click()
+    expect(listener).toHaveBeenCalledTimes(2)
+    await nextTask()
     expect(clickSpans()).toHaveLength(1)
+
+    button.click()
+    expect(listener).toHaveBeenCalledTimes(3)
+    button.removeEventListener('click', listener, true)
+    button.removeEventListener('click', listener)
+    button.click()
+    expect(listener).toHaveBeenCalledTimes(3)
+    await nextTask()
+  })
+
+  it('can still remove a capture listener after a removal with the wrong phase', () => {
+    const target = new EventTarget()
+    const listener = { handleEvent: vi.fn<() => void>() }
+    target.addEventListener('change', listener, true)
+    target.removeEventListener('change', listener, { capture: false })
+    target.dispatchEvent(new Event('change'))
+    target.removeEventListener('change', listener, { capture: true })
+    target.dispatchEvent(new Event('change'))
+    expect(listener.handleEvent).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the click span name when its listener changes the history', async () => {
+    const button = document.createElement('button')
+    button.id = 'open'
+    document.body.append(button)
+    const navigate = (): void => {
+      history.pushState({}, '', '/projects/123?q=1')
+    }
+    button.addEventListener('click', navigate)
+
+    button.click()
+    button.removeEventListener('click', navigate)
+    await nextTask()
+    history.replaceState({}, '', '/')
+
+    const clicks = clickSpans()
+    expect(clicks).toHaveLength(1)
+    expect(clicks[0]?.attributes['logfire.msg']).toBe('click //*[@id="open"] → /projects/123')
+  })
+
+  it('applies the session URL policy to the destination path in the message', async () => {
+    const { button, removeListeners } = mountButtonWithListeners(() => {
+      history.pushState({}, '', '/share/capability-token')
+    })
+    button.id = 'share'
+
+    button.click()
+    removeListeners()
+    await nextTask()
+    history.replaceState({}, '', '/')
+
+    const clicks = clickSpans()
+    expect(clicks).toHaveLength(1)
+    expect(clicks[0]?.attributes['logfire.msg']).toBe('click //*[@id="share"] → /share/{token}')
+  })
+
+  it('keeps the click span name when a later listener changes the history', async () => {
+    const { button, removeListeners } = mountButtonWithListeners(() => {
+      history.pushState({}, '', '/projects/456')
+    })
+    button.id = 'later'
+
+    button.click()
+    removeListeners()
+    await nextTask()
+    history.replaceState({}, '', '/')
+
+    const clicks = clickSpans()
+    expect(clicks).toHaveLength(1)
+    expect(clicks[0]?.attributes['logfire.msg']).toBe('click //*[@id="later"] → /projects/456')
   })
 
   it('exports one click span when one click reaches several listeners', async () => {
@@ -192,5 +287,5 @@ async function nextTask(): Promise<void> {
 }
 
 function clickSpans(): ReturnType<InMemorySpanExporter['getFinishedSpans']> {
-  return exporter.getFinishedSpans().filter(({ name }) => name === 'click' || name.startsWith('click '))
+  return exporter.getFinishedSpans().filter(({ name }) => name === 'click')
 }

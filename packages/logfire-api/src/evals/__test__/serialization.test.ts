@@ -32,6 +32,15 @@ const sleep = async (ms: number): Promise<void> =>
     setTimeout(resolve, ms)
   })
 
+// Narrows with `instanceof`, so the assertion fails clearly and no type cast is needed.
+function expectInstance<T>(value: unknown, ctor: abstract new (...args: never[]) => T): T {
+  expect(value).toBeInstanceOf(ctor)
+  if (!(value instanceof ctor)) {
+    throw new TypeError(`expected an instance of ${ctor.name}`)
+  }
+  return value
+}
+
 describe('EvaluatorSpec encoding', () => {
   it('null toJSON → bare string', () => {
     expect(encodeEvaluatorSpec(new EqualsExpected())).toBe('EqualsExpected')
@@ -68,8 +77,8 @@ describe('EvaluatorSpec encoding', () => {
     expect(encoded).toEqual({ Equals: { value: [1, 2] } })
     expect(decodeSpec(encoded)).toEqual({ arguments: { value: [1, 2] }, name: 'Equals' })
 
-    const decoded = decodeEvaluator(encoded, new Map([['Equals', Equals]]), new Map([['Equals', 'value']]))
-    expect((decoded as Equals).value).toEqual([1, 2])
+    const decoded = expectInstance(decodeEvaluator(encoded, new Map([['Equals', Equals]]), new Map([['Equals', 'value']])), Equals)
+    expect(decoded.value).toEqual([1, 2])
   })
 
   it('decodeSpec parses kwargs long form', () => {
@@ -112,13 +121,17 @@ describe('EvaluatorSpec encoding', () => {
       }
     }
 
-    const pair = decodeEvaluator({ PairEvaluator: ['x', 2] }, new Map([['PairEvaluator', PairEvaluator as never]]), new Map())
-    expect(pair).toBeInstanceOf(PairEvaluator)
-    expect((pair as PairEvaluator).evaluate()).toBe(true)
+    const pair = expectInstance(
+      decodeEvaluator({ PairEvaluator: ['x', 2] }, new Map([['PairEvaluator', PairEvaluator as never]]), new Map()),
+      PairEvaluator
+    )
+    expect(pair.evaluate()).toBe(true)
 
-    const value = decodeEvaluator({ ValueEvaluator: 42 }, { ValueEvaluator }, new Map([['ValueEvaluator', 'value']]))
-    expect(value).toBeInstanceOf(ValueEvaluator)
-    expect((value as ValueEvaluator).value).toBe(42)
+    const value = expectInstance(
+      decodeEvaluator({ ValueEvaluator: 42 }, { ValueEvaluator }, new Map([['ValueEvaluator', 'value']])),
+      ValueEvaluator
+    )
+    expect(value.value).toBe(42)
 
     expect(() => decodeEvaluator('Missing', new Map([['ValueEvaluator', ValueEvaluator as never]]), new Map())).toThrow(
       'Unknown evaluator name: "Missing" (registered: ValueEvaluator)'
@@ -147,9 +160,11 @@ describe('EvaluatorSpec encoding', () => {
       }
     }
 
-    const decoded = decodeReportEvaluator({ TableReportEvaluator: { title: 'custom' } }, { TableReportEvaluator }, new Map())
-    expect(decoded).toBeInstanceOf(TableReportEvaluator)
-    expect((decoded as TableReportEvaluator).title).toBe('custom')
+    const decoded = expectInstance(
+      decodeReportEvaluator({ TableReportEvaluator: { title: 'custom' } }, { TableReportEvaluator }, new Map()),
+      TableReportEvaluator
+    )
+    expect(decoded.title).toBe('custom')
     expect(() => decodeReportEvaluator('MissingReport', {}, new Map())).toThrow('Unknown report evaluator name: "MissingReport"')
   })
 

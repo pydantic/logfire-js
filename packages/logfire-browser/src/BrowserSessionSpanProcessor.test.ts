@@ -157,6 +157,15 @@ describe('BrowserSessionSpanProcessor', () => {
     })
   })
 
+  it('leaves route handoff page context to the handoff reporter', () => {
+    setLocation({ href: 'https://example.com/projects/1' })
+    const span = new TestSpan('route_handoff', 'logfire-web-vitals')
+
+    startSpan(createProcessor({ getRouteName: () => '/projects/:id', getUser: () => ({ id: 'user-1' }) }), span)
+
+    expect(span.attributes).toEqual({ 'session.id': 'session-1', 'user.id': 'user-1' })
+  })
+
   it('remembers the route of each URL for later Web Vital reports', () => {
     let route = '/products/:id'
     const sessionManager = new BrowserSessionManager({

@@ -1,7 +1,15 @@
 /** AI SDK agents use `codeMode` and `CodeModeOptions` to run tool-calling Python; `onError` reports Agent Sandboxes failures without exposing their details to models or UI streams. */
 import type { Context } from '@opentelemetry/api'
-import type { MontySession, RemoteCheckoutOptions } from '@pydantic/monty'
-import type { JSONValue, StreamTextOnErrorCallback, Tool, ToolApprovalConfiguration, ToolExecutionOptions, ToolSet } from 'ai'
+import type { MontySession, OsPolicy, RemoteCheckoutOptions } from '@pydantic/monty'
+import type {
+  JSONValue,
+  StreamTextOnErrorCallback,
+  TelemetryOptions,
+  Tool,
+  ToolApprovalConfiguration,
+  ToolExecutionOptions,
+  ToolSet,
+} from 'ai'
 
 import { context as otelContext } from '@opentelemetry/api'
 import { agentSandboxes } from '@pydantic/logfire-agent-sandboxes'
@@ -16,20 +24,33 @@ import {
   MontyTypingError,
   NOT_HANDLED,
 } from '@pydantic/monty'
-import { asSchema, jsonSchema, tool } from 'ai'
+import { jsonSchema, tool } from 'ai'
 import * as logfire from 'logfire'
-import { setTimeout as sleep } from 'node:timers/promises'
+import { setImmediate as nextLoopTurn, setTimeout as sleep } from 'node:timers/promises'
 
-import type { CodeModeApproval } from './approval'
+import type { ApprovalDecision, CodeModeApproval } from './approval'
 import type { CodeModeLimits, ResolvedLimits } from './limits'
 import type { StartedCall } from './values'
 
 import { decideApproval } from './approval'
+import { sandboxError, traceError, validate, validationMessage } from './errors'
 import { resolveLimits } from './limits'
 import { pyIsBuiltin } from './python'
-import { CODE_DESCRIPTION, RESTART_DESCRIPTION, RUN_CODE_TOOL_NAME, runCodeDescription } from './prompt'
+import { CODE_DESCRIPTION, osRestriction, RESTART_DESCRIPTION, RUN_CODE_TOOL_NAME, runCodeDescription } from './prompt'
 import { toolStubs } from './stubs'
-import { byteLength, cutMiddle, describeStartedCalls, forModel, fromSandbox, preview, ValueTooLargeError } from './values'
+import {
+  boundedJson,
+  byteLength,
+  cutMiddle,
+  describeStartedCalls,
+  forModel,
+  fromSandbox,
+  MAX_DEPTH,
+  preview,
+  unsupportedInput,
+  ValueTooDeepError,
+  ValueTooLargeError,
+} from './values'
 
 /** Where code runs: a pool such as `agentSandboxes()`, `MontyRemote.create()` or `Monty.create()`. */
 export interface Sandboxes {
@@ -62,11 +83,33 @@ export interface CodeModeOptions<TOOLS extends ToolSet, RUNTIME_CONTEXT = unknow
    * Which nested calls may run, in the shape of generateText's `toolApproval`, without `'user-approval'`: nothing in
    * the sandbox can wait for a person. An async function can ask one itself and return `'approved'` or `'denied'`,
    * within `limits.timeout`. From untyped code, a `'user-approval'` status fails the call.
+   *
+   * A function that throws denies the call. The error goes to the trace, not to the sandbox or the model.
+   *
+   * `messages` are those of the `run_code` call. They do not contain the calls that sandbox code already made, so a
+   * policy that depends on earlier nested calls must record them itself.
    */
   approval?: CodeModeApproval<TOOLS, RUNTIME_CONTEXT>
   /** Passed to `approval` functions; tool execution does not see generateText's `runtimeContext`. */
   runtimeContext?: RUNTIME_CONTEXT
   limits?: CodeModeLimits
+  /**
+   * What code mode records of nested calls, in the shape of generateText's `telemetry`, which the AI SDK does not pass
+   * to tools: set it in both places. Every call gets a Logfire span with its arguments by default. `recordInputs: false`
+   * leaves the arguments out; error messages are still recorded and can repeat them. `isEnabled: false` records nothing,
+   * so the errors of an `approval` function and of an invalid `context` are then not reported anywhere.
+   */
+  telemetry?: Pick<TelemetryOptions, 'isEnabled' | 'recordInputs'>
+  /**
+   * Monty's clock, time zone, sleep and randomness settings, merged key by key over the default, which has no clock
+   * or randomness and waits for sleeps on the host (pydantic-ai's policy). For example, `{ datetime: 'system',
+   * randomStart: 'system' }` gives code the sandbox's clock and random seeding. The `run_code` description says
+   * whether code has a clock and whether sleeps wait. With `sleep: 'system'`, Monty's client waits instead of
+   * code mode, also on the host, so an abort and the limit on waiting sleeps do not reach them. Each sleep stops at
+   * `sleepSystemMax` (10 seconds by default), and sleeps in one snippet that add up to more than `limits.timeout`
+   * raise `TimeoutError`.
+   */
+  osPolicy?: OsPolicy
   /**
    * Which snippets Monty's type checker sees (default `'first-snippet'`, as pydantic-ai). Monty's checker rejects
    * some valid code, such as a None check on an indexed value, and a model can spend every step trying to satisfy
@@ -81,8 +124,9 @@ export interface CodeModeOptions<TOOLS extends ToolSet, RUNTIME_CONTEXT = unknow
   idleTimeout?: number
   /**
    * Replaces the error the sandbox, the model and the trace see when a tool throws. Return a string or an error to
-   * replace it, or `undefined` to keep it. Messages pass through unchanged by default, as in pydantic-ai. A result
-   * that has no JSON form, such as a bigint or a cycle, is not a tool error, so this is not called for it.
+   * replace it, or `undefined` to keep it. By default messages pass through, as in pydantic-ai, cut to
+   * `limits.outputBytes`. A result that has no JSON form, such as a bigint or a cycle, is not a tool error, so this is
+   * not called for it.
    * Sandbox configuration and infrastructure failures end the agent run instead and do not call this hook.
    */
   onToolError?: (error: unknown, call: ToolErrorCall) => Error | string | undefined
@@ -154,10 +198,6 @@ function pythonError(name: string, message: string): Error {
   return error
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
 function findMontyError(error: unknown): MontyError | undefined {
   let current = error
   for (let depth = 0; depth < 8 && current instanceof Error; depth += 1) {
@@ -167,17 +207,6 @@ function findMontyError(error: unknown): MontyError | undefined {
     current = current.cause
   }
   return undefined
-}
-
-// A schema error lists every failing element, so small arguments can produce megabytes of text (zod before 4.6.6
-// validates each element of an oversized array, GHSA-mrhx-c7xc-m3w5). The model needs only the start of it.
-const VALIDATION_MESSAGE_CHARS = 2000
-
-function validationMessage(error: unknown): string {
-  const message = errorMessage(error)
-  return message.length > VALIDATION_MESSAGE_CHARS
-    ? `${message.slice(0, VALIDATION_MESSAGE_CHARS)} ... (${String(message.length)} chars total)`
-    : message
 }
 
 // Keyword arguments arrive as one trailing object without a prototype; anything before it is positional.
@@ -196,6 +225,9 @@ function keywordArguments(name: string, args: unknown[], maxBytes: number): Reco
     if (error instanceof ValueTooLargeError) {
       throw pythonError('ValueError', toolInputTooLarge(name, maxBytes))
     }
+    if (error instanceof ValueTooDeepError) {
+      throw pythonError('ValueError', `The arguments to ${name}() are nested more than ${String(MAX_DEPTH)} levels deep.`)
+    }
     throw error
   }
 }
@@ -213,30 +245,15 @@ function toolInputTooLarge(name: string, maxBytes: number): string {
   return `The arguments to ${name}() are more than ${String(maxBytes)} bytes of JSON, over the limit for one call.`
 }
 
-// `JSON.stringify` writes a Map or a Set as `{}`. They become a dict and a list, as `fromSandbox` converts the
-// Python dicts and sets that sandbox code passes to a tool. Each collection converts to one object per
-// serialization, so the cycle check of `JSON.stringify` also sees a cycle that runs only through Maps and Sets.
-function jsonCollections(): (key: string, value: unknown) => unknown {
-  const converted = new Map<Map<unknown, unknown> | Set<unknown>, unknown>()
-  return (_key, value) => {
-    if (!(value instanceof Map || value instanceof Set)) {
-      return value
-    }
-    let json = converted.get(value)
-    if (json === undefined) {
-      json =
-        value instanceof Map
-          ? Object.fromEntries([...(value as Map<unknown, unknown>)].map(([key, item]) => [String(key), item]))
-          : [...(value as Set<unknown>)]
-      converted.set(value, json)
-    }
-    return json
-  }
+const USE_FEWER_BYTES = 'Request less data, or split the work across several `run_code` calls.'
+
+function toolBytesLeft(maxBytes: number): string {
+  return `what is left of the ${String(maxBytes)} bytes that tool arguments and results may use per \`run_code\` call`
 }
 
-/** The JSON a tool result is sent as. Throws for a value with no JSON form, such as a bigint or a cycle. */
-function toolOutputJson(output: unknown): string {
-  const json = JSON.stringify(output ?? null, jsonCollections()) as string | undefined
+/** The JSON a tool result is sent as. Throws for one over the limits, or with no JSON form, such as a bigint or a cycle. */
+function toolOutputJson(output: unknown, maxBytes: number): string {
+  const json = boundedJson(output ?? null, maxBytes)
   // A function, a symbol, or a `toJSON()` that returns undefined gives no JSON text, and no error.
   if (json === undefined) {
     throw new TypeError(
@@ -283,8 +300,11 @@ async function whenAborted(signal: AbortSignal): Promise<'stopped'> {
   })
 }
 
+// One tool starts per turn of the event loop. A tool that blocks the loop would otherwise start the next waiting call
+// before the deadline timer, an abort or close() could run, until no call is left.
 class Slots {
   private free: number
+  private lastStart: Promise<unknown> = Promise.resolve()
   private readonly waiting: (() => void)[] = []
 
   constructor(size: number) {
@@ -295,8 +315,20 @@ class Slots {
     signal.throwIfAborted()
     if (this.free > 0) {
       this.free -= 1
-      return
+    } else {
+      await this.waitForSlot(signal)
     }
+    const start = this.lastStart.then(async () => nextLoopTurn())
+    this.lastStart = start
+    try {
+      await untilAborted(start, signal)
+    } catch (error) {
+      this.release()
+      throw error
+    }
+  }
+
+  private async waitForSlot(signal: AbortSignal): Promise<void> {
     let wake: () => void = () => undefined
     const turn = new Promise<void>((resolve) => {
       wake = resolve
@@ -379,6 +411,8 @@ class Snippet {
   printed: PrintCapture
   deadline = Number.POSITIVE_INFINITY
   callCount = 0
+  toolBytes = 0
+  pendingSleeps = 0
   budgetExhausted = false
   stopped: StopReason | undefined
   private readonly controller = new AbortController()
@@ -430,6 +464,13 @@ class Snippet {
   }
 }
 
+// pydantic-ai's `_OS_POLICY`: no clock or randomness, and sleeps on the host, where the snippet deadline bounds them.
+const DEFAULT_OS_POLICY: OsPolicy = { datetime: 'call_host', sleep: 'call_host', randomStart: 'call_host' }
+
+// Monty's client watches every pending call again each time the code waits, so many pending sleeps take host memory and
+// time out of proportion to the code that starts them.
+const MAX_PENDING_SLEEPS = 100
+
 const SUSPENSION_LIMIT = /^suspension limit [0-9]+ exceeded$/u
 const SANDBOX_LIMIT_MARKERS = ['time limit exceeded', 'memory limit exceeded', 'suspension limit ']
 const TIME_LIMIT_MESSAGE =
@@ -465,6 +506,7 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
   private readonly pythonNames: Map<string, string>
   private readonly schemaArgNames: ReadonlyMap<string, ReadonlyMap<string, string>>
   private readonly typeCheckStubs: string
+  private readonly osPolicy: OsPolicy
   private queue: Promise<unknown> = Promise.resolve()
   private poolPromise: Promise<Sandboxes> | undefined
   private sessionPromise: Promise<MontySession> | undefined
@@ -500,7 +542,7 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
         )
       }
     }
-    if (sandboxes === undefined && [undefined, ''].includes(process.env['LOGFIRE_API_KEY'])) {
+    if (sandboxes === undefined && [undefined, ''].includes(process.env['LOGFIRE_API_KEY']?.trim())) {
       throw new Error(
         'Agent sandboxes require a Logfire API key with the `project:execute_agent_sandboxes` scope. ' +
           'Set the LOGFIRE_API_KEY environment variable, or pass `sandboxes` to codeMode().'
@@ -510,6 +552,9 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
       throw new RangeError(`idleTimeout must be a positive number of milliseconds or Infinity, not ${String(idleTimeout)}.`)
     }
     this.limits = resolveLimits(options.limits)
+    // Monty reads a missing key as 'system', so an undefined one must not replace the default.
+    const osPolicy = Object.fromEntries(Object.entries(options.osPolicy ?? {}).filter(([, value]) => value !== undefined)) as OsPolicy
+    this.osPolicy = { ...DEFAULT_OS_POLICY, ...osPolicy }
     this.slots = new Slots(this.limits.concurrentToolCalls)
     this.idleTimeout = idleTimeout
 
@@ -531,7 +576,7 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
     this.tools = {
       // tool() cannot infer a context type that includes undefined, which keeps toolsContext.run_code optional.
       [RUN_CODE_TOOL_NAME]: tool({
-        description: runCodeDescription(stubs.typeDefinitions, stubs.functions),
+        description: runCodeDescription(stubs.typeDefinitions, stubs.functions, osRestriction(this.osPolicy)),
         inputSchema: jsonSchema<RunCodeInput>(
           {
             type: 'object',
@@ -622,8 +667,13 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
   // A session runs one feed at a time, and a second feed while one waits on a tool call breaks it. The AI SDK runs
   // a step's tool calls in parallel, so run_code calls wait their turn.
   private async enqueue(input: RunCodeInput, toolOptions: ToolExecutionOptions<unknown>): Promise<unknown> {
-    const result = this.queue.then(async () => this.run(input, toolOptions))
+    const turn = this.queue
+    const result = turn.then(async () => this.run(input, toolOptions))
     this.queue = result.catch(() => undefined)
+    if (toolOptions.abortSignal !== undefined) {
+      // Calls of other runs can hold the queue. `run` refuses the aborted call when its turn comes.
+      await untilAborted(turn, toolOptions.abortSignal)
+    }
     return result
   }
 
@@ -788,7 +838,10 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
       if (failure === undefined) {
         return this.failSandbox(feedError)
       }
-      throw new Error(failure.message + (replayed ? `\n\n${SESSION_RESET_MESSAGE}` : ''), { cause: feedError })
+      throw new Error(failure.message + (replayed ? `\n\n${SESSION_RESET_MESSAGE}` : ''), {
+        // The error keeps the whole message and traceback, and the AI SDK keeps this one with the run's steps.
+        cause: traceError(feedError, this.errorBytes, true),
+      })
     }
     const result = this.shapeResult(value, snippet, replayed)
     return replayed ? { result, sessionReset: SESSION_RESET_MESSAGE } : result
@@ -806,6 +859,14 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
     try {
       result = forModel(fromSandbox(value, outputBytes))
     } catch (error) {
+      if (error instanceof ValueTooDeepError) {
+        throw new Error(
+          `The result is nested more than ${String(MAX_DEPTH)} levels deep, over the limit for what one snippet returns. ` +
+            'The code ran and its variables are still defined, so return a flatter value from them.' +
+            (replayed ? `\n\n${SESSION_RESET_MESSAGE}` : ''),
+          { cause: error }
+        )
+      }
       throw error instanceof ValueTooLargeError ? tooLarge : error
     }
     // Printed output is already cut at the same cap, so the cap applies to the result on its own. The conversion's
@@ -900,7 +961,19 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
           `sleeping ${String(seconds)}s would exceed the ${timeoutSeconds(this.limits)}s this code may run; ${left.toFixed(1)}s left`
         )
       }
-      await untilAborted(sleep(seconds * 1000, undefined, { ref: false }), snippet.signal)
+      if (snippet.pendingSleeps >= MAX_PENDING_SLEEPS) {
+        throw pythonError(
+          'RuntimeError',
+          `Code mode allows ${String(MAX_PENDING_SLEEPS)} sleeps to wait at the same time and this snippet asked for more. ` +
+            'Wait for some of them before starting others.'
+        )
+      }
+      snippet.pendingSleeps += 1
+      try {
+        await untilAborted(sleep(seconds * 1000, undefined, { ref: false }), snippet.signal)
+      } finally {
+        snippet.pendingSleeps -= 1
+      }
       return null
     }
   }
@@ -923,9 +996,24 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
     return Object.fromEntries(
       Object.keys(this.options.tools).map((toolName) => {
         const pythonName = this.pythonNames.get(toolName) ?? toolName
-        return [pythonName, async (...args: unknown[]) => this.callTool(toolName, pythonName, args, snippet, toolOptions)]
+        const call = async (...args: unknown[]): Promise<unknown> => {
+          try {
+            return await this.callTool(toolName, pythonName, args, snippet, toolOptions)
+          } catch (error) {
+            // Every error leaves through here, also one that a schema or an onToolError function throws.
+            throw sandboxError(error, this.errorBytes)
+          }
+        }
+        // Monty finds the function by this name again when code uses a tool as a value, such as `f = search`.
+        Object.defineProperty(call, 'name', { value: pythonName })
+        return [pythonName, call]
       })
     )
+  }
+
+  // The model never sees more of an error than `outputBytes`, so sandbox code does not get more either.
+  private get errorBytes(): number {
+    return Math.min(this.limits.outputBytes, this.limits.toolOutputBytes)
   }
 
   /** One tool call from sandbox code, checked as the AI SDK checks a direct call, and then by code mode's limits. */
@@ -956,23 +1044,41 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
     const toolCallId = `${snippet.id}__${String(snippet.callCount)}`
     const kwargs = schemaArgNames(keywordArguments(pythonName, args, limits.toolInputBytes), this.schemaArgNames.get(pythonName))
 
-    if (byteLength(JSON.stringify(kwargs)) > limits.toolInputBytes) {
+    const inputBytes = byteLength(JSON.stringify(kwargs))
+    if (inputBytes > limits.toolInputBytes) {
       throw pythonError('ValueError', toolInputTooLarge(pythonName, limits.toolInputBytes))
     }
-    const validated = await untilAborted(Promise.resolve(asSchema(target.inputSchema).validate?.(kwargs)), snippet.signal)
-    if (validated !== undefined && !validated.success) {
-      throw pythonError('ValueError', `Invalid arguments for ${pythonName}(): ${validationMessage(validated.error)}`)
+    if (snippet.toolBytes + inputBytes > limits.toolBytes) {
+      snippet.budgetExhausted = true
+      throw pythonError(
+        'RuntimeError',
+        `The arguments to ${pythonName}() need more than ${toolBytesLeft(limits.toolBytes)}, so it did not run. ${USE_FEWER_BYTES}`
+      )
     }
-    const input: unknown = validated === undefined ? kwargs : (validated.value as unknown)
+    snippet.toolBytes += inputBytes
+    const unsupported = unsupportedInput(kwargs)
+    if (unsupported !== undefined) {
+      throw pythonError('ValueError', `The arguments to ${pythonName}() ${unsupported}.`)
+    }
+    const validated = await untilAborted(validate(target.inputSchema, kwargs), snippet.signal)
+    if (!validated.success) {
+      throw pythonError('ValueError', `Invalid arguments for ${pythonName}(): ${validated.message}`)
+    }
+    const input = validated.value
     const contexts = this.nestedContexts(toolOptions.context)
     // Own properties only, as the AI SDK reads them: a tool named `toString` must not get Object.prototype's.
     let toolContext: unknown = contexts !== undefined && Object.hasOwn(contexts, toolName) ? contexts[toolName] : undefined
     if (target.contextSchema !== undefined) {
-      const context = await untilAborted(Promise.resolve(asSchema(target.contextSchema).validate?.(toolContext)), snippet.signal)
-      if (context !== undefined && !context.success) {
-        throw pythonError('ValueError', `Invalid context for tool "${toolName}": ${validationMessage(context.error)}`)
+      const context = await untilAborted(validate(target.contextSchema, toolContext), snippet.signal)
+      if (!context.success) {
+        // A direct call fails for the developer here. The message can contain the context, which is not for the model.
+        this.reportToDeveloper('run_code context is invalid for {tool_name}', new Error(context.message), toolName, toolCallId)
+        throw pythonError(
+          'ValueError',
+          `The application gave ${pythonName}() an invalid context, so it cannot run. Changing the code does not help.`
+        )
       }
-      toolContext = context === undefined ? toolContext : context.value
+      toolContext = context.value
     }
 
     const record: StartedCall = { toolName, inputPreview: preview(input), status: 'running' }
@@ -985,7 +1091,7 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
           runtimeContext: this.options.runtimeContext as RUNTIME_CONTEXT,
         },
         { toolName, toolCallId, input, messages: toolOptions.messages, toolContext, tool: target }
-      ),
+      ).catch((error: unknown) => this.approvalFailed(error, toolName, toolCallId)),
       snippet.signal
     )
     if (!decision.approved) {
@@ -1011,12 +1117,11 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
       }
     }
     const call: { running?: Promise<unknown> } = {}
+    let failure: { error: unknown } | undefined
     snippet.calls.push(record)
     try {
-      return await logfire.span(
-        'run_code called {tool_name}',
-        { tool_name: toolName, tool_call_id: toolCallId, arguments: input },
-        {},
+      return await this.traced(
+        { tool_name: toolName, tool_call_id: toolCallId, ...(this.options.telemetry?.recordInputs === false ? {} : { arguments: input }) },
         async () => {
           let output: unknown
           try {
@@ -1029,15 +1134,39 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
           } catch (error) {
             record.status = 'failed'
             // Inside the span callback, so the span records the replacement and never the original message.
-            throw snippet.stopped === undefined ? this.replaceToolError(error, { toolName, toolCallId, input }) : error
+            failure = { error: snippet.stopped === undefined ? this.replaceToolError(error, { toolName, toolCallId, input }) : error }
+            throw traceError(failure.error, this.errorBytes)
           }
           // The tool returned, so a value that has no JSON form is reported as such and not as a tool error.
           record.status = 'returned'
           let json: string
+          const left = limits.toolBytes - snippet.toolBytes
           try {
-            json = toolOutputJson(output)
+            json = toolOutputJson(output, Math.min(limits.toolOutputBytes, left))
           } catch (error) {
-            const reason = error instanceof RangeError ? 'it is nested too deeply or contains itself' : errorMessage(error)
+            if (error instanceof ValueTooLargeError && left < limits.toolOutputBytes) {
+              snippet.budgetExhausted = true
+              record.outputPreview = '<over the total limit>'
+              throw pythonError(
+                'RuntimeError',
+                `${pythonName}() returned more than ${toolBytesLeft(limits.toolBytes)}. ` +
+                  `The call ran, so do not repeat it to get the same result. ${USE_FEWER_BYTES}`
+              )
+            }
+            if (error instanceof ValueTooLargeError) {
+              record.outputPreview = `<more than ${String(limits.toolOutputBytes)} bytes, over the limit>`
+              throw pythonError(
+                'ValueError',
+                `${pythonName}() returned more than ${String(limits.toolOutputBytes)} bytes of JSON, over the limit for one call. ` +
+                  'The call ran, so do not repeat it to get the same result.'
+              )
+            }
+            const reason =
+              error instanceof ValueTooDeepError
+                ? `it is nested more than ${String(MAX_DEPTH)} levels deep`
+                : error instanceof RangeError
+                  ? 'it is nested too deeply or contains itself'
+                  : validationMessage(error)
             record.outputPreview = '<not JSON>'
             throw pythonError(
               'ValueError',
@@ -1045,27 +1174,24 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
                 'The call ran, so do not repeat it to get the same result.'
             )
           }
-          // Sized before it is parsed or kept, so sandbox code that catches the error and calls again cannot pile
-          // up rejected results on the host.
-          const outputBytes = byteLength(json)
-          if (outputBytes > limits.toolOutputBytes) {
-            record.outputPreview = `<${String(outputBytes)} bytes, over the limit>`
-            throw pythonError(
-              'ValueError',
-              `${pythonName}() returned ${String(outputBytes)} bytes of JSON, over the ${String(limits.toolOutputBytes)}-byte limit for one call. ` +
-                'The call ran, so do not repeat it to get the same result.'
-            )
-          }
+          snippet.toolBytes += byteLength(json)
           const result = JSON.parse(json) as unknown
           record.outputPreview = preview(result)
           return result
         }
       )
+    } catch (error) {
+      // The span's copy can leave out text that the sandbox may see.
+      throw failure === undefined ? error : failure.error
     } finally {
       if (call.running === undefined) {
         releaseOnce()
       }
     }
+  }
+
+  private async traced(attributes: Record<string, unknown>, call: () => Promise<unknown>): Promise<unknown> {
+    return this.options.telemetry?.isEnabled === false ? call() : logfire.span('run_code called {tool_name}', attributes, {}, call)
   }
 
   private async execute(target: TOOLS[string], input: unknown, options: ToolExecutionOptions<unknown>): Promise<unknown> {
@@ -1082,15 +1208,33 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
     return await result
   }
 
-  private replaceToolError(error: unknown, call: ToolErrorCall): Error {
-    const replacement = this.options.onToolError?.(error, call)
-    if (replacement instanceof Error) {
-      return replacement
+  private replaceToolError(error: unknown, call: ToolErrorCall): unknown {
+    try {
+      const replacement: unknown = this.options.onToolError?.(error, call)
+      // Untyped code can return anything else, such as a promise, which must not hide the original error.
+      return typeof replacement === 'string' || replacement instanceof Error ? replacement : error
+    } catch (failure) {
+      return failure
     }
-    if (typeof replacement === 'string') {
-      return new Error(replacement)
+  }
+
+  // With `toolApproval`, an error in the policy ends the run and only the developer sees it. Its text can describe the
+  // policy's own systems, so sandbox code learns only that the call was denied, and the trace keeps the cause.
+  private approvalFailed(error: unknown, toolName: string, toolCallId: string): ApprovalDecision {
+    this.reportToDeveloper('run_code approval failed for {tool_name}', error, toolName, toolCallId)
+    return { approved: false, reason: 'the approval policy failed.', needsUser: false }
+  }
+
+  /** For a failure of the application's own configuration, whose text must not reach the sandbox or the model. */
+  private reportToDeveloper(message: string, error: unknown, toolName: string, toolCallId: string): void {
+    if (this.options.telemetry?.isEnabled === false) {
+      return
     }
-    return error instanceof Error ? error : new Error(String(error))
+    const recorded = traceError(error, this.errorBytes)
+    logfire.reportError(message, recorded instanceof Error ? recorded : new Error(String(recorded)), {
+      tool_name: toolName,
+      tool_call_id: toolCallId,
+    })
   }
 
   private async pool(): Promise<Sandboxes> {
@@ -1108,11 +1252,19 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
   }
 
   private async session(signal: AbortSignal): Promise<MontySession> {
-    this.sessionPromise ??= this.checkout(signal)
+    // Calls run one at a time, so a checkout that an earlier call left here has finished.
+    if (this.sessionPromise !== undefined) {
+      return this.sessionPromise
+    }
+    const checkout = this.checkout(signal)
+    this.sessionPromise = checkout
     try {
-      return await this.sessionPromise
+      // A pool with no free sandbox can hold a checkout for as long as other runs use theirs.
+      return await untilAborted(checkout, signal)
     } catch (error) {
       this.sessionPromise = undefined
+      // Nobody waits for the sandbox any more, so it goes back when it arrives.
+      checkout.then(async (session) => session.close()).catch(() => undefined)
       throw error
     }
   }
@@ -1133,9 +1285,10 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
           maxFeedDurationSecs: this.limits.timeout / 1000,
           maxMemory: this.limits.memory,
           maxSuspensions: this.limits.suspensions,
+          // Sandbox sleeps do not count toward maxFeedDurationSecs, so they get their own cap.
+          ...(this.osPolicy.sleep === 'system' ? { maxTotalSleepSecs: this.limits.timeout / 1000 } : {}),
         },
-        // pydantic-ai's policy: no clock or randomness, and sleeps on the host.
-        osPolicy: { datetime: 'call_host', sleep: 'call_host', randomStart: 'call_host' },
+        osPolicy: this.osPolicy,
       }
       try {
         return await pool.checkout(options)

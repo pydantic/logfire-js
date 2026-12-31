@@ -13,9 +13,13 @@ import type {
 
 import type { BrowserWebVitalsMetricOptions, BrowserWebVitalsMetricRecorder } from './browserMetrics'
 import type { BrowserSessionManager } from './browserSession'
+import type { RouteHandoffTracker } from './routeHandoffs'
 import { normalizeScriptEntry } from './scriptAttributes'
 
 import { setOwn } from './ownRecord'
+import { routeClockLcp } from './routeHandoffs'
+import { generateStableSelector } from './webVitalSelector'
+import { generateDefaultTarget, generateStableDefaultTarget, splitWebVitalTarget } from './webVitalTarget'
 
 const LOGFIRE_SPAN_TYPE_KEY = 'logfire.span_type'
 const ATTR_LOGFIRE_PAGE_ROUTE = 'logfire.page.route'
@@ -34,9 +38,31 @@ export interface BrowserWebVitalsOptions {
    */
   reportSoftNavs?: boolean
   /**
+   * Measure each document LCP from the start of the route that painted it.
+   * A route that redirects to another route before the first `keydown` or
+   * `click` reports a `route_handoff` span with the time it held the screen.
+   * When the winning paint belongs to a later route, the LCP span carries
+   * that route, a value from that route's start, and the browser's value in
+   * `web_vital.lcp.document_value`. Web Vitals metrics keep the browser's
+   * value. Defaults to false.
+   */
+  routeClock?: boolean
+  /**
    * Customize how DOM targets are stringified by `web-vitals/attribution`.
+   * Defaults to `component:<name>` for an element that has, or is inside an
+   * element that has, a `data-logfire-component` attribute. A function that
+   * returns `undefined` falls back to the CSS selector that `web-vitals`
+   * generates, so `() => undefined` reports that selector for every element.
    */
   generateTarget?: (element: Node | null) => string | undefined
+  /**
+   * Leave ids that a framework generates at render time, such as a React
+   * `useId` id, out of the CSS selector of a target. It applies where the
+   * target is a selector: an element with no component name, and an element
+   * for which `generateTarget` returns `undefined`. A selector with no
+   * generated id in it does not change. Defaults to false.
+   */
+  stableSelectors?: boolean
   /**
    * Whether INP attribution should include processed event entries internally.
    * Defaults to false to reduce memory pressure; entries are not exported as
@@ -64,6 +90,7 @@ interface WebVitalsAttributionModule {
 
 interface BrowserWebVitalsStartOptions extends BrowserWebVitalsOptions {
   metricRecorder?: BrowserWebVitalsMetricRecorder
+  routeHandoffs?: RouteHandoffTracker | undefined
   sessionManager?: BrowserSessionManager
   tracer: Tracer
 }
@@ -73,6 +100,7 @@ let currentMetricRecorder: BrowserWebVitalsMetricRecorder | undefined
 let currentTracer: Tracer | undefined
 let currentOwner: { active: boolean } | undefined
 let currentSessionManager: BrowserSessionManager | undefined
+let currentRouteHandoffs: RouteHandoffTracker | undefined
 let registeredObserverOptions: ObserverOptions | undefined
 let observerOptionsDuringStartup: ObserverOptions | undefined
 const registeredWebVitals = new Set<WebVitalName>()
@@ -84,6 +112,7 @@ interface ObserverOptions {
   includeProcessedEventEntries: boolean
   reportAllChanges: boolean | undefined
   reportSoftNavs: boolean | undefined
+  stableSelectors: boolean
 }
 
 interface ReportOptionSource {
@@ -91,11 +120,13 @@ interface ReportOptionSource {
   includeProcessedEventEntries?: boolean | undefined
   reportAllChanges?: boolean | undefined
   reportSoftNavs?: boolean | undefined
+  stableSelectors?: boolean | undefined
 }
 
 function createHandle(
   metricRecorder: BrowserWebVitalsMetricRecorder | undefined,
   sessionManager: BrowserSessionManager | undefined,
+  routeHandoffs: RouteHandoffTracker | undefined,
   tracer: Tracer,
   owner: { active: boolean }
 ): BrowserWebVitalsHandle {
@@ -117,6 +148,9 @@ function createHandle(
       if (currentSessionManager === sessionManager) {
         currentSessionManager = undefined
       }
+      if (currentRouteHandoffs === routeHandoffs) {
+        currentRouteHandoffs = undefined
+      }
       if (currentOwner === owner) {
         currentOwner = undefined
       }
@@ -136,6 +170,17 @@ function setPrimitiveAttribute(attributes: Attributes, key: string, value: unkno
   }
 }
 
+function resolveGenerateTarget(options: ReportOptionSource): NonNullable<BrowserWebVitalsOptions['generateTarget']> {
+  const { generateTarget } = options
+  if (generateTarget === undefined) {
+    return options.stableSelectors === true ? generateStableDefaultTarget : generateDefaultTarget
+  }
+  if (options.stableSelectors !== true) {
+    return generateTarget
+  }
+  return (node) => generateTarget(node) ?? generateStableSelector(node)
+}
+
 function createBaseReportOptions(options: ReportOptionSource = {}): AttributionReportOpts {
   const reportOptions: AttributionReportOpts = {}
   if (options.reportAllChanges !== undefined) {
@@ -144,9 +189,7 @@ function createBaseReportOptions(options: ReportOptionSource = {}): AttributionR
   if (options.reportSoftNavs !== undefined) {
     reportOptions.reportSoftNavs = options.reportSoftNavs
   }
-  if (options.generateTarget !== undefined) {
-    reportOptions.generateTarget = options.generateTarget
-  }
+  reportOptions.generateTarget = resolveGenerateTarget(options)
   return reportOptions
 }
 
@@ -171,16 +214,33 @@ function createBaseAttributes(metric: MetricWithAttribution): Attributes {
   return attributes
 }
 
+function readTarget(value: unknown): ReturnType<typeof splitWebVitalTarget> {
+  // Only the default generateTarget adds a selector, so a target from the application stays as it is.
+  const options = registeredObserverOptions ?? observerOptionsDuringStartup
+  return options?.generateTarget === undefined ? splitWebVitalTarget(value) : { target: value }
+}
+
+// web-vitals gives a placeholder TTFB of 0 to each soft navigation and each back/forward cache
+// restore, which have no request to time. The navigation type is the test, because a prerendered
+// document has a real 0.
+function hasNoDocumentRequest(metric: MetricWithAttribution): boolean {
+  return metric.navigationType === 'soft-navigation' || metric.navigationType === 'back-forward-cache'
+}
+
 function createMetricAttributes(metric: MetricWithAttribution): Attributes {
   const attributes = createBaseAttributes(metric)
 
   switch (metric.name) {
     case 'LCP': {
       const { attribution } = metric
-      setPrimitiveAttribute(attributes, 'web_vital.lcp.target', attribution.target)
-      setPrimitiveAttribute(attributes, 'web_vital.lcp.element', attribution.target)
+      const { selector, target } = readTarget(attribution.target)
+      setPrimitiveAttribute(attributes, 'web_vital.lcp.target', target)
+      setPrimitiveAttribute(attributes, 'web_vital.lcp.element', target)
+      setPrimitiveAttribute(attributes, 'web_vital.lcp.target_selector', selector)
       setPrimitiveAttribute(attributes, 'web_vital.lcp.url', attribution.url)
-      setPrimitiveAttribute(attributes, 'web_vital.lcp.time_to_first_byte', attribution.timeToFirstByte)
+      if (!hasNoDocumentRequest(metric)) {
+        setPrimitiveAttribute(attributes, 'web_vital.lcp.time_to_first_byte', attribution.timeToFirstByte)
+      }
       setPrimitiveAttribute(attributes, 'web_vital.lcp.resource_load_delay', attribution.resourceLoadDelay)
       setPrimitiveAttribute(attributes, 'web_vital.lcp.resource_load_duration', attribution.resourceLoadDuration)
       setPrimitiveAttribute(attributes, 'web_vital.lcp.element_render_delay', attribution.elementRenderDelay)
@@ -188,7 +248,9 @@ function createMetricAttributes(metric: MetricWithAttribution): Attributes {
     }
     case 'INP': {
       const { attribution } = metric
-      setPrimitiveAttribute(attributes, 'web_vital.inp.target', attribution.interactionTarget)
+      const { selector, target } = readTarget(attribution.interactionTarget)
+      setPrimitiveAttribute(attributes, 'web_vital.inp.target', target)
+      setPrimitiveAttribute(attributes, 'web_vital.inp.target_selector', selector)
       setPrimitiveAttribute(attributes, 'web_vital.inp.interaction_type', attribution.interactionType)
       setPrimitiveAttribute(attributes, 'web_vital.inp.interaction_time', attribution.interactionTime)
       setPrimitiveAttribute(attributes, 'web_vital.inp.input_delay', attribution.inputDelay)
@@ -199,14 +261,16 @@ function createMetricAttributes(metric: MetricWithAttribution): Attributes {
       if (script !== undefined) {
         setPrimitiveAttribute(attributes, 'web_vital.inp.script.source_url', script.sourceUrl)
         setPrimitiveAttribute(attributes, 'web_vital.inp.script.function_name', script.functionName)
-        setPrimitiveAttribute(attributes, 'web_vital.inp.script.invoker', script.invoker)
+        setPrimitiveAttribute(attributes, 'web_vital.inp.script.invoker_type', script.invokerType)
         setPrimitiveAttribute(attributes, 'web_vital.inp.script.duration', script.duration)
       }
       break
     }
     case 'CLS': {
       const { attribution } = metric
-      setPrimitiveAttribute(attributes, 'web_vital.cls.largest_shift_target', attribution.largestShiftTarget)
+      const { selector, target } = readTarget(attribution.largestShiftTarget)
+      setPrimitiveAttribute(attributes, 'web_vital.cls.largest_shift_target', target)
+      setPrimitiveAttribute(attributes, 'web_vital.cls.largest_shift_target_selector', selector)
       setPrimitiveAttribute(attributes, 'web_vital.cls.largest_shift_time', attribution.largestShiftTime)
       setPrimitiveAttribute(attributes, 'web_vital.cls.largest_shift_value', attribution.largestShiftValue)
       setPrimitiveAttribute(attributes, 'web_vital.cls.load_state', attribution.loadState)
@@ -214,7 +278,9 @@ function createMetricAttributes(metric: MetricWithAttribution): Attributes {
     }
     case 'FCP': {
       const { attribution } = metric
-      setPrimitiveAttribute(attributes, 'web_vital.fcp.time_to_first_byte', attribution.timeToFirstByte)
+      if (!hasNoDocumentRequest(metric)) {
+        setPrimitiveAttribute(attributes, 'web_vital.fcp.time_to_first_byte', attribution.timeToFirstByte)
+      }
       setPrimitiveAttribute(attributes, 'web_vital.fcp.first_byte_to_fcp', attribution.firstByteToFCP)
       setPrimitiveAttribute(attributes, 'web_vital.fcp.load_state', attribution.loadState)
       break
@@ -306,10 +372,19 @@ function reportWebVitalSpan(
   }
 
   try {
+    const attributes = { ...createMetricAttributes(metric), ...createPageContextAttributes(metric, sessionManager) }
+    if (metric.name === 'LCP' && currentRouteHandoffs !== undefined) {
+      const change = routeClockLcp(metric, currentRouteHandoffs, sessionManager)
+      if (change !== undefined) {
+        for (const key of change.remove) {
+          Reflect.deleteProperty(attributes, key)
+        }
+        Object.assign(attributes, change.attributes)
+      }
+    }
     const span = tracer.startSpan(`web_vital.${metric.name.toLowerCase()}`)
     try {
-      span.setAttributes(createMetricAttributes(metric))
-      span.setAttributes(createPageContextAttributes(metric, sessionManager))
+      span.setAttributes(attributes)
     } finally {
       span.end()
     }
@@ -350,6 +425,9 @@ function registerWebVitals(webVitals: WebVitalsAttributionModule, requestedOptio
   const reportOptions = createBaseReportOptions(options)
   const report = (metric: MetricWithAttribution) => {
     if (registeredObserverOptions === undefined || currentOwner?.active !== true) {
+      return
+    }
+    if (metric.name === 'TTFB' && hasNoDocumentRequest(metric)) {
       return
     }
     reportWebVital(metric, currentMetricRecorder, currentSessionManager, currentTracer)
@@ -416,6 +494,7 @@ export async function startBrowserWebVitals(options: BrowserWebVitalsStartOption
   }
   currentTracer = options.tracer
   currentSessionManager = options.sessionManager
+  currentRouteHandoffs = options.routeHandoffs
   currentOwner = owner
 
   const observerOptions = normalizeObserverOptions(options)
@@ -450,6 +529,9 @@ export async function startBrowserWebVitals(options: BrowserWebVitalsStartOption
     if (currentSessionManager === options.sessionManager) {
       currentSessionManager = undefined
     }
+    if (currentRouteHandoffs === options.routeHandoffs) {
+      currentRouteHandoffs = undefined
+    }
     if (currentOwner === owner) {
       currentOwner = undefined
     }
@@ -458,7 +540,7 @@ export async function startBrowserWebVitals(options: BrowserWebVitalsStartOption
   if (registeredObserverOptions !== undefined && !sameObserverOptions(registeredObserverOptions, observerOptions)) {
     diag.warn('logfire-browser: Web Vitals observer options are fixed by the first successful startup; ignoring changed options')
   }
-  return createHandle(options.metricRecorder, options.sessionManager, options.tracer, owner)
+  return createHandle(options.metricRecorder, options.sessionManager, options.routeHandoffs, options.tracer, owner)
 }
 
 export function resetBrowserWebVitalsForTests(): void {
@@ -467,6 +549,7 @@ export function resetBrowserWebVitalsForTests(): void {
   currentTracer = undefined
   currentOwner = undefined
   currentSessionManager = undefined
+  currentRouteHandoffs = undefined
   registeredObserverOptions = undefined
   observerOptionsDuringStartup = undefined
   registeredWebVitals.clear()
@@ -478,6 +561,7 @@ function normalizeObserverOptions(options: BrowserWebVitalsOptions): ObserverOpt
     includeProcessedEventEntries: options.includeProcessedEventEntries ?? false,
     reportAllChanges: options.reportAllChanges,
     reportSoftNavs: options.reportSoftNavs,
+    stableSelectors: options.stableSelectors ?? false,
   }
 }
 
@@ -486,6 +570,7 @@ function sameObserverOptions(left: ObserverOptions, right: ObserverOptions): boo
     left.generateTarget === right.generateTarget &&
     left.includeProcessedEventEntries === right.includeProcessedEventEntries &&
     (left.reportAllChanges ?? false) === (right.reportAllChanges ?? false) &&
-    (left.reportSoftNavs ?? false) === (right.reportSoftNavs ?? false)
+    (left.reportSoftNavs ?? false) === (right.reportSoftNavs ?? false) &&
+    left.stableSelectors === right.stableSelectors
   )
 }

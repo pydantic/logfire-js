@@ -1,5 +1,84 @@
 # @pydantic/logfire-agent-sandboxes
 
+## 0.2.14
+
+### Patch Changes
+
+- Updated dependencies [3aa147b]
+  - logfire@0.28.5
+
+## 0.2.13
+
+### Patch Changes
+
+- Updated dependencies [3fb7d83]
+  - logfire@0.28.4
+
+## 0.2.12
+
+### Patch Changes
+
+- Updated dependencies [8c37e40]
+  - logfire@0.28.3
+
+## 0.2.11
+
+### Patch Changes
+
+- Updated dependencies [08f7455]
+  - logfire@0.28.2
+
+## 0.2.10
+
+### Patch Changes
+
+- Updated dependencies [f1ee3ad]
+  - logfire@0.28.1
+
+## 0.2.9
+
+### Patch Changes
+
+- Updated dependencies [553fdc3]
+  - logfire@0.28.0
+
+## 0.2.8
+
+### Patch Changes
+
+- 63fa180: Trim Logfire credentials and endpoint overrides before choosing a region or sending a request. Treat blank API keys as missing, and use the effective managed-variable API key for both authorization and region selection. Skip blank Node.js minimum levels and Node.js and Worker deployment environment labels. In Node.js, empty OpAMP settings no longer trigger a Fleet configuration-change warning when their effective values stay the same.
+- Updated dependencies [63fa180]
+- Updated dependencies [63fa180]
+  - logfire@0.27.0
+
+## 0.2.7
+
+### Patch Changes
+
+- Updated dependencies [c7e5fcc]
+  - logfire@0.26.5
+
+## 0.2.6
+
+### Patch Changes
+
+- Updated dependencies [4a5cc45]
+  - logfire@0.26.4
+
+## 0.2.5
+
+### Patch Changes
+
+- Updated dependencies [9b571d5]
+  - logfire@0.26.3
+
+## 0.2.4
+
+### Patch Changes
+
+- Updated dependencies [134b53b]
+  - logfire@0.26.2
+
 ## 0.2.3
 
 ### Patch Changes

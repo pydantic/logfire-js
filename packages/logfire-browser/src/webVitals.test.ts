@@ -132,6 +132,7 @@ vi.mock('web-vitals/attribution', () => ({
 
 import { BrowserSessionManager } from './browserSession'
 import { observeNavigatedPages, resetBrowserWebVitalsForTests, startBrowserWebVitals } from './webVitals'
+import { generateDefaultTarget, generateStableDefaultTarget } from './webVitalTarget'
 
 const webVitalNames: WebVitalName[] = ['LCP', 'INP', 'CLS', 'FCP', 'TTFB']
 
@@ -234,13 +235,50 @@ describe('browser Web Vitals reporting', () => {
     })
   })
 
-  it('defaults INP processed event entries to false', async () => {
+  it('defaults to component targets and to no INP processed event entries', async () => {
+    await startWebVitals()
     await startWebVitals()
 
     expect(getRegistration('INP').options).toEqual({
+      generateTarget: generateDefaultTarget,
       includeProcessedEventEntries: false,
     })
-    expect(getRegistration('LCP').options).toEqual({})
+    expect(getRegistration('LCP').options).toEqual({ generateTarget: generateDefaultTarget })
+    expect(getRegistration('CLS').options).toEqual({ generateTarget: generateDefaultTarget })
+    expect(mocks.diagWarnings).toEqual([])
+  })
+
+  it('uses the stable default target with stableSelectors and no generateTarget', async () => {
+    await startWebVitals({ stableSelectors: true })
+
+    expect(getRegistration('LCP').options).toEqual({ generateTarget: generateStableDefaultTarget })
+    expect(getRegistration('INP').options).toEqual({
+      generateTarget: generateStableDefaultTarget,
+      includeProcessedEventEntries: false,
+    })
+  })
+
+  it('uses the stable selector where a custom generateTarget returns undefined', async () => {
+    const generatedIdNode = { classList: ['card'], id: ':r1:', nodeName: 'DIV', nodeType: 1, parentNode: { nodeType: 9 } }
+    const stableIdNode = { ...generatedIdNode, id: 'app' }
+    const generateTarget = (node: Node | null) => (node === null ? 'custom-target' : undefined)
+
+    await startWebVitals({ generateTarget, stableSelectors: true })
+
+    const { generateTarget: registered } = getRegistration('LCP').options as { generateTarget: (node: unknown) => string | undefined }
+    expect(registered(null)).toBe('custom-target')
+    expect(registered(generatedIdNode)).toBe('div.card')
+    expect(registered(stableIdNode)).toBeUndefined()
+  })
+
+  it('warns when a later startup changes stableSelectors', async () => {
+    await startWebVitals({ stableSelectors: true })
+    await startWebVitals()
+
+    expect(getRegistration('LCP').options).toEqual({ generateTarget: generateStableDefaultTarget })
+    expect(mocks.diagWarnings).toEqual([
+      ['logfire-browser: Web Vitals observer options are fixed by the first successful startup; ignoring changed options'],
+    ])
   })
 
   it('does not register duplicate observers in one page lifecycle', async () => {
@@ -250,7 +288,11 @@ describe('browser Web Vitals reporting', () => {
     for (const name of webVitalNames) {
       expect(mocks.registrations[name]).toHaveLength(1)
     }
-    expect(getRegistration('LCP').options).toEqual({ reportAllChanges: true, reportSoftNavs: true })
+    expect(getRegistration('LCP').options).toEqual({
+      generateTarget: generateDefaultTarget,
+      reportAllChanges: true,
+      reportSoftNavs: true,
+    })
     expect(mocks.diagWarnings).toEqual([
       ['logfire-browser: Web Vitals observer options are fixed by the first successful startup; ignoring changed options'],
     ])
@@ -265,7 +307,7 @@ describe('browser Web Vitals reporting', () => {
     for (const name of webVitalNames) {
       expect(mocks.registrations[name]).toHaveLength(1)
     }
-    expect(getRegistration('LCP').options).toEqual({ reportAllChanges: false })
+    expect(getRegistration('LCP').options).toEqual({ generateTarget: generateDefaultTarget, reportAllChanges: false })
   })
 
   it('retries only missing observers after a partial startup failure', async () => {
@@ -294,7 +336,9 @@ describe('browser Web Vitals reporting', () => {
     for (const name of webVitalNames) {
       expect(mocks.registrations[name]).toHaveLength(1)
       expect(getRegistration(name).options).toEqual(
-        name === 'INP' ? { includeProcessedEventEntries: false, reportAllChanges: true } : { reportAllChanges: true }
+        name === 'INP'
+          ? { generateTarget: generateDefaultTarget, includeProcessedEventEntries: false, reportAllChanges: true }
+          : { generateTarget: generateDefaultTarget, reportAllChanges: true }
       )
     }
     expect(retryMetricRecorder.record).toHaveBeenCalledWith(metric)
@@ -349,20 +393,165 @@ describe('browser Web Vitals reporting', () => {
     const firstMetricRecorder = createMetricRecorder()
     const secondMetricRecorder = createMetricRecorder()
     const metric = {
-      ...createMetric('TTFB', { waitingDuration: 0 }),
+      ...createMetric('FCP', { firstByteToFCP: 85, loadState: 'complete', timeToFirstByte: 0 }),
       navigationType: 'soft-navigation',
-      value: 0,
     }
 
     await startWebVitals({ metricRecorder: firstMetricRecorder, reportSoftNavs: true })
     await startWebVitals({ metricRecorder: secondMetricRecorder, reportSoftNavs: false })
-    report('TTFB', metric)
+    report('FCP', metric)
 
     expect(firstMetricRecorder.record).not.toHaveBeenCalled()
     expect(secondMetricRecorder.record).toHaveBeenCalledWith(metric, {
       'web_vital.navigation_type': 'soft-navigation',
     })
   })
+
+  it('does not report the placeholder TTFB of a soft navigation', async () => {
+    const metricRecorder = createMetricRecorder()
+
+    await startWebVitals({ metricRecorder, reportSoftNavs: true })
+    report('TTFB', {
+      ...createMetric('TTFB', { waitingDuration: 0 }),
+      navigationType: 'soft-navigation',
+      value: 0,
+    })
+
+    expect(mocks.spans).toEqual([])
+    expect(metricRecorder.record).not.toHaveBeenCalled()
+  })
+
+  it('reports a document TTFB of 0 and the FCP of a soft navigation', async () => {
+    const metricRecorder = createMetricRecorder()
+    const ttfb = { ...createMetric('TTFB', { waitingDuration: 0 }), navigationType: 'prerender', value: 0 }
+    const fcp = {
+      ...createMetric('FCP', { firstByteToFCP: 85, loadState: 'complete', timeToFirstByte: 0 }),
+      navigationType: 'soft-navigation',
+      value: 85,
+    }
+
+    await startWebVitals({ metricRecorder, reportSoftNavs: true })
+    report('TTFB', ttfb)
+    report('FCP', fcp)
+
+    expect(mocks.spans.map((span) => [span.name, span.attributes['web_vital.value']])).toEqual([
+      ['web_vital.ttfb', 0],
+      ['web_vital.fcp', 85],
+    ])
+    expect(metricRecorder.record.mock.calls).toEqual([
+      [ttfb, { 'web_vital.navigation_type': 'prerender' }],
+      [fcp, { 'web_vital.navigation_type': 'soft-navigation' }],
+    ])
+  })
+
+  it('does not report the placeholder TTFB of a back/forward cache restore', async () => {
+    const metricRecorder = createMetricRecorder()
+
+    await startWebVitals({ metricRecorder })
+    report('TTFB', {
+      ...createMetric('TTFB', {
+        cacheDuration: 0,
+        connectionDuration: 0,
+        dnsDuration: 0,
+        requestDuration: 0,
+        waitingDuration: 0,
+      }),
+      entries: [],
+      navigationType: 'back-forward-cache',
+      value: 0,
+    })
+
+    expect(mocks.spans).toEqual([])
+    expect(metricRecorder.record).not.toHaveBeenCalled()
+  })
+
+  it('reports the TTFB of a history navigation and the FCP and LCP of a back/forward cache restore', async () => {
+    const metricRecorder = createMetricRecorder()
+    const ttfb = { ...createMetric('TTFB', { waitingDuration: 3 }), navigationType: 'back-forward', value: 240 }
+    const fcp = {
+      ...createMetric('FCP', { firstByteToFCP: 31, loadState: 'complete', timeToFirstByte: 0 }),
+      entries: [],
+      navigationType: 'back-forward-cache',
+      value: 31,
+    }
+    const lcp = {
+      ...createMetric('LCP', { elementRenderDelay: 31, resourceLoadDelay: 0, resourceLoadDuration: 0, timeToFirstByte: 0 }),
+      entries: [],
+      navigationType: 'back-forward-cache',
+      value: 31,
+    }
+
+    await startWebVitals({ metricRecorder })
+    report('TTFB', ttfb)
+    report('FCP', fcp)
+    report('LCP', lcp)
+
+    expect(
+      mocks.spans.map((span) => [span.name, span.attributes['web_vital.navigation_type'], span.attributes['web_vital.value']])
+    ).toEqual([
+      ['web_vital.ttfb', 'back-forward', 240],
+      ['web_vital.fcp', 'back-forward-cache', 31],
+      ['web_vital.lcp', 'back-forward-cache', 31],
+    ])
+    expect(metricRecorder.record.mock.calls).toEqual([[ttfb], [fcp], [lcp]])
+  })
+
+  it.each(['soft-navigation', 'back-forward-cache'] as const)(
+    'omits the placeholder time to first byte from the FCP and LCP of a %s',
+    async (navigationType) => {
+      const metricRecorder = createMetricRecorder()
+      const fcp = {
+        ...createMetric('FCP', { firstByteToFCP: 31, loadState: 'complete', timeToFirstByte: 0 }),
+        navigationType,
+        value: 31,
+      }
+      const lcp = {
+        ...createMetric('LCP', { elementRenderDelay: 21, resourceLoadDelay: 4, resourceLoadDuration: 6, timeToFirstByte: 0 }),
+        navigationType,
+        value: 31,
+      }
+
+      await startWebVitals({ metricRecorder })
+      report('FCP', fcp)
+      report('LCP', lcp)
+
+      const subparts = mocks.spans.map((span) =>
+        Object.fromEntries(Object.entries(span.attributes).filter(([key]) => key.startsWith(`${span.name}.`)))
+      )
+      expect(subparts).toEqual([
+        { 'web_vital.fcp.first_byte_to_fcp': 31, 'web_vital.fcp.load_state': 'complete' },
+        {
+          'web_vital.lcp.element_render_delay': 21,
+          'web_vital.lcp.resource_load_delay': 4,
+          'web_vital.lcp.resource_load_duration': 6,
+        },
+      ])
+      // The histogram recorder receives the metric as web-vitals reported it.
+      expect(metricRecorder.record.mock.calls.map(([metric]) => (metric as { attribution: unknown }).attribution)).toEqual([
+        { firstByteToFCP: 31, loadState: 'complete', timeToFirstByte: 0 },
+        { elementRenderDelay: 21, resourceLoadDelay: 4, resourceLoadDuration: 6, timeToFirstByte: 0 },
+      ])
+    }
+  )
+
+  it.each(['navigate', 'prerender', 'back-forward'] as const)(
+    'keeps a time to first byte of 0 on the FCP and LCP of a %s document',
+    async (navigationType) => {
+      await startWebVitals()
+      report('FCP', {
+        ...createMetric('FCP', { firstByteToFCP: 85, loadState: 'complete', timeToFirstByte: 0 }),
+        navigationType,
+        value: 85,
+      })
+      report('LCP', {
+        ...createMetric('LCP', { elementRenderDelay: 85, resourceLoadDelay: 0, resourceLoadDuration: 0, timeToFirstByte: 0 }),
+        navigationType,
+        value: 85,
+      })
+
+      expect(mocks.spans.map((span) => span.attributes[`${span.name}.time_to_first_byte`])).toEqual([0, 0])
+    }
+  )
 
   it('attaches a metric recorder after Web Vitals already started without metrics', async () => {
     const metricRecorder = createMetricRecorder()
@@ -777,6 +966,59 @@ describe('browser Web Vitals reporting', () => {
     }
   )
 
+  it('reports an LCP painted after a route handoff on the painted route and its clock', async () => {
+    setLocation('https://example.com/projects/1')
+    const sessionManager = new BrowserSessionManager({ getRouteName: () => '/projects/:id', storage: null })
+    const landing = { route: '/auth/callback', url: new URL('https://example.com/auth/callback?code=secret'), startedAt: 0 }
+    const destination = { route: '/projects/:id', url: new URL('https://example.com/projects/1?tab=live'), startedAt: 1800 }
+    await startWebVitals({
+      sessionManager,
+      routeHandoffs: {
+        pageAt: (time) => (time >= destination.startedAt ? { index: 1, page: destination } : { index: 0, page: landing }),
+        landingRoute: () => landing.route,
+        routeAt: (index) => (index === 0 ? landing.route : destination.route),
+        pageByIndex: (index) => (index === 0 ? landing : destination),
+        pageThatAdded: () => 1,
+        traversedAt: () => undefined,
+        handoffCount: () => 1,
+        stop: () => undefined,
+      },
+    })
+
+    report('LCP', {
+      ...createMetric('LCP', {
+        elementRenderDelay: 3000,
+        lcpEntry: { startTime: 5400 },
+        resourceLoadDelay: 900,
+        resourceLoadDuration: 300,
+        target: 'component:live-view-row',
+        timeToFirstByte: 1200,
+      }),
+      navigationURL: 'https://example.com/auth/callback?code=secret',
+      rating: 'poor',
+      value: 5400,
+    })
+
+    const attributes = mocks.spans[0]?.attributes
+    expect(attributes).toMatchObject({
+      'logfire.page.route': '/projects/:id',
+      'logfire.page.url.full': 'https://example.com/projects/1',
+      'logfire.page.url.path': '/projects/1',
+      'web_vital.lcp.clock': 'route',
+      'web_vital.lcp.document_value': 5400,
+      'web_vital.lcp.element_render_delay': 3000,
+      'web_vital.lcp.handed_off': true,
+      'web_vital.lcp.landing_route': '/auth/callback',
+      'web_vital.lcp.page_index': 1,
+      'web_vital.lcp.resource_load_delay': 300,
+      'web_vital.lcp.resource_load_duration': 300,
+      'web_vital.rating': 'needs-improvement',
+      'web_vital.value': 3600,
+    })
+    expect(attributes).not.toHaveProperty('web_vital.delta')
+    expect(attributes).not.toHaveProperty('web_vital.lcp.time_to_first_byte')
+  })
+
   it('maps LCP attribution from target and emits the compatibility element alias', async () => {
     await startWebVitals()
 
@@ -806,6 +1048,51 @@ describe('browser Web Vitals reporting', () => {
     expect(Object.values(mocks.spans[0]?.attributes ?? {}).every((value) => ['boolean', 'number', 'string'].includes(typeof value))).toBe(
       true
     )
+  })
+
+  it('reports the selector that a component target carries in a separate attribute', async () => {
+    await startWebVitals()
+
+    report('LCP', createMetric('LCP', { target: 'component:Hero\n#:r1:>img' }))
+    report('INP', createMetric('INP', { interactionTarget: 'component:Form\nbutton.submit' }))
+    report('CLS', createMetric('CLS', { largestShiftTarget: 'component:Banner\ndiv.banner' }))
+
+    expect(mocks.spans[0]?.attributes).toMatchObject({
+      'web_vital.lcp.element': 'component:Hero',
+      'web_vital.lcp.target': 'component:Hero',
+      'web_vital.lcp.target_selector': '#:r1:>img',
+    })
+    expect(mocks.spans[1]?.attributes).toMatchObject({
+      'web_vital.inp.target': 'component:Form',
+      'web_vital.inp.target_selector': 'button.submit',
+    })
+    expect(mocks.spans[2]?.attributes).toMatchObject({
+      'web_vital.cls.largest_shift_target': 'component:Banner',
+      'web_vital.cls.largest_shift_target_selector': 'div.banner',
+    })
+  })
+
+  it('reports no selector attribute for a target that is not a component name', async () => {
+    await startWebVitals()
+
+    report('LCP', createMetric('LCP', { target: '#hero img' }))
+    report('INP', createMetric('INP', { interactionTarget: 'custom\ntarget' }))
+
+    expect(mocks.spans[0]?.attributes).not.toHaveProperty('web_vital.lcp.target_selector')
+    expect(mocks.spans[1]?.attributes).toMatchObject({ 'web_vital.inp.target': 'custom\ntarget' })
+    expect(mocks.spans[1]?.attributes).not.toHaveProperty('web_vital.inp.target_selector')
+  })
+
+  it('keeps a target from a custom generateTarget as it is', async () => {
+    await startWebVitals({ generateTarget: () => 'component:Card\nprimary' })
+
+    report('LCP', createMetric('LCP', { target: 'component:Card\nprimary' }))
+
+    expect(mocks.spans[0]?.attributes).toMatchObject({
+      'web_vital.lcp.element': 'component:Card\nprimary',
+      'web_vital.lcp.target': 'component:Card\nprimary',
+    })
+    expect(mocks.spans[0]?.attributes).not.toHaveProperty('web_vital.lcp.target_selector')
   })
 
   it('maps INP, CLS, FCP, and TTFB attribution primitives', async () => {
@@ -920,12 +1207,30 @@ describe('browser Web Vitals reporting', () => {
     expect(mocks.spans[0]?.attributes).toMatchObject({
       'web_vital.inp.script.duration': 87,
       'web_vital.inp.script.function_name': 'f'.repeat(200),
-      'web_vital.inp.script.invoker': 'HTMLButtonElement.onclick',
+      'web_vital.inp.script.invoker_type': 'event-listener',
       'web_vital.inp.script.source_url': 'https://cdn.example.com/app.js',
     })
     expect(Object.keys(mocks.spans[1]?.attributes ?? {}).some((key) => key.startsWith('web_vital.inp.script.'))).toBe(false)
     expect(metricRecorder.record).toHaveBeenNthCalledWith(1, attributedMetric)
     expect(metricRecorder.record).toHaveBeenNthCalledWith(2, unattributedMetric)
+  })
+
+  it.each([
+    ['classic-script', 'https://cdn.example.com/app.js?token=secret#handler', 'classic-script'],
+    ['module-script', 'https://cdn.example.com/module.js?token=secret#handler', 'module-script'],
+    ['event-listener', 'BUTTON#client-123.onclick', 'event-listener'],
+    ['event-listener', 'IMG[src="https://example.com/image?token=secret#part"].onload', 'event-listener'],
+    ['unknown', 'https://example.com/?token=secret', undefined],
+    [undefined, 'https://example.com/?token=secret', undefined],
+  ])('exports only the validated INP invoker type for %s (%s)', async (invokerType, invoker, expected) => {
+    await startWebVitals()
+
+    report('INP', createMetric('INP', { longestScript: { entry: { duration: 87, invoker, invokerType } } }))
+
+    const attributes = mocks.spans[0]?.attributes
+    expect(attributes?.['web_vital.inp.script.duration']).toBe(87)
+    expect(attributes?.['web_vital.inp.script.invoker_type']).toBe(expected)
+    expect(attributes).not.toHaveProperty(['web_vital.inp.script.invoker'])
   })
 
   it('skips undefined attribution values', async () => {

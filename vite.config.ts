@@ -122,13 +122,20 @@ export default defineConfig({
         },
       },
       {
+        // Test servers and fixture readers build a few small objects once; the spread is clearer than mutation.
+        files: ['**/browser-tests/**', '**/test-fixtures/**'],
+        rules: {
+          'oxc/no-map-spread': 'off',
+        },
+      },
+      {
         files: ['packages/otel-cf-workers/src/sdk.ts', 'packages/otel-cf-workers/src/span.ts', 'packages/otel-cf-workers/src/tracer.ts'],
         rules: {
           'no-underscore-dangle': 'off',
         },
       },
     ],
-    plugins: ['typescript', 'import', 'node', 'vitest'],
+    plugins: ['typescript', 'import', 'node', 'vitest', 'oxc', 'promise'],
     rules: {
       // Project-specific options for category-enabled rules.
       eqeqeq: ['error', 'always', { null: 'ignore' }],
@@ -240,6 +247,9 @@ export default defineConfig({
       'typescript/no-unsafe-type-assertion': 'off',
       'typescript/prefer-readonly-parameter-types': 'off',
       'typescript/require-array-sort-compare': 'off',
+      // Both flag ordinary `.then()` chains that adapt callback APIs, which this code does on purpose.
+      'promise/always-return': 'off',
+      'promise/no-promise-in-callback': 'off',
       'vitest/no-conditional-in-test': 'off',
     },
   },

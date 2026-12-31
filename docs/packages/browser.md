@@ -226,7 +226,11 @@ window rather than retaining an unbounded number of trees.
 Initialization failures trigger rollback; teardown failures disable further detection for that SDK configuration.
 
 Events carry the session, user, page URL, route and replay attributes captured at click time, as other
-browser spans do, even when they are reported seconds later. The detector adds no DOM
+browser spans do, even when they are reported seconds later. A full recording links spans only after
+it has recorded `minSessionDurationMs` of activity (10 seconds by default). The SDK holds an event
+from a click before then, and checks the recording once a second. If the recording passes the
+minimum, the event links to it. If the recording ends first, or the page hides, the SDK reports the
+event without the link. The detector adds no DOM
 text, input values, element IDs, CSS selectors or arbitrary attributes to telemetry. Existing customer
 span processors and resource attributes still apply. Use replay correlation to inspect suspected
 problems before interpreting them as user frustration.

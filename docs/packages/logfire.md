@@ -13,6 +13,16 @@ Install it directly when a package or framework already configures OpenTelemetry
 npm install logfire
 ```
 
+## Log messages
+
+Pass a string template as the first argument, for example `logfire.info('Loaded {count} items', { count: 3 })`.
+Use `logfire.reportError('Load failed', error)` for a caught exception.
+
+If JavaScript passes an `Error` as the message, Logfire uses the name `Error` and records the exception separately.
+For empty strings and other non-string messages, Logfire uses `Invalid log message` as the name and template.
+When possible, it stores the original non-string value in `logfire.invalid_message` under the configured
+scrubbing rules. Logfire omits this attribute for `null` and `undefined`.
+
 ## Scoped Clients
 
 Use `withTags()` or `withSettings()` to create a bound manual API client with

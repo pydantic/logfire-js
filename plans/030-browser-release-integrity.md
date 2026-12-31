@@ -18,7 +18,7 @@ process argument.
   central opt-in lazy `autoInstrumentations` feature even though the alpha note
   documents it.
 - `scripts/create-npm-token.sh` passes a live npm credential through `gh
-secret set --body`, exposing it to local process inspection.
+  secret set --body`, exposing it to local process inspection.
 - R9 needs a repeatable, no-publish release-plan gate that inspects generated
   artifacts before any irreversible merge or registry operation.
 
@@ -311,7 +311,7 @@ secret set --body`, exposing it to local process inspection.
 - Running `changeset version` in the live tree, committing generated stable
   manifests/changelogs, or deleting live `.changeset/pre.json`/Changesets.
 - Publishing, `pnpm run release`, npm login/token creation, real `gh secret
-set`, Version Packages PR merge, tags/releases/dist-tags, or branch deletion.
+  set`, Version Packages PR merge, tags/releases/dist-tags, or branch deletion.
 - Modifying unrelated versions, Changesets private-package policy, the Python
   Logfire repository, downstream Platform code, or release-note commit hashes.
 

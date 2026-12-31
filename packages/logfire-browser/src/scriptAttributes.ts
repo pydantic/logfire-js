@@ -4,7 +4,7 @@ export const MAX_SCRIPT_SOURCE_URL_CODE_POINTS = 2_048
 export interface NormalizedScriptAttributes {
   duration: number
   functionName?: string
-  invoker?: string
+  // Raw invokers can include script URLs, element IDs, or embedded src attributes.
   invokerType?: ScriptInvokerType
   sourceUrl?: string
 }
@@ -57,7 +57,6 @@ export function normalizeScriptEntry(value: unknown): NormalizedScriptAttributes
 
   const entry = value as {
     duration?: unknown
-    invoker?: unknown
     invokerType?: unknown
     sourceFunctionName?: unknown
     sourceURL?: unknown
@@ -67,12 +66,10 @@ export function normalizeScriptEntry(value: unknown): NormalizedScriptAttributes
   }
 
   const functionName = capScriptAttribute(entry.sourceFunctionName)
-  const invoker = capScriptAttribute(entry.invoker)
   const sourceUrl = normalizeScriptSourceUrl(entry.sourceURL)
   return {
     duration: entry.duration,
     ...(functionName === undefined ? {} : { functionName }),
-    ...(invoker === undefined ? {} : { invoker }),
     ...(isScriptInvokerType(entry.invokerType) ? { invokerType: entry.invokerType } : {}),
     ...(sourceUrl === undefined ? {} : { sourceUrl }),
   }

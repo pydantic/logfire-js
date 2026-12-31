@@ -78,11 +78,16 @@ export function warnFleetOptionsKept(): void {
 
 /** What `options` join with, the environment included, to tell whether a later `configure()` changes it. */
 export function fleetTarget(options: FleetOptions, env: NodeJS.ProcessEnv = process.env): string {
+  // The Fleet client treats an empty environment value as absent.
+  const readEnv = (key: string): string | undefined => {
+    const value = env[key]
+    return value === '' ? undefined : value
+  }
   return JSON.stringify([
-    options.endpoint ?? env['OTEL_OPAMP_ENDPOINT'],
-    options.headers === undefined ? env['OTEL_OPAMP_HEADERS'] : Object.entries(options.headers).sort(([a], [b]) => a.localeCompare(b)),
-    options.heartbeatIntervalMs ?? env['OTEL_OPAMP_HEARTBEAT_INTERVAL'],
-    options.stateDir ?? env['OTEL_OPAMP_STATE_DIR'],
+    options.endpoint ?? readEnv('OTEL_OPAMP_ENDPOINT'),
+    options.headers === undefined ? readEnv('OTEL_OPAMP_HEADERS') : Object.entries(options.headers).sort(([a], [b]) => a.localeCompare(b)),
+    options.heartbeatIntervalMs ?? readEnv('OTEL_OPAMP_HEARTBEAT_INTERVAL'),
+    options.stateDir ?? readEnv('OTEL_OPAMP_STATE_DIR'),
   ])
 }
 

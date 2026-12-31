@@ -59,6 +59,41 @@ describe('BrowserUrlSpanProcessor', () => {
     expect(span.attributes).toEqual({ 'web_vital.lcp.url': 'https://cdn.example.com/avatar.jpg', 'web_vital.lcp.element': 'img' })
   })
 
+  it('sanitizes late fetch errors and preserves positions only on stack frames', () => {
+    const attributes = {
+      'http.status_text': 'Failed GET https://user:pass@api.test/x?code=abc:12:34',
+      'exception.message': 'at https://api.test/x?code=abc:12:34',
+      'exception.cause': '{"message":"https://api.test/?code=abc',
+      'exception.stacktrace':
+        '    at fn (/app.js?code=abc#frag:1:2)\nrun@data:text/javascript,throw Error("value"):3:4\n    at bundle.js?v=abc:5:6',
+    }
+    const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(attributes).toEqual({
+      'http.status_text': 'Failed GET https://api.test/x',
+      'exception.message': 'at https://api.test/x',
+      'exception.cause': '[REDACTED]',
+      'exception.stacktrace': '    at fn (/app.js:1:2)\nrun@[REDACTED]:3:4\n    at bundle.js:5:6',
+    })
+  })
+
+  it('keeps path prefixes separate from absolute URLs and colons in queries separate from schemes', () => {
+    const attributes = {
+      'exception.message': 'Error: /proxy/https://user:pass@cdn.test/app.js',
+      'exception.stacktrace': [
+        '    at run (proxy/https://user:pass@cdn.test/app.js?code=private:2:3)',
+        '    at dist/app.js?time=12:45:2:3',
+        'run@../bundle.js#time=12:45:5:6',
+      ].join('\n'),
+    }
+    const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(attributes).toEqual({
+      'exception.message': 'Error: /proxy/https://cdn.test/app.js',
+      'exception.stacktrace': '    at run (proxy/https://cdn.test/app.js:2:3)\n    at dist/app.js:2:3\nrun@../bundle.js:5:6',
+    })
+  })
+
   it('removes queries and fragments from URLs in exception stack traces', () => {
     const stacktrace = [
       'Error: boom',
@@ -111,6 +146,13 @@ describe('BrowserUrlSpanProcessor', () => {
     } as unknown as ReadableSpan
     new BrowserUrlSpanProcessor().onEnd(span)
     expect(span.attributes).toEqual({ 'exception.stacktrace': "Error: GET 'https://api.example.com/x' failed" })
+  })
+
+  it('leaves repeated path delimiters and incomplete schemes alone', () => {
+    const message = '(/'.repeat(32000) + 'data:'.repeat(32000)
+    const span = { attributes: { 'exception.message': message }, events: [], links: [] } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(span.attributes['exception.message']).toBe(message)
   })
 
   it('handles a long run of closing punctuation in a stack trace in linear time', () => {

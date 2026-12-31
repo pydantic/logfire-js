@@ -65,7 +65,8 @@ import type { BrowserMetricsOptions, BrowserWebVitalsMetricOptions } from './bro
 import { startBrowserLongAnimationFrames } from './longAnimationFrames'
 import type { BrowserLongAnimationFramesOptions } from './longAnimationFrames'
 import { BrowserSessionReplayState, snapshotErrorForReplay, startBrowserSessionReplay } from './sessionReplay'
-import type { BrowserSessionReplayControl, BrowserSessionReplayOptions } from './sessionReplay'
+import type { BrowserSessionReplayControl, BrowserSessionReplayOptions, BrowserSessionReplayStopOptions } from './sessionReplay'
+import { startRouteHandoffs } from './routeHandoffs'
 import { observeDocumentPage, observeNavigatedPages, startBrowserWebVitals } from './webVitals'
 import type { BrowserWebVitalsOptions } from './webVitals'
 import { DocumentHideChunkingExporter } from './DocumentHideChunkingExporter'
@@ -75,7 +76,8 @@ import { keepFailedTraces } from './errorsProfile'
 import type { FrontendProfile } from './errorsProfile'
 import { installGlobalErrorCapture, ReportedErrors } from './globalErrors'
 import { installDocumentHideFlush } from './documentHideFlush'
-import { LogfireSpanProcessor } from './LogfireSpanProcessor'
+import type { GetUrlTemplate } from './LogfireSpanProcessor'
+import { HttpSpanNameProcessor, InteractionSpanNameProcessor, LogfireSpanProcessor } from './LogfireSpanProcessor'
 import {
   activateProviderGeneration,
   assertProviderLifecycleAvailable,
@@ -87,7 +89,7 @@ import {
   settleProviderCleanup,
 } from './providerLifecycle'
 import { assertBrowserReplayUrl, createTelemetryUrlPatterns, isBrowserReplayUrlValid } from './telemetryUrls'
-import { collapseUserInteractionSpans } from './userInteraction'
+import { collapseUserInteractionSpans, createUserInteractionInstrumentation, USER_INTERACTION_INSTRUMENTATION } from './userInteraction'
 import { startBrowserFrustration } from './browserFrustration'
 import { resolveBrowserFrustrationOptions } from './interactionFrustration'
 export type { BrowserFrustrationOptions } from './interactionFrustration'
@@ -105,8 +107,9 @@ export type {
 } from './browserSession'
 export type { BrowserMetricsOptions, BrowserWebVitalsMetricOptions } from './browserMetrics'
 export type { FrontendProfile } from './errorsProfile'
+export type { GetUrlTemplate } from './LogfireSpanProcessor'
 export type { BrowserLongAnimationFramesOptions } from './longAnimationFrames'
-export type { BrowserSessionReplayOptions } from './sessionReplay'
+export type { BrowserSessionReplayOptions, BrowserSessionReplayStopOptions } from './sessionReplay'
 export type { BrowserWebVitalsOptions } from './webVitals'
 export type { BrowserTracePersistenceOptions } from './RecoveringSpanExporter'
 
@@ -133,7 +136,17 @@ export interface BrowserSessionReplayHandle {
   readonly mode: 'full' | 'buffer' | 'off'
   readonly recording: boolean
   flush(): Promise<void>
-  stop(): Promise<void>
+  /**
+   * Load and start replay configured with `autoStart: false`, for example once the user consents.
+   * Calling it again, after an automatic start, or after `stop()` changes nothing.
+   */
+  start(): Promise<void>
+  /**
+   * Stop replay for this configuration; tracing continues. Replay does not restart. Pass
+   * `{ discard: true }` when consent is withdrawn, so buffered events are dropped instead of
+   * uploaded.
+   */
+  stop(options?: BrowserSessionReplayStopOptions): Promise<void>
 }
 
 export interface BrowserConfigureHandle {
@@ -180,6 +193,14 @@ export interface LogfireConfigOptions {
    * Defaults to false for browser since minified code produces unstable fingerprints.
    */
   errorFingerprinting?: boolean
+  /**
+   * Returns a low-cardinality template for a fetch or XHR request URL, such as `/projects/{id}`.
+   * A returned template is appended to the request span name and set as `url.template`. Without
+   * one, the span name is the method only, as the OpenTelemetry HTTP conventions require. The
+   * concrete path is always in the span message. Build the template from the origin and path
+   * only: `configureFrontend()` removes the query and fragment before the callback runs.
+   */
+  getUrlTemplate?: GetUrlTemplate
   /**
    * Controls JSON schema metadata for serialized object/array attributes.
    *
@@ -236,8 +257,8 @@ export interface LogfireConfigOptions {
    */
   resourceTiming?: BrowserResourceTimingOptions
   /**
-   * Early Access browser session replay options. Replay is disabled unless this
-   * is configured. Keep browser replay rollout behind an application flag.
+   * Browser session replay options (Beta). Replay is disabled unless this is
+   * configured.
    */
   sessionReplay?: false | BrowserSessionReplayOptions
   /**
@@ -321,7 +342,7 @@ export interface FrontendConfigOptions extends Omit<
   /** Additional trace exporter options. The frontend application owns the transport. */
   traceExporterConfig?: Omit<TraceExporterConfig, 'url' | 'headers'>
   /**
-   * Include query strings and fragments in standard URL attributes emitted by instrumentations.
+   * Include query strings and fragments in standard URL attributes, errors, and status messages.
    * Defaults to false. Enabling this can capture sensitive tokens in page and request URLs.
    * RUM page attributes and replay URLs have their own capture options.
    */
@@ -431,6 +452,17 @@ const MAX_PENDING_REPLAY_ERRORS = 10
 
 function defaultTraceExporterHeaders() {
   return {}
+}
+
+// The Node SDK throws on an invalid rate, but a throw here would stop the page that calls
+// configure(). A rate above 1 or NaN kept every trace and a negative one dropped every trace,
+// with no sign, so the browser warns and keeps every trace.
+function resolveHeadRate(head: number | undefined): number | undefined {
+  if (head === undefined || (head >= 0 && head <= 1)) {
+    return head
+  }
+  diag.warn(`logfire-browser: ignoring sampling.head ${String(head)}; expected a number between 0 and 1, so every trace is kept`)
+  return undefined
 }
 
 function resolveBrowserWebVitalsOptions(webVitals: RUMOptions['webVitals'] | undefined): BrowserWebVitalsOptions | undefined {
@@ -621,7 +653,14 @@ function startBrowserInstrumentations(options: {
   if (autoInstrumentationsConfig !== undefined) {
     let instrumentations: Instrumentation[] = []
     try {
-      instrumentations = getWebAutoInstrumentations(autoInstrumentationsConfig)
+      instrumentations = getWebAutoInstrumentations({
+        ...autoInstrumentationsConfig,
+        [USER_INTERACTION_INSTRUMENTATION]: { enabled: false },
+      })
+      const interaction = createUserInteractionInstrumentation(autoInstrumentationsConfig[USER_INTERACTION_INSTRUMENTATION])
+      if (interaction !== undefined) {
+        instrumentations.push(interaction)
+      }
       collapseUserInteractionSpans(instrumentations)
       unregisterAutoInstrumentations = registerInstrumentations({
         instrumentations,
@@ -728,7 +767,7 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
 
   diag.info('logfire-browser: starting')
 
-  const headRate = options.sampling?.head
+  const headRate = resolveHeadRate(options.sampling?.head)
   const sampler =
     headRate !== undefined && headRate < 1.0 ? new ParentBasedSampler({ root: new TraceIdRatioBasedSampler(headRate) }) : undefined
 
@@ -773,7 +812,16 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
   if (browserSessionManager !== undefined) {
     spanProcessors.push(new BrowserSessionSpanProcessor(browserSessionManager, browserSessionReplayState))
   }
-  spanProcessors.push(...(options.spanProcessors ?? []), spanProcessor)
+  // After the application's processors, so the URL policy has already sanitized the request URL
+  // that `getUrlTemplate` receives.
+  spanProcessors.push(
+    ...(options.spanProcessors ?? []),
+    new HttpSpanNameProcessor(options.getUrlTemplate),
+    new InteractionSpanNameProcessor(
+      browserSessionManager === undefined ? undefined : (url) => browserSessionManager.getUrlAttributes(url)?.path
+    ),
+    spanProcessor
+  )
 
   let tracerProvider: WebTracerProvider
   try {
@@ -791,7 +839,11 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
   }
 
   const sharedApiConfigSnapshot = snapshotSharedLogfireApiConfig()
+  // Assigned once frustration reporting starts. Its held signals must reach the provider before
+  // a flush, or a flush before an account switch would leave them to send later.
+  const heldFrustration: { flush?: () => void } = {}
   const flushNewestFirst = async () => {
+    heldFrustration.flush?.()
     await traceExporter.withNewestFirstFlush(async () => tracerProvider.forceFlush())
     await recoveringExporter?.forceFlush()
   }
@@ -869,9 +921,9 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
 
   let readySessionReplay: BrowserSessionReplayControl | undefined
   // Errors reported while replay loads, forwarded once it starts so that a startup error still
-  // promotes an error-sampled replay. Undefined once replay has settled or when it is not configured.
-  let pendingReplayErrors: { error: unknown; timestamp: number }[] | undefined =
-    sessionReplayOptions === undefined || browserSessionManager === undefined ? undefined : []
+  // promotes an error-sampled replay. Undefined before replay starts loading, once it has settled,
+  // and when it is not configured, so no error is kept before consent.
+  let pendingReplayErrors: { error: unknown; timestamp: number }[] | undefined
   const forwardPendingReplayErrors = (sessionReplay: BrowserSessionReplayControl | undefined) => {
     const pending = pendingReplayErrors ?? []
     pendingReplayErrors = undefined
@@ -881,24 +933,41 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
       }
     }
   }
-  const sessionReplayStartupPromise =
-    sessionReplayOptions === undefined || browserSessionManager === undefined
-      ? undefined
-      : startBrowserSessionReplay(sessionReplayOptions, browserSessionManager, browserSessionReplayState, {
-          capturesGlobalErrors,
-          metricUrl: browserMetricsOptions?.metricUrl,
-          traceUrl: options.traceUrl,
-        }).then((sessionReplay) => {
-          readySessionReplay = sessionReplay
-          forwardPendingReplayErrors(sessionReplay)
-          return sessionReplay
-        })
+  let replayStopped = false
+  let replayDiscarded = false
+  let sessionReplayStartupPromise: Promise<BrowserSessionReplayControl | undefined> | undefined
+  const startSessionReplayOnce = (): Promise<BrowserSessionReplayControl | undefined> | undefined => {
+    if (
+      sessionReplayStartupPromise !== undefined ||
+      replayStopped ||
+      sessionReplayOptions === undefined ||
+      browserSessionManager === undefined
+    ) {
+      return sessionReplayStartupPromise
+    }
+    pendingReplayErrors = []
+    sessionReplayStartupPromise = startBrowserSessionReplay(sessionReplayOptions, browserSessionManager, browserSessionReplayState, {
+      capturesGlobalErrors,
+      // A stop() while the package loads, such as withdrawn consent, must not attach the recorder.
+      isStopped: () => replayStopped,
+      metricUrl: browserMetricsOptions?.metricUrl,
+      traceUrl: options.traceUrl,
+    }).then((sessionReplay) => {
+      readySessionReplay = sessionReplay
+      forwardPendingReplayErrors(sessionReplay)
+      return sessionReplay
+    })
+    return sessionReplayStartupPromise
+  }
+  if (sessionReplayOptions?.autoStart !== false) {
+    // Startup reports its own failures and never rejects.
+    startSessionReplayOnce()?.catch(() => undefined)
+  }
 
   let replayOperationTail = Promise.resolve()
   let replayStopPromise: Promise<void> | undefined
-  let replayStopped = false
   const sessionReplayHandle: BrowserSessionReplayHandle | undefined =
-    sessionReplayStartupPromise === undefined
+    sessionReplayOptions === undefined || browserSessionManager === undefined
       ? undefined
       : {
           get mode() {
@@ -920,8 +989,16 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
             replayOperationTail = flushPromise
             return flushPromise
           },
+          start: async () => {
+            await startSessionReplayOnce()
+          },
           // eslint-disable-next-line @typescript-eslint/promise-function-async
-          stop() {
+          stop(stopOptions) {
+            if (stopOptions?.discard === true && !replayDiscarded) {
+              replayDiscarded = true
+              // Withdrawn consent does not wait behind a pending flush or a graceful stop.
+              readySessionReplay?.stop({ discard: true }).catch(() => undefined)
+            }
             if (replayStopPromise !== undefined) {
               return replayStopPromise
             }
@@ -930,7 +1007,7 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
             browserSessionReplayState.clear()
             replayStopPromise = replayOperationTail.then(async () => {
               const sessionReplay = await sessionReplayStartupPromise
-              await sessionReplay?.stop()
+              await (replayDiscarded ? sessionReplay?.stop({ discard: true }) : sessionReplay?.stop())
             })
             replayOperationTail = replayStopPromise
             return replayStopPromise
@@ -994,12 +1071,18 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
     webVitalsOptions?.reportSoftNavs === true && browserSessionManager !== undefined
       ? observeNavigatedPages(browserSessionManager)
       : undefined
+  // Synchronous, because an application can redirect before the Web Vitals module loads.
+  const routeHandoffs =
+    webVitalsOptions?.routeClock === true && browserSessionManager !== undefined
+      ? startRouteHandoffs({ sessionManager: browserSessionManager, tracer: tracerProvider.getTracer('logfire-web-vitals') })
+      : undefined
   const webVitalsStartupPromise =
     webVitalsOptions === undefined
       ? undefined
       : webVitalsMetricOptions === undefined
         ? startBrowserWebVitals({
             ...webVitalsOptions,
+            routeHandoffs,
             ...(browserSessionManager === undefined ? {} : { sessionManager: browserSessionManager }),
             tracer: tracerProvider.getTracer('logfire-web-vitals'),
           }).catch((error: unknown) => {
@@ -1012,6 +1095,7 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
               diag.warn('logfire-browser: browser metrics did not start; continuing Web Vitals with span reporting only')
               return startBrowserWebVitals({
                 ...webVitalsOptions,
+                routeHandoffs,
                 ...(browserSessionManager === undefined ? {} : { sessionManager: browserSessionManager }),
                 tracer: tracerProvider.getTracer('logfire-web-vitals'),
               })
@@ -1019,6 +1103,7 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
 
             return startBrowserWebVitals({
               ...webVitalsOptions,
+              routeHandoffs,
               metricRecorder: browserMetrics.createWebVitalsMetricRecorder(webVitalsMetricOptions),
               ...(browserSessionManager === undefined ? {} : { sessionManager: browserSessionManager }),
               tracer: tracerProvider.getTracer('logfire-web-vitals'),
@@ -1061,6 +1146,9 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
           }
         })()
       : undefined
+  if (stopFrustration !== undefined) {
+    heldFrustration.flush = stopFrustration.flushHeld
+  }
 
   let cleanupPromise: Promise<void> | undefined
 
@@ -1092,6 +1180,7 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
       stopFrustration?.()
       removeDocumentHideFlush()
       removeNavigatedPageObserver?.()
+      routeHandoffs?.stop()
       removeGlobalErrorCapture?.()
       if (logfireApiConfig.onReportError === onReportError) {
         logfireApiConfig.onReportError = previousOnReportError

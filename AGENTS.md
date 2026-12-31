@@ -15,7 +15,8 @@ This repository is the Pydantic Logfire JavaScript SDK monorepo. It provides Ope
 - `packages/logfire-browser` publishes `@pydantic/logfire-browser`, which adapts Logfire to browser tracing.
 - `packages/logfire-session-replay` publishes `@pydantic/logfire-session-replay`, the optional standalone rrweb recorder used by the browser package's session replay integration.
 - `packages/logfire-agent-sandboxes` publishes `@pydantic/logfire-agent-sandboxes`, which connects Node.js to Logfire Agent Sandboxes through the `MontyRemote` gRPC pool from the `@pydantic/monty` peer dependency. Its docs page (`docs/agent-sandboxes.md`) is hidden in navigation until the feature leaves beta.
-- `packages/logfire-ai-sdk-code-mode` publishes `@pydantic/logfire-ai-sdk-code-mode`, the code mode for the Vercel AI SDK: `codeMode()` gives an agent one `run_code` tool that runs Python in one sandbox session per run, with the agent's tools as the typed stubs pydantic-ai CodeMode shows the model. Its prompt (`src/prompt.ts`) and messages are ported from pydantic-ai at the pinned commit. `fixtures/signatures/` holds the parity fixtures, including pydantic-ai's whole `run_code` description: `vp test` with `UPDATE_FIXTURES=1` rewrites the generated ones, and `python3 scripts/render-fixtures.py` renders the expected output with pydantic-ai (`--ref main` checks for upstream changes).
+- `packages/logfire-ai-sdk-code-mode` publishes `@pydantic/logfire-ai-sdk-code-mode`, the code mode for the Vercel AI SDK: `codeMode()` gives an agent one `run_code` tool that runs Python in one sandbox session per run, with the agent's tools as the typed stubs pydantic-ai CodeMode shows the model. Its prompt (`src/prompt.ts`) and messages are ported from pydantic-ai at the pinned commit, except the `osPolicy` clock line, ported from a later commit, and the `sleep: 'zero'` sentence, which is this package's own (both noted in `src/prompt.ts`). `fixtures/signatures/` holds the parity fixtures, including pydantic-ai's whole `run_code` description: `vp test` with `UPDATE_FIXTURES=1` rewrites the generated ones, and `python3 scripts/render-fixtures.py` renders the expected output with pydantic-ai (`--ref main` checks for upstream changes).
+- `shared/browserUrlText.ts` scans URLs in text for both browser traces and session replay. Each package bundles it and applies its own redaction policy.
 - `vite.shared.ts` holds the build helpers every package config imports: `packageDefines()` stamps `PACKAGE_VERSION` and `PACKAGE_TIMESTAMP` from the package's own `package.json`, and `copyCjsDeclarations()` emits the `.d.cts` files.
 - `vite.config.ts` and `tsconfig.base.json` at the repository root hold the shared format, lint, task, and TypeScript configuration.
 - `examples/` contains runnable examples for Express, Next.js, Deno, Cloudflare Workers, browser usage, browser route grouping with React Router, TanStack Router, and Vue Router, Agent Sandboxes, and related integrations. `examples/agent-sandboxes` doubles as a smoke test (`pnpm run test:examples`) that relays to a local `monty subprocess` worker instead of Logfire. The router examples run in the Playwright browser acceptance suite (`packages/logfire-session-replay/browser-tests/router-examples.pw.ts`), so keep their routes and link names in sync with that test.
@@ -86,7 +87,15 @@ Add a changeset when a package-visible change needs a release note or version bu
 pnpm run changeset-add
 ```
 
-Merging a PR that contains a changeset releases it: the CI release job commits the version bump straight to `main` and publishes to npm. There is no Version Packages PR, so check the bump type in the changeset before merging.
+Merging a PR that contains a changeset releases it: the CI release job commits the version bump straight to `main` and stages the new versions on npm. There is no Version Packages PR, so check the bump type in the changeset before merging.
+
+Releases use npm staged publishing (`stagedPublishing` in `.changeset/config.json`). A staged version is not installable until a maintainer with publish access approves it with 2FA:
+
+- On npmjs.com, open the Staged Packages tab, check each version, and approve it. Batch approval takes several packages with one 2FA prompt; wait until validation finishes, because approval stays disabled until then.
+- Or use the CLI with an interactive npm login (OIDC tokens cannot approve): `npm stage list <package>`, then `npm stage approve <stage-id>`.
+- Approve `logfire` before the packages that depend on it, so a dependent version never resolves to an unapproved one.
+- The release job pushes the git tags and creates the GitHub releases when it stages, before approval. If you reject a staged version with `npm stage reject <stage-id>`, the next release run stages the same version again, because npm still lacks it. To drop it for good, merge a fix with a new changeset, and delete the rejected version's tag and GitHub release.
+- A brand-new package still needs its first publish from a local machine (see the comment in `.github/workflows/main.yml`). `changeset publish` stages that too; approve it the same way, or run `changeset publish --no-stage` to publish it directly.
 
 ## Architecture Notes
 

@@ -20,7 +20,16 @@ export interface BrowserSessionReplayRuntime {
   /** Present in replay packages that separate a DOM recording from its RUM session. */
   getRecordingId?(): string
   flush(): Promise<void>
-  stop(): Promise<void>
+  /** Replay packages without `start()` ignore `discard` and upload buffered events. */
+  stop(options?: BrowserSessionReplayStopOptions): Promise<void>
+}
+
+export interface BrowserSessionReplayStopOptions {
+  /**
+   * Drop buffered events and queued chunks instead of uploading them, for withdrawn consent. A
+   * request already on the wire completes. An older replay package without `start()` ignores it.
+   */
+  discard?: boolean
 }
 
 export interface BrowserSessionReplayControl {
@@ -30,7 +39,7 @@ export interface BrowserSessionReplayControl {
   captureError(error: unknown, options?: { timestamp?: number }): void
   getRecordingId?(): string
   flush(): Promise<void>
-  stop(): Promise<void>
+  stop(options?: BrowserSessionReplayStopOptions): Promise<void>
 }
 
 export interface BrowserSessionReplayPackageConfig {
@@ -43,6 +52,7 @@ export interface BrowserSessionReplayPackageConfig {
   onErrorSampleRate?: number
   maskAllText?: boolean
   maskAllInputs?: boolean
+  maskAllImages?: boolean
   maskTextSelector?: string
   blockSelector?: string
   flushIntervalMs?: number
@@ -71,8 +81,7 @@ export interface BrowserSessionReplayModule {
 }
 
 /**
- * Early Access browser session replay options. Keep browser replay rollout
- * behind an application flag.
+ * Browser session replay options (Beta).
  */
 export interface BrowserSessionReplayOptions {
   /**
@@ -96,12 +105,24 @@ export interface BrowserSessionReplayOptions {
    * Only restricted frontend application tokens are safe in browsers.
    */
   token?: string | (() => MaybePromise<string>)
+  /**
+   * Load and start replay with the rest of the SDK. Defaults to true. With
+   * `false`, replay is not loaded, records nothing, and keeps no reported
+   * errors until `sessionReplay.start()` is called on the configure handle, for
+   * example after the user consents to replay.
+   */
+  autoStart?: boolean
 
   sessionSampleRate?: number
   onErrorSampleRate?: number
 
   maskAllText?: boolean
   maskAllInputs?: boolean
+  /**
+   * Replace recorded image sources with a placeholder before upload. Defaults to the value of
+   * `maskAllText`. An older replay package ignores it and records image URLs.
+   */
+  maskAllImages?: boolean
   maskTextSelector?: string
   blockSelector?: string
 
@@ -174,11 +195,26 @@ export class BrowserSessionReplayState {
     }
     return { active: true, mode, ...(recordingId === undefined ? {} : { recordingId }) }
   }
+
+  /**
+   * Returns the id of a full recording that has not passed its minimum duration yet. `getState()`
+   * does not link spans to such a recording, because it can still end without an upload.
+   */
+  getPendingRecordingId(): string | undefined {
+    const replay = this.replay
+    if (replay?.recording !== true || replay.mode !== 'full' || replay.uploading !== false) {
+      return undefined
+    }
+    const recordingId = replay.getRecordingId?.()
+    return recordingId === undefined || recordingId.length === 0 ? undefined : recordingId
+  }
 }
 
 interface BrowserSessionReplayTelemetryOptions {
   /** The browser SDK captures global errors and forwards them through `captureError()`. */
   capturesGlobalErrors?: boolean
+  /** Whether replay was stopped while the package loaded, in which case it must not start. */
+  isStopped?: () => boolean
   metricUrl?: BrowserMetricsOptions['metricUrl'] | undefined
   traceUrl: string
 }
@@ -205,6 +241,9 @@ export async function startBrowserSessionReplay(
     }
 
     const replayModule = await options.load()
+    if (telemetryOptions.isStopped?.() === true) {
+      return undefined
+    }
     const replayConfig = createReplayConfig(options, browserSessionManager, telemetryOptions)
     const replay = replayModule.startSessionReplay(replayConfig)
     const wrappedReplay = wrapReplayRuntime(replay, replayState, options.onError)
@@ -258,6 +297,9 @@ function createReplayConfig(
   }
   if (options.maskAllInputs !== undefined) {
     config.maskAllInputs = options.maskAllInputs
+  }
+  if (options.maskAllImages !== undefined) {
+    config.maskAllImages = options.maskAllImages
   }
   if (options.maskTextSelector !== undefined) {
     config.maskTextSelector = options.maskTextSelector
@@ -424,16 +466,22 @@ function wrapReplayRuntime(
         safeReportError(onError, error)
       }
     },
-    stop: async () => {
-      stopPromise ??= (async () => {
+    stop: async (options) => {
+      const stopReplay = async (): Promise<void> => {
         try {
-          await replay.stop()
+          await (options === undefined ? replay.stop() : replay.stop(options))
         } catch (error) {
           safeReportError(onError, error)
         } finally {
           replayState.clear()
         }
-      })()
+      }
+      if (stopPromise === undefined) {
+        stopPromise = stopReplay()
+      } else if (options?.discard === true) {
+        // A discard can follow a graceful stop that is still uploading.
+        await stopReplay()
+      }
       return stopPromise
     },
   }

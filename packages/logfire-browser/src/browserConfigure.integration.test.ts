@@ -161,6 +161,7 @@ describe('public browser configure startup ordering', () => {
         '@opentelemetry/instrumentation-user-interaction': { enabled: false },
         '@opentelemetry/instrumentation-xml-http-request': { enabled: false },
       },
+      getUrlTemplate: (url) => (url.pathname === '/api/application' ? '/api/{name}' : undefined),
       metrics: {
         metricReaderConfig: { exportIntervalMillis: 60_000, exportTimeoutMillis: 1_000 },
         metricUrl: '/client-metrics',
@@ -195,6 +196,9 @@ describe('public browser configure startup ordering', () => {
       const spans = exporter.getFinishedSpans()
       expect(spans).toHaveLength(1)
       expect(JSON.stringify(spans[0]?.attributes)).toContain('/api/application')
+      expect(spans[0]?.name).toBe('HTTP GET /api/{name}')
+      expect(spans[0]?.attributes['url.template']).toBe('/api/{name}')
+      expect(spans[0]?.attributes['logfire.msg']).toBe('HTTP GET /api/application')
       for (const endpoint of ['client-traces', 'client-metrics', 'client-replay']) {
         expect(spans.some((span) => JSON.stringify(span.attributes).includes(endpoint))).toBe(false)
       }

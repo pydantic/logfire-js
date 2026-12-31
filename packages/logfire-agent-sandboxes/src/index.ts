@@ -54,7 +54,7 @@ type Metadata = () => Record<string, string> | Promise<Record<string, string>>
  */
 export async function agentSandboxes(options: AgentSandboxesOptions = {}): Promise<MontyRemote> {
   const { apiKey: passedApiKey, connectHeaders, metadata: passedMetadata, url: passedUrl, ...poolOptions } = options
-  const apiKey = [passedApiKey, process.env['LOGFIRE_API_KEY']].find((key) => key !== undefined && key !== '')
+  const apiKey = [passedApiKey?.trim(), process.env['LOGFIRE_API_KEY']?.trim()].find((key) => key !== undefined && key !== '')
   if (apiKey === undefined) {
     throw new AgentSandboxError(
       'Agent Sandboxes require a Logfire API key with the `project:execute_agent_sandboxes` scope. ' +

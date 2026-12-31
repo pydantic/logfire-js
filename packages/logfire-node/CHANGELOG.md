@@ -1,5 +1,121 @@
 # logfire
 
+## 0.27.7
+
+### Patch Changes
+
+- e103cb2: Give the spans for uncaught exceptions and unhandled rejections constant names, so error messages reach Logfire only in the fields that scrubbing covers. Before, a crash span took its name, `logfire.msg`, and `logfire.msg_template` from the error's message, and used the names below only for an empty message or a value that is not an `Error`. Now they are always `Uncaught error` for an uncaught exception and `Unhandled promise rejection` for an unhandled rejection. The message and stack trace stay in the exception attributes and the exception event.
+  
+  Update saved queries, alerts, and dashboards that match these spans by the error message in the span name: match on `exception.message` instead.
+  
+  SDK diagnostics (`diagLogLevel`) for these two hooks no longer print the error.
+
+## 0.27.6
+
+### Patch Changes
+
+- Updated dependencies [3aa147b]
+  - logfire@0.28.5
+
+## 0.27.5
+
+### Patch Changes
+
+- Updated dependencies [3fb7d83]
+  - logfire@0.28.4
+
+## 0.27.4
+
+### Patch Changes
+
+- Updated dependencies [8c37e40]
+  - logfire@0.28.3
+
+## 0.27.3
+
+### Patch Changes
+
+- Updated dependencies [08f7455]
+  - logfire@0.28.2
+
+## 0.27.2
+
+### Patch Changes
+
+- Updated dependencies [f1ee3ad]
+  - logfire@0.28.1
+
+## 0.27.1
+
+### Patch Changes
+
+- Updated dependencies [553fdc3]
+  - logfire@0.28.0
+
+## 0.27.0
+
+### Minor Changes
+
+- 63fa180: Treat a blank `LOGFIRE_SEND_TO_LOGFIRE` as unset. With the `if-token-present` default, Node.js now exports when a write token is available, including one from local project credentials. If you use a blank value to disable export, set `LOGFIRE_SEND_TO_LOGFIRE=false` before upgrading.
+
+### Patch Changes
+
+- 63fa180: Trim Logfire credentials and endpoint overrides before choosing a region or sending a request. Treat blank API keys as missing, and use the effective managed-variable API key for both authorization and region selection. Skip blank Node.js minimum levels and Node.js and Worker deployment environment labels. In Node.js, empty OpAMP settings no longer trigger a Fleet configuration-change warning when their effective values stay the same.
+- Updated dependencies [63fa180]
+- Updated dependencies [63fa180]
+  - logfire@0.27.0
+
+## 0.26.3
+
+### Patch Changes
+
+- Updated dependencies [c7e5fcc]
+  - logfire@0.26.5
+
+## 0.26.2
+
+### Patch Changes
+
+- 085fe3e: Keep mysql2 bound parameter values out of query text by default. `db.query.text` is not scrubbed, and the mysql2 instrumentation can format bound parameter values into it, so secrets passed as parameters could reach Logfire. The mysql2 instrumentation now runs with `maskStatement: true`, which leaves parameters as `?` and also masks quoted strings and numbers written into the SQL on a best-effort basis. Set `maskStatement: false` under `nodeAutoInstrumentations['@opentelemetry/instrumentation-mysql2']` to keep literals.
+
+## 0.26.1
+
+### Patch Changes
+
+- Updated dependencies [4a5cc45]
+  - logfire@0.26.4
+
+## 0.26.0
+
+### Minor Changes
+
+- 6e86b32: Let applications turn off single process listeners. `advanced.processHooks` now also takes an object with `beforeExit`, `sigterm`, `uncaughtException` and `unhandledRejection` keys, and a key that is left out stays on. For example, `{ sigterm: false }` lets the application's own `SIGTERM` handler drain work and export what it records, while Logfire keeps reporting uncaught exceptions and unhandled rejections. `true` and `false` keep their meaning.
+- 569d99e: Keep telemetry running while an application's `SIGTERM` handler drains work. When the application has its own `SIGTERM` listener, the SDK's listener now flushes instead of shutting the SDK down, so spans the handler records after waiting for timers or I/O are exported. The application owns shutdown: call `shutdown()` at the end of the handler before `process.exit()`, or let the event loop empty so `beforeExit` shuts the SDK down. When the SDK's listener is the only one, it still shuts down and re-emits the signal.
+
+## 0.25.0
+
+### Minor Changes
+
+- 9b571d5: Let applications own process shutdown. `configure()` installs listeners for `beforeExit`, `SIGTERM`, `uncaughtExceptionMonitor` and `unhandledRejection`. Its `SIGTERM` listener runs before a handler the application registers later and shuts the SDK down, so spans that handler recorded while it drained work, after waiting for timers or I/O, were lost, and its `unhandledRejection` listener kept Node from crashing. Set `advanced.processHooks: false` to install none of them; pass it on every `configure()` call. The application then calls `shutdown()` at the end of its own shutdown, and Node's default crash on an unhandled rejection applies. The default is unchanged.
+
+### Patch Changes
+
+- Updated dependencies [9b571d5]
+  - logfire@0.26.3
+
+## 0.24.0
+
+### Minor Changes
+
+- 5487d49: `configure()` now throws when `sampling.head` is outside `0` to `1` or is `NaN`, instead of keeping every trace for a value above `1` or `NaN` and dropping every trace for a negative one
+
+### Patch Changes
+
+- 134b53b: Treat a blank `LOGFIRE_BASE_URL` as unset, so the base URL falls back to local credentials or the token's region instead of becoming empty
+- 3db06cb: Trim whitespace around the value a `token` provider function returns. A trailing newline, such as one left by reading a secret file, made Node reject the `Authorization` header and drop every export.
+- Updated dependencies [134b53b]
+  - logfire@0.26.2
+
 ## 0.23.1
 
 ### Patch Changes

@@ -1,3 +1,5 @@
+import { replaceUrlsInText } from '../../../shared/browserUrlText'
+
 export function matchesUrlPatterns(url: string, patterns: readonly RegExp[]): boolean {
   return patterns.some((pattern) => new RegExp(pattern.source, pattern.flags).test(url))
 }
@@ -8,6 +10,56 @@ export type UrlTransform = (url: string) => string
 export function redactUrl(url: string, patterns: readonly RegExp[], baseUrl: string, transformUrl?: UrlTransform): string {
   const redacted = matchesUrlPatterns(url, patterns) ? stripQueryAndFragment(url, baseUrl) : url
   return transformUrl === undefined ? redacted : applyUrlTransform(redacted, transformUrl)
+}
+
+// Hash-routed apps put paths and queries in the fragment, such as `#/reset?token=...`, so only a
+// plain element id is allowed through, not any value that starts with `#`.
+const ELEMENT_ID_REFERENCE_PATTERN = /^#[\w.:-]*$/u
+
+/**
+ * Whether `value` is a same-document element reference, such as SVG `<use href="#icon">` or an
+ * `<a href="#section">` anchor. It loads nothing and names an element id that the recorded DOM
+ * already holds, so stripping its fragment only breaks playback.
+ */
+export function isElementIdReference(value: string): boolean {
+  return ELEMENT_ID_REFERENCE_PATTERN.test(value)
+}
+
+/**
+ * The element id fragment of `url` when it points into the page at `pageUrl`. rrweb keeps `#icon`
+ * as written only on SVG `<use>`; it resolves an anchor's `#section` against the page first.
+ */
+export function sameDocumentFragment(url: string, pageUrl: string): string | undefined {
+  try {
+    const target = new URL(url, pageUrl)
+    const page = new URL(pageUrl)
+    const fragment = target.hash
+    target.hash = ''
+    page.hash = ''
+    return fragment !== '' && target.href === page.href && isElementIdReference(fragment) ? fragment : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * The `#id` form of a stylesheet URL that names an element of the page at `pageUrl`. rrweb resolves
+ * `url(#blur)` in a `<style>` element as it resolves a relative path. So on the page
+ * `/app/live?tab=1` it records `/app/#blur`, without the page name and query.
+ */
+export function cssElementReference(url: string, pageUrl: string): string | undefined {
+  if (isElementIdReference(url)) {
+    return url
+  }
+  try {
+    const target = new URL(url, pageUrl)
+    const page = new URL(pageUrl)
+    const pageDirectory = page.pathname.slice(0, page.pathname.lastIndexOf('/') + 1)
+    const samePage = target.origin === page.origin && (target.pathname === page.pathname || target.pathname === pageDirectory)
+    return samePage && target.hash !== '' && isElementIdReference(target.hash) ? target.hash : undefined
+  } catch {
+    return undefined
+  }
 }
 
 // A failing transform keeps the built-in result, so a bug in it never restores a stripped query.
@@ -32,45 +84,13 @@ function stripQueryAndFragment(url: string, baseUrl: string): string {
   } catch {
     const [withoutQuery = url] = url.split('?')
     const [withoutHash = withoutQuery] = withoutQuery.split('#')
-    return withoutHash
+    // Splitting nested URLs can leave an incomplete authority. Without a parsed host
+    // we cannot distinguish userinfo from path text.
+    return withoutHash.includes('@') ? '[REDACTED]' : withoutHash
   }
 }
 
-// Runs to the next whitespace because a query string can contain parentheses and apostrophes.
-const TEXT_URL_PATTERN = /https?:\/\/[^\s"<>`]+/giu
-// Stack frames append `:line:column` to the script URL, and Chrome wraps the location in parentheses.
-const LOCATION_SUFFIX_PATTERN = /:\d+:\d+\)?$/u
-// Text such as `?next=https://...` holds a URL inside another URL's match.
-const EMBEDDED_URL_BOUNDARY_PATTERN = /(?=https?:\/\/)/iu
-// A V8 frame line starts with `at`; Firefox and Safari frames put `@` right before the URL.
-const V8_FRAME_LINE_PATTERN = /^\s*at\s/u
-
-// The location is kept only on a stack-frame line, so digits that end a query value elsewhere,
-// such as in a message, are not restored after the query is removed.
-function urlTextSuffix(match: string, isFrame: boolean): string {
-  const location = isFrame ? LOCATION_SUFFIX_PATTERN.exec(match)?.[0] : undefined
-  return location ?? closingPunctuation(match)
-}
-
-// Closing parentheses and quotes around a URL in prose are kept as punctuation. Scanned backwards
-// rather than with an unanchored regex, which retries a long run from every position.
-function closingPunctuation(match: string): string {
-  let start = match.length
-  while (start > 0 && (match[start - 1] === ')' || match[start - 1] === "'")) {
-    start--
-  }
-  return match.slice(start)
-}
-
-// Each embedded URL is tested on its own, so a pattern anchored to the start of a private URL still
-// matches it. Removing the outer query and fragment also removes the embedded URL they carry.
-function redactTextUrl(url: string, patterns: readonly RegExp[], baseUrl: string): string {
-  const matches =
-    matchesUrlPatterns(url, patterns) || url.split(EMBEDDED_URL_BOUNDARY_PATTERN).some((embedded) => matchesUrlPatterns(embedded, patterns))
-  return matches ? stripQueryAndFragment(url, baseUrl) : url
-}
-
-/** Redact each HTTP URL inside free text, such as a stack trace, that matches `patterns`. */
+/** Redact each recognized URL inside free text, such as a stack trace, that matches `patterns`. */
 export function redactUrlsInText(
   text: string,
   patterns: readonly RegExp[],
@@ -82,17 +102,12 @@ export function redactUrlsInText(
   if (patterns.length === 0) {
     return text
   }
-  // Line by line, so deciding whether a URL sits in a stack frame never rescans earlier text.
-  return text
-    .split('\n')
-    .map((line) => {
-      const isV8Frame = stackTrace && V8_FRAME_LINE_PATTERN.test(line)
-      return line.replace(TEXT_URL_PATTERN, (match: string, offset: number) => {
-        const suffix = urlTextSuffix(match, isV8Frame || (stackTrace && line[offset - 1] === '@'))
-        return `${redactTextUrl(match.slice(0, match.length - suffix.length), patterns, baseUrl)}${suffix}`
-      })
-    })
-    .join('\n')
+  return replaceUrlsInText(
+    text,
+    (url) => stripQueryAndFragment(url, baseUrl),
+    stackTrace,
+    (url) => matchesUrlPatterns(url, patterns)
+  )
 }
 
 /** Apply `redact` to each image candidate URL in a `srcset` value, keeping the descriptors. */

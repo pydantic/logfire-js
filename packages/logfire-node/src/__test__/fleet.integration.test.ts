@@ -1,23 +1,36 @@
 // `configure({ fleet })` against the real NodeSDK, with a fake Fleet client in place of
 // `@pydantic/logfire-fleet-otel`: what the SDK hands it, and how it runs when Fleet can't be joined.
-import type { ProxyTracerProvider } from '@opentelemetry/api'
 import type { Resource } from '@opentelemetry/resources'
 import type { Sampler, SpanProcessor } from '@opentelemetry/sdk-trace-base'
 
-import { trace } from '@opentelemetry/api'
+import { ProxyTracerProvider, trace } from '@opentelemetry/api'
 import { AlwaysOffSampler, AlwaysOnSampler, ParentBasedSampler, TraceIdRatioBasedSampler } from '@opentelemetry/sdk-trace-base'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import type { FleetClient, FleetHook, FleetOptions } from '../fleet'
 
-import { fleetLoader } from '../fleet'
+import { fleetLoader, fleetTarget } from '../fleet'
 import { configure, info, shutdown } from '../index'
 
 const base = { metrics: false as const, sendToLogfire: false, serviceName: 'fleet-itest' }
 
+it('compares empty Fleet environment settings the same as unset settings', () => {
+  const env = {
+    OTEL_OPAMP_ENDPOINT: '',
+    OTEL_OPAMP_HEADERS: '',
+    OTEL_OPAMP_HEARTBEAT_INTERVAL: '',
+    OTEL_OPAMP_STATE_DIR: '',
+  }
+  expect(fleetTarget({}, env)).toBe(fleetTarget({}, {}))
+})
+
 /** The tracer provider the SDK registered behind the global proxy: `NoopTracerProvider` before it starts. */
 function registeredProvider(): string {
-  return (trace.getTracerProvider() as ProxyTracerProvider).getDelegate().constructor.name
+  const provider = trace.getTracerProvider()
+  if (!(provider instanceof ProxyTracerProvider)) {
+    throw new Error('expected the global proxy tracer provider')
+  }
+  return provider.getDelegate().constructor.name
 }
 
 function recordingProcessor() {
@@ -112,7 +125,7 @@ describe('configure({ fleet })', () => {
     expect(warn).not.toHaveBeenCalled()
   })
 
-  it.each([
+  it.each<[string, string, Sampler]>([
     ['always_off', '', new AlwaysOffSampler()],
     ['always_on', '', new AlwaysOnSampler()],
     ['parentbased_always_off', '', new ParentBasedSampler({ root: new AlwaysOffSampler() })],

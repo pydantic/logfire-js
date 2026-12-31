@@ -1,6 +1,18 @@
 import { record } from '@rrweb/record'
 
-import { cutText, mayReferenceCssUrl, redactSrcset, redactUrl, redactUrlsInText, truncationSuffix } from './privacy'
+import { findCssReplacements, maskCssDeclarationValue, maskCssImageUrls, mayHoldCssImageUrl } from './cssImageUrls'
+import type { CssReplacement } from './cssImageUrls'
+import {
+  cssElementReference,
+  cutText,
+  isElementIdReference,
+  mayReferenceCssUrl,
+  redactSrcset,
+  redactUrl,
+  redactUrlsInText,
+  sameDocumentFragment,
+  truncationSuffix,
+} from './privacy'
 import type { UrlTransform } from './privacy'
 import { markSdkInternalError } from './sdkInternalError'
 import { CustomTag, EventType, IncrementalSource } from './types'
@@ -9,6 +21,8 @@ import type { RrwebEvent } from './types'
 // rrweb stores an iframe `src` as `rr_src` when it does not record the frame's document.
 const URL_ATTRIBUTE_NAMES = new Set(['action', 'background', 'cite', 'data', 'formaction', 'href', 'poster', 'rr_src', 'src', 'xlink:href'])
 const SRCSET_ATTRIBUTE_NAMES = new Set(['imagesrcset', 'srcset'])
+// SVG `<use>` and anchors point at elements of the same document through these attributes.
+const ELEMENT_REFERENCE_ATTRIBUTE_NAMES = new Set(['href', 'xlink:href'])
 const TEXT_ATTRIBUTE_NAMES = new Set([
   'alt',
   'aria-description',
@@ -16,6 +30,7 @@ const TEXT_ATTRIBUTE_NAMES = new Set([
   'aria-placeholder',
   'aria-roledescription',
   'aria-valuetext',
+  'content',
   'label',
   'placeholder',
   'title',
@@ -44,6 +59,44 @@ const UI_STATE_DATA_ATTRIBUTE_NAMES = new Set([
 // Flag values such as `data-expanded="true"` carry no personal data and are matched by selectors.
 const FLAG_DATA_ATTRIBUTE_VALUES = new Set(['', 'false', 'true'])
 const TEXT_VALUE_INPUT_TYPES = new Set(['button', 'reset', 'submit'])
+// Attributes that only ever load an image, whatever element carries them.
+const IMAGE_ONLY_ATTRIBUTE_NAMES = new Set(['background', 'imagesrcset', 'poster', 'srcset'])
+// A 1x1 gray PNG for an image whose natural size is not known yet. It stretches to whatever size the
+// element's attributes and CSS give it, and stays a single pixel when nothing sizes it, like an image
+// that has not loaded. A `data:` URL loads nothing from the network during playback.
+export const MASKED_IMAGE_SOURCE =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mO4cuUGAAUAAoG6haGKAAAAAElFTkSuQmCC'
+
+/**
+ * A gray placeholder with the natural size of the image it replaces. Playback then lays it out as
+ * the page laid out the image: authored `width` and `height`, CSS, and later changes to either still
+ * resize it, which fixed inline sizes would prevent.
+ */
+export function sizedImagePlaceholder(width: number, height: number): string {
+  const w = String(width)
+  const h = String(height)
+  return `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='${w}' height='${h}' viewBox='0 0 ${w} ${h}' preserveAspectRatio='none'%3E%3Crect width='100%25' height='100%25' fill='%23d4d4d8'/%3E%3C/svg%3E`
+}
+
+function imagePlaceholder(image: HTMLImageElement): string {
+  try {
+    return image.complete && image.naturalWidth > 0 && image.naturalHeight > 0
+      ? sizedImagePlaceholder(image.naturalWidth, image.naturalHeight)
+      : MASKED_IMAGE_SOURCE
+  } catch {
+    return MASKED_IMAGE_SOURCE
+  }
+}
+const SVG_NAMESPACE = 'http://www.w3.org/2000/svg'
+// rrweb's serialized node types for an element and a text node.
+const SERIALIZED_ELEMENT_NODE_TYPE = 2
+const SERIALIZED_TEXT_NODE_TYPE = 3
+// rrweb records stylesheet text that a script adds or changes through the CSSOM in these events.
+const STYLESHEET_SOURCES = new Set<unknown>([
+  IncrementalSource.StyleSheetRule,
+  IncrementalSource.StyleDeclaration,
+  IncrementalSource.AdoptedStyleSheet,
+])
 const MAX_ERROR_MESSAGE_LENGTH = 1024
 const MAX_ERROR_STACK_LENGTH = 8192
 // One inaccessible node can make rrweb throw on every mutation, so each distinct message is reported
@@ -82,6 +135,8 @@ export interface RecorderOptions {
   beforeUserActivity?: () => void
   maskAllText: boolean
   maskAllInputs: boolean
+  /** Replace image sources with a placeholder. Defaults to false. */
+  maskAllImages?: boolean
   maskTextSelector?: string
   blockSelector?: string
   checkoutEveryNms?: number
@@ -92,8 +147,36 @@ export interface RecorderOptions {
 
 interface SanitizeOptions {
   maskTextAttributes: boolean
+  maskImages: boolean
   patterns: RegExp[]
   transformUrl: UrlTransform | undefined
+  /** The live node that rrweb recorded under a serialized id. */
+  findNode: (id: number) => Node | undefined
+  /** Whether the recording holds an element with this `id`, so a reference to it reveals nothing new. */
+  recordsElementId: (elementId: string) => boolean
+  /** Send a sized placeholder for a masked image once it loads. */
+  sizeOnLoad: (image: HTMLImageElement) => void
+  /** The text of each `<style>` element that the current event records, read once per event. */
+  styleTexts: Map<Node, StyleText>
+}
+
+interface StyleText {
+  text: string
+  /** Where the text of each child text node starts in `text`. */
+  offsets: Map<Node, number>
+  /** The image URL replacements in `text`, found only when the element has more than one text node. */
+  replacements: CssReplacement[]
+}
+
+/** What image masking needs to know about the element that carries a set of attributes. */
+interface ElementContext {
+  tagName: string
+  isSVG: boolean
+  getAttribute: (name: string) => string | undefined
+  /** The live element, used to measure a masked image. */
+  findNode: () => Element | undefined
+  /** Whether the attributes describe a whole serialized element rather than an attribute mutation. */
+  serialized: boolean
 }
 
 export function startRecording(options: RecorderOptions): RecorderHandle {
@@ -102,13 +185,106 @@ export function startRecording(options: RecorderOptions): RecorderHandle {
   }
   const sanitizeOptions: SanitizeOptions = {
     maskTextAttributes: options.maskAllText,
+    maskImages: options.maskAllImages ?? false,
     patterns: options.redactUrlPatterns,
     transformUrl: options.transformUrl,
+    findNode: (id) => {
+      try {
+        return record.mirror.getNode(id) ?? undefined
+      } catch {
+        return undefined
+      }
+    },
+    recordsElementId: (elementId) => {
+      try {
+        const target = document.getElementById(elementId)
+        if (target === null || isBlockedElement(target, options.blockSelector)) {
+          return false
+        }
+        // rrweb keeps metadata with a negative id for a node that slimDOM leaves out, such as a
+        // script, and keeps the metadata of a node it no longer records, such as one moved into
+        // blocked content. A blocked element is recorded with only its size, in `rr_width`. The
+        // metadata keeps the attributes from when the node was recorded, so an `id` set later is
+        // not checked against it.
+        const meta = record.mirror.getMeta(target)
+        return (
+          meta !== null &&
+          meta.id >= 0 &&
+          record.mirror.getNode(meta.id) === target &&
+          'attributes' in meta &&
+          !('rr_width' in meta.attributes)
+        )
+      } catch {
+        return false
+      }
+    },
+    sizeOnLoad: (image) => {
+      sizeOnLoad(image)
+    },
+    styleTexts: new Map(),
+  }
+  // A masked image that loads after it was recorded, such as a lazy image or one a script adds, has
+  // no natural size until then. Its sized placeholder reaches playback as a `src` mutation on load.
+  const pendingImages = new Map<HTMLImageElement, () => void>()
+  let recording = true
+  const sizeOnLoad = (image: HTMLImageElement): void => {
+    if (pendingImages.has(image)) {
+      return
+    }
+    const finish = (event: Event): void => {
+      image.removeEventListener('load', finish)
+      image.removeEventListener('error', finish)
+      pendingImages.delete(image)
+      if (recording && event.type === 'load') {
+        emitImageSource(image)
+      }
+    }
+    image.addEventListener('load', finish)
+    image.addEventListener('error', finish)
+    pendingImages.set(image, () => {
+      image.removeEventListener('load', finish)
+      image.removeEventListener('error', finish)
+    })
+  }
+  // An image removed before it loads may never fire `load` or `error`, so it is released when it
+  // leaves the document rather than kept for the rest of the recording.
+  const releaseDetachedImages = (): void => {
+    for (const [image, removeListeners] of pendingImages) {
+      if (!image.isConnected) {
+        removeListeners()
+        pendingImages.delete(image)
+      }
+    }
+  }
+  const emitImageSource = (image: HTMLImageElement): void => {
+    try {
+      const id = record.mirror.getId(image)
+      const source = imagePlaceholder(image)
+      if (id < 0 || source === MASKED_IMAGE_SOURCE) {
+        return
+      }
+      options.emit({
+        type: EventType.IncrementalSnapshot,
+        timestamp: Date.now(),
+        data: {
+          source: IncrementalSource.Mutation,
+          texts: [],
+          attributes: [{ id, attributes: { src: source } }],
+          removes: [],
+          adds: [],
+        },
+      })
+    } catch (error) {
+      options.onError?.(error)
+    }
   }
   const reportedErrors = new Set<string>()
   const recordOptions: RrwebRecordOptions = {
     emit: (event) => {
       options.emit(sanitizeRecorderEvent(event, sanitizeOptions))
+      if (pendingImages.size > 0 && removesNodes(event)) {
+        releaseDetachedImages()
+      }
     },
     // rrweb catches errors in its observer callbacks only when an error handler is registered.
     // Without one, they reach the page's global error handler. Firefox throws `Permission denied to
@@ -172,6 +348,11 @@ export function startRecording(options: RecorderOptions): RecorderHandle {
 
   return {
     stop: () => {
+      recording = false
+      for (const removeListeners of pendingImages.values()) {
+        removeListeners()
+      }
+      pendingImages.clear()
       stop()
     },
     addCustomEvent: (tag, payload) => {
@@ -195,6 +376,7 @@ function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): Rrw
   if (typeof event.data !== 'object' || event.data === null) {
     return event
   }
+  options.styleTexts.clear()
 
   const data = event.data as Record<string, unknown>
   if (event.type === EventType.Custom) {
@@ -207,6 +389,11 @@ function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): Rrw
 
     const href = redactUrl(data['href'], options.patterns, window.location.href, options.transformUrl)
     return href === data['href'] ? event : { ...event, data: { ...data, href } }
+  }
+
+  if (event.type === EventType.IncrementalSnapshot && options.maskImages && STYLESHEET_SOURCES.has(data['source'])) {
+    const sanitizedData = sanitizeStylesheetData(data)
+    return sanitizedData === data ? event : { ...event, data: sanitizedData }
   }
 
   if (
@@ -280,11 +467,20 @@ function sanitizeSnapshotValue(value: unknown, options: SanitizeOptions): unknow
     return value
   }
 
-  const record = value as Record<string, unknown>
+  const node = value as Record<string, unknown>
   let changed = false
   const sanitized: Record<string, unknown> = {}
-  for (const [key, item] of Object.entries(record)) {
-    const next = key === 'attributes' && !Array.isArray(item) ? sanitizeAttributes(item, options) : sanitizeSnapshotValue(item, options)
+  for (const [key, item] of Object.entries(node)) {
+    let next: unknown
+    if (key === 'attributes' && !Array.isArray(item)) {
+      next = sanitizeAttributes(item, options, options.maskImages ? describeElement(node, item, options) : undefined)
+    } else if (options.maskImages && key === 'textContent' && node['type'] === SERIALIZED_TEXT_NODE_TYPE) {
+      next = maskStyleText(item, node['id'], options)
+    } else if (options.maskImages && key === 'texts' && Array.isArray(item)) {
+      next = mapPreservingIdentity(item, (text) => maskTextMutation(text, options))
+    } else {
+      next = sanitizeSnapshotValue(item, options)
+    }
     if (next !== item) {
       changed = true
     }
@@ -293,7 +489,7 @@ function sanitizeSnapshotValue(value: unknown, options: SanitizeOptions): unknow
   return changed ? sanitized : value
 }
 
-function sanitizeAttributes(value: unknown, options: SanitizeOptions): unknown {
+function sanitizeAttributes(value: unknown, options: SanitizeOptions, element: ElementContext | undefined): unknown {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return value
   }
@@ -302,14 +498,28 @@ function sanitizeAttributes(value: unknown, options: SanitizeOptions): unknown {
   const masksValue =
     options.maskTextAttributes && typeof attributes['type'] === 'string' && TEXT_VALUE_INPUT_TYPES.has(attributes['type'].toLowerCase())
   let changed = false
+  let maskedImage = false
   const sanitized: Record<string, unknown> = {}
   for (const [name, attributeValue] of Object.entries(attributes)) {
     const lowerName = name.toLowerCase()
-    const next = masksValue && lowerName === 'value' ? maskText(attributeValue) : sanitizeAttribute(lowerName, attributeValue, options)
+    let next: unknown
+    if (element !== undefined && typeof attributeValue === 'string' && attributeValue.length > 0 && loadsImage(element, lowerName)) {
+      next = IMAGE_ONLY_ATTRIBUTE_NAMES.has(lowerName) ? '' : MASKED_IMAGE_SOURCE
+      maskedImage = true
+    } else if (masksValue && lowerName === 'value') {
+      next = maskText(attributeValue)
+    } else {
+      next = sanitizeAttribute(lowerName, attributeValue, options)
+    }
     if (next !== attributeValue) {
       changed = true
     }
     sanitized[name] = next
+  }
+  // An image can get its source from `srcset` or a `<picture>` source alone, so every serialized
+  // image, and every image whose source changes, gets a placeholder `src`.
+  if (element?.tagName === 'img' && !element.isSVG && (element.serialized || maskedImage)) {
+    changed = setImagePlaceholder(sanitized, element, options) || changed
   }
   return changed ? sanitized : value
 }
@@ -317,11 +527,27 @@ function sanitizeAttributes(value: unknown, options: SanitizeOptions): unknown {
 function sanitizeAttribute(name: string, value: unknown, options: SanitizeOptions): unknown {
   const redact = (url: string) => redactUrl(url, options.patterns, window.location.href, options.transformUrl)
   if (name === 'style') {
-    // `redactUrlPatterns: []` without a transform keeps raw URLs, so styles are kept too.
-    return options.patterns.length > 0 || options.transformUrl !== undefined ? sanitizeStyle(value) : value
+    // `redactUrlPatterns: []` without a transform keeps raw URLs, so styles are kept too, unless
+    // images are masked: a style URL can load a background image.
+    return options.maskImages || options.patterns.length > 0 || options.transformUrl !== undefined ? sanitizeStyle(value) : value
+  }
+  // rrweb inlines the rules of a `<style>` element and of a readable linked stylesheet here.
+  if (name === '_csstext') {
+    return options.maskImages ? maskStylesheet(value) : value
   }
   if (typeof value !== 'string') {
     return value
+  }
+  // Nested HTML bypasses rrweb's text and input masks. Ping endpoints have no playback role.
+  if (name === 'srcdoc' || name === 'ping') {
+    return ''
+  }
+  if (ELEMENT_REFERENCE_ATTRIBUTE_NAMES.has(name)) {
+    const reference = keptElementReference(value, options)
+    if (reference !== undefined) {
+      // `transformUrl` runs last and its result is used as is, so it stays the final privacy control.
+      return redactUrl(reference, [], window.location.href, options.transformUrl)
+    }
   }
   if (URL_ATTRIBUTE_NAMES.has(name)) {
     return redact(value)
@@ -333,6 +559,111 @@ function sanitizeAttribute(name: string, value: unknown, options: SanitizeOption
     return maskText(value)
   }
   return value
+}
+
+// Removing the fragment of `#icon` leaves the page URL, so SVG sprite icons render blank. rrweb
+// keeps `#icon` as written on `<use>` but makes an anchor's `#section` absolute, so both forms keep
+// their fragment when the recording holds the element it names.
+function keptElementReference(value: string, options: SanitizeOptions): string | undefined {
+  const baseUrl = window.location.href
+  const fragment = isElementIdReference(value) ? value : sameDocumentFragment(value, baseUrl)
+  if (fragment === undefined) {
+    return undefined
+  }
+  const elementId = fragment.slice(1)
+  if (elementId !== '' && !options.recordsElementId(elementId)) {
+    return undefined
+  }
+  if (fragment === value) {
+    return value
+  }
+  // The page part goes through the patterns as usual, so a query on the page URL is still removed.
+  const page = redactUrl(value, options.patterns, baseUrl)
+  return page.includes('#') ? page : `${page}${fragment}`
+}
+
+// Mirrors rrweb's check for the default `rr-block` class and `blockSelector`, on the element and
+// its ancestors.
+function isBlockedElement(element: Element, blockSelector: string | undefined): boolean {
+  return (
+    element.closest('.rr-block') !== null ||
+    (blockSelector !== undefined && blockSelector.length > 0 && element.closest(blockSelector) !== null)
+  )
+}
+
+function describeElement(node: Record<string, unknown>, attributes: unknown, options: SanitizeOptions): ElementContext | undefined {
+  const id = node['id']
+  const findNode = (): Element | undefined => {
+    const live = typeof id === 'number' ? options.findNode(id) : undefined
+    return live?.nodeType === 1 ? (live as Element) : undefined
+  }
+  if (node['type'] === SERIALIZED_ELEMENT_NODE_TYPE && typeof node['tagName'] === 'string') {
+    const serializedAttributes = attributes as Record<string, unknown>
+    return {
+      tagName: node['tagName'].toLowerCase(),
+      isSVG: node['isSVG'] === true,
+      getAttribute: (name) => {
+        const attributeValue = serializedAttributes[name]
+        return typeof attributeValue === 'string' ? attributeValue : undefined
+      },
+      findNode,
+      serialized: true,
+    }
+  }
+  const liveElement = findNode()
+  if (liveElement !== undefined) {
+    return {
+      tagName: liveElement.localName.toLowerCase(),
+      isSVG: liveElement.namespaceURI === SVG_NAMESPACE,
+      getAttribute: (name) => liveElement.getAttribute(name) ?? undefined,
+      findNode: () => liveElement,
+      serialized: false,
+    }
+  }
+  // An attribute mutation whose element rrweb no longer maps. Its `src` is masked, because it may
+  // load an image.
+  return { tagName: '', isSVG: false, getAttribute: () => undefined, findNode: () => undefined, serialized: false }
+}
+
+function loadsImage(element: ElementContext, name: string): boolean {
+  if (IMAGE_ONLY_ATTRIBUTE_NAMES.has(name)) {
+    return true
+  }
+  const { tagName } = element
+  if (name === 'src') {
+    return tagName === 'img' || tagName === '' || (tagName === 'input' && element.getAttribute('type')?.toLowerCase() === 'image')
+  }
+  if (name === 'href' || name === 'xlink:href') {
+    return (
+      (element.isSVG && (tagName === 'image' || tagName === 'feimage')) ||
+      (tagName === 'link' && element.getAttribute('as')?.toLowerCase() === 'image')
+    )
+  }
+  return false
+}
+
+function setImagePlaceholder(attributes: Record<string, unknown>, element: ElementContext, options: SanitizeOptions): boolean {
+  const node = element.findNode()
+  const image = node?.localName === 'img' ? (node as HTMLImageElement) : undefined
+  const source = image === undefined ? MASKED_IMAGE_SOURCE : imagePlaceholder(image)
+  // The final size of an image that is still loading, even one with a provisional size from its alt
+  // text or padding, is only known once it loads.
+  if (image !== undefined && !image.complete) {
+    options.sizeOnLoad(image)
+  }
+  if (attributes['src'] === source) {
+    return false
+  }
+  attributes['src'] = source
+  return true
+}
+
+function removesNodes(event: RrwebEvent): boolean {
+  if (event.type !== EventType.IncrementalSnapshot || typeof event.data !== 'object' || event.data === null) {
+    return false
+  }
+  const data = event.data as { source?: unknown; removes?: unknown }
+  return data.source === IncrementalSource.Mutation && Array.isArray(data.removes) && data.removes.length > 0
 }
 
 function isTextAttribute(name: string, value: string): boolean {
@@ -353,7 +684,7 @@ function isTextAttribute(name: string, value: string): boolean {
 // style as a map of changed properties, where a value with a priority is a `[value, priority]` pair.
 function sanitizeStyle(value: unknown): unknown {
   if (typeof value === 'string') {
-    return mayReferenceCssUrl(value) ? '' : value
+    return mayReferenceCssUrl(value) || maskStylesheet(value) !== value ? '' : value
   }
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return value
@@ -362,7 +693,10 @@ function sanitizeStyle(value: unknown): unknown {
   const sanitized: Record<string, unknown> = {}
   for (const [property, propertyValue] of Object.entries(value as Record<string, unknown>)) {
     const propertyText = Array.isArray(propertyValue) ? (propertyValue as unknown[])[0] : propertyValue
-    const next = typeof propertyText === 'string' && mayReferenceCssUrl(propertyText) ? '' : propertyValue
+    const next =
+      typeof propertyText === 'string' && (mayReferenceCssUrl(propertyText) || maskDeclaration(property, propertyText) !== propertyText)
+        ? ''
+        : propertyValue
     if (next !== propertyValue) {
       changed = true
     }
@@ -370,6 +704,147 @@ function sanitizeStyle(value: unknown): unknown {
   }
   return changed ? sanitized : value
 }
+
+function maskDeclaration(property: string, value: string): string {
+  const pageUrl = window.location.href
+  return maskCssDeclarationValue(property, value, MASKED_IMAGE_SOURCE, (url) => cssElementReference(url, pageUrl))
+}
+
+function maskStylesheet(value: unknown): unknown {
+  if (typeof value !== 'string') {
+    return value
+  }
+  const pageUrl = window.location.href
+  return maskCssImageUrls(value, MASKED_IMAGE_SOURCE, (url) => cssElementReference(url, pageUrl))
+}
+
+// rrweb records the text of a `<style>` element as a text node. Its serialized form does not say
+// that its parent is a `<style>`, so the recorder looks at the live node. A text node that rrweb no
+// longer maps is masked, because it may be stylesheet text.
+function maskStyleText(value: unknown, id: unknown, options: SanitizeOptions): unknown {
+  if (typeof value !== 'string' || value === '') {
+    return value
+  }
+  const maskAlone = (): string => (mayHoldCssImageUrl(value) ? (maskStylesheet(value) as string) : value)
+  const live = typeof id === 'number' ? options.findNode(id) : undefined
+  if (live === undefined) {
+    return maskAlone()
+  }
+  const parent = live.parentNode
+  if (parent?.nodeType !== 1 || (parent as Element).localName.toLowerCase() !== 'style') {
+    return value
+  }
+  const style = readStyleText(parent, options)
+  const start = style.offsets.get(live)
+  if (start === undefined || style.offsets.size === 1) {
+    return maskAlone()
+  }
+  return maskStyleTextPart(value, (live as CharacterData).data, start, style) ?? maskAlone()
+}
+
+// Playback joins the text nodes of a `<style>` element, so a URL can start in one text node and end
+// in the next, and neither part alone looks like a URL. The recorder scans the joined text and maps
+// each replacement onto the text nodes that it spans. The text node where a replacement starts holds
+// its new text, and the next text nodes leave out the rest of it. Returns undefined when no
+// replacement falls in this text node.
+function maskStyleTextPart(value: string, data: string, start: number, style: StyleText): string | undefined {
+  // rrweb masks the text itself when all text is masked, and masked text holds no URL.
+  if (MASKED_TEXT_PATTERN.test(value)) {
+    return value
+  }
+  const end = start + data.length
+  let result = ''
+  let copiedUntil = start
+  let matched = false
+  for (const replacement of style.replacements) {
+    if (replacement.end <= start || replacement.start >= end) {
+      continue
+    }
+    if (replacement.start >= start) {
+      result += style.text.slice(copiedUntil, replacement.start) + replacement.text
+    }
+    copiedUntil = Math.min(end, replacement.end)
+    matched = true
+  }
+  return matched ? result + style.text.slice(copiedUntil, end) : undefined
+}
+
+function readStyleText(style: Node, options: SanitizeOptions): StyleText {
+  const cached = options.styleTexts.get(style)
+  if (cached !== undefined) {
+    return cached
+  }
+  let text = ''
+  const offsets = new Map<Node, number>()
+  for (const child of Array.from(style.childNodes)) {
+    if (child.nodeType === 3) {
+      offsets.set(child, text.length)
+      text += (child as CharacterData).data
+    }
+  }
+  const pageUrl = window.location.href
+  const replacements = offsets.size > 1 ? findCssReplacements(text, MASKED_IMAGE_SOURCE, (url) => cssElementReference(url, pageUrl)) : []
+  const styleText = { offsets, replacements, text }
+  options.styleTexts.set(style, styleText)
+  return styleText
+}
+
+function maskTextMutation(value: unknown, options: SanitizeOptions): unknown {
+  if (typeof value !== 'object' || value === null) {
+    return value
+  }
+  const text = value as Record<string, unknown>
+  const masked = maskStyleText(text['value'], text['id'], options)
+  return masked === text['value'] ? value : { ...text, value: masked }
+}
+
+// A rule change carries no context of the rule that holds it, so a `src` set on an `@font-face`
+// rule through `style.setProperty()` is masked like any other URL.
+function sanitizeStylesheetData(data: Record<string, unknown>): Record<string, unknown> {
+  const maskRule = (value: unknown): unknown => replaceField(value, 'rule', maskStylesheet)
+  const next: Record<string, unknown> = {
+    adds: mapArray(data['adds'], maskRule),
+    replace: maskStylesheet(data['replace']),
+    replaceSync: maskStylesheet(data['replaceSync']),
+    set: maskDeclarationChange(data['set']),
+    styles: mapArray(data['styles'], (style) => replaceField(style, 'rules', (rules) => mapArray(rules, maskRule))),
+  }
+  let sanitized: Record<string, unknown> | undefined
+  for (const [key, value] of Object.entries(next)) {
+    if (value !== data[key]) {
+      sanitized ??= { ...data }
+      sanitized[key] = value
+    }
+  }
+  return sanitized ?? data
+}
+
+function maskDeclarationChange(set: unknown): unknown {
+  const property = typeof set === 'object' && set !== null ? (set as Record<string, unknown>)['property'] : undefined
+  return replaceField(set, 'value', (value) =>
+    typeof property === 'string' && typeof value === 'string' ? maskDeclaration(property, value) : maskStylesheet(value)
+  )
+}
+
+function replaceField(value: unknown, key: string, map: (field: unknown) => unknown): unknown {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return value
+  }
+  const record = value as Record<string, unknown>
+  const field = map(record[key])
+  return field === record[key] ? value : { ...record, [key]: field }
+}
+
+function mapArray(value: unknown, map: (item: unknown) => unknown): unknown {
+  return Array.isArray(value) ? mapPreservingIdentity(value, map) : value
+}
+
+function mapPreservingIdentity(items: unknown[], map: (item: unknown) => unknown): unknown[] {
+  const mapped = items.map(map)
+  return mapped.some((item, index) => item !== items[index]) ? mapped : items
+}
+
+const MASKED_TEXT_PATTERN = /^[\s*]*$/u
 
 // Matches rrweb's text masking, which keeps whitespace so masked layout stays close to the original.
 function maskText(value: unknown): unknown {

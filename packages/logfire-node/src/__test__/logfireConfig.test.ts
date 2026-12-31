@@ -144,7 +144,7 @@ describe('logfire config', () => {
   })
 
   it('reads LOGFIRE_API_KEY for remote variables', () => {
-    process.env['LOGFIRE_API_KEY'] = 'lf-env-api-key'
+    process.env['LOGFIRE_API_KEY'] = ' lf-env-api-key\n'
 
     configure({
       advanced: { baseUrl: 'https://example.com' },
@@ -157,6 +157,23 @@ describe('logfire config', () => {
     expect(logfireConfig.apiKey).toBe('lf-env-api-key')
     expect(logfireConfig.variables).toEqual({ polling: false, sse: false })
     expect(logfireConfig.variablesBaseUrl).toBe('https://example.com')
+  })
+
+  it('treats a blank LOGFIRE_API_KEY as missing for remote variables', () => {
+    process.env['LOGFIRE_API_KEY'] = '  '
+
+    expect(() => {
+      configure({ variables: {} })
+    }).toThrow('Remote variables require an API key. Set LOGFIRE_API_KEY or pass apiKey to configure().')
+  })
+
+  it.each(['  ', 'pylf_v1_us_env123'])('uses the provider API key and its region with LOGFIRE_API_KEY=%j', (envKey) => {
+    process.env['LOGFIRE_API_KEY'] = envKey
+
+    configure({ variables: { apiKey: ' pylf_v1_eu_option123 ', polling: false, sse: false } })
+
+    expect(logfireConfig.apiKey).toBe('pylf_v1_eu_option123')
+    expect(logfireConfig.variablesBaseUrl).toBe('https://logfire-eu.pydantic.dev')
   })
 
   it('stores local and disabled variables config explicitly', () => {
@@ -183,6 +200,55 @@ describe('logfire config', () => {
     configure({ resourceAttributes })
 
     expect(logfireConfig.resourceAttributes).toBe(resourceAttributes)
+  })
+
+  it('masks mysql2 statement literals by default', () => {
+    configure({})
+
+    expect(logfireConfig.nodeAutoInstrumentations).toEqual({
+      '@opentelemetry/instrumentation-fs': { enabled: false },
+      '@opentelemetry/instrumentation-mysql2': { maskStatement: true },
+    })
+  })
+
+  it('keeps mysql2 masking when a custom auto-instrumentation map omits it', () => {
+    configure({
+      nodeAutoInstrumentations: {
+        '@opentelemetry/instrumentation-http': { enabled: false },
+        '@opentelemetry/instrumentation-mysql2': { enabled: true },
+      },
+    })
+
+    expect(logfireConfig.nodeAutoInstrumentations).toEqual({
+      '@opentelemetry/instrumentation-http': { enabled: false },
+      '@opentelemetry/instrumentation-mysql2': { enabled: true, maskStatement: true },
+    })
+  })
+
+  it('treats an undefined mysql2 maskStatement as unset', () => {
+    // A JavaScript caller can forward an unset option, which `exactOptionalPropertyTypes` rejects.
+    const forwardedConfig = { maskStatement: undefined } as unknown as { maskStatement?: boolean }
+    configure({
+      nodeAutoInstrumentations: {
+        '@opentelemetry/instrumentation-mysql2': forwardedConfig,
+      },
+    })
+
+    expect(logfireConfig.nodeAutoInstrumentations).toEqual({
+      '@opentelemetry/instrumentation-mysql2': { maskStatement: true },
+    })
+  })
+
+  it('lets the auto-instrumentation map turn mysql2 masking off', () => {
+    configure({
+      nodeAutoInstrumentations: {
+        '@opentelemetry/instrumentation-mysql2': { maskStatement: false },
+      },
+    })
+
+    expect(logfireConfig.nodeAutoInstrumentations).toEqual({
+      '@opentelemetry/instrumentation-mysql2': { maskStatement: false },
+    })
   })
 
   it('passes jsonSchema config to the shared API', () => {
@@ -380,6 +446,22 @@ describe('logfire config', () => {
     }
   })
 
+  it('ignores blank minimum levels and deployment environments', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    vi.stubEnv('LOGFIRE_ENVIRONMENT', ' ')
+    process.env['LOGFIRE_MIN_LEVEL'] = ' '
+    try {
+      configure({ sendToLogfire: false })
+
+      expect(logfireConfig.minLevel).toBeUndefined()
+      expect(logfireConfig.deploymentEnvironment).toBeUndefined()
+      expect(warn).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllEnvs()
+      warn.mockRestore()
+    }
+  })
+
   it('supports a token provider without resolving it during configure', async () => {
     const tokenProvider = vi.fn<() => Promise<string>>().mockResolvedValue('Bearer user-token')
 
@@ -403,8 +485,20 @@ describe('logfire config', () => {
     expect(tokenProvider).toHaveBeenCalledTimes(1)
   })
 
+  it('trims whitespace around the value a token provider returns', async () => {
+    configure({
+      advanced: { baseUrl: 'https://proxy.example.com' },
+      token: () => 'pylf_v1_us_abc123\n',
+    })
+
+    if (typeof logfireConfig.authorizationHeaders !== 'function') {
+      throw new Error('expected authorization headers provider')
+    }
+    await expect(logfireConfig.authorizationHeaders()).resolves.toEqual({ Authorization: 'pylf_v1_us_abc123' })
+  })
+
   it('uses LOGFIRE_BASE_URL for a token provider', () => {
-    process.env['LOGFIRE_BASE_URL'] = 'https://proxy.example.com/'
+    process.env['LOGFIRE_BASE_URL'] = ' https://proxy.example.com/\n'
 
     configure({
       token: () => 'Bearer user-token',
@@ -431,6 +525,26 @@ describe('logfire config', () => {
     expect(logfireConfig.baseUrl).toBe('')
   })
 
+  it('treats a blank LOGFIRE_SEND_TO_LOGFIRE as unset', () => {
+    process.env['LOGFIRE_SEND_TO_LOGFIRE'] = ''
+    configure({ token: 'pylf_v1_eu_abc123' })
+
+    expect(logfireConfig.sendToLogfire).toBe(true)
+    expect(logfireConfig.traceExporterUrl).toBe('https://logfire-eu.pydantic.dev/v1/traces')
+
+    process.env['LOGFIRE_SEND_TO_LOGFIRE'] = ' '
+    configure({ advanced: { baseUrl: 'https://proxy.example.com' }, token: () => 'pylf_v1_eu_abc123' })
+
+    expect(logfireConfig.sendToLogfire).toBe(true)
+    expect(logfireConfig.baseUrl).toBe('https://proxy.example.com')
+
+    const emptyDir = mkdtempSync(join(tmpdir(), 'logfire-config-'))
+    tmpDirs.push(emptyDir)
+    configure({ dataDir: emptyDir })
+
+    expect(logfireConfig.sendToLogfire).toBe(false)
+  })
+
   it('uses local project credentials when no explicit or environment token is set', () => {
     const dataDir = makeCredentialsDir({
       logfire_api_url: 'https://local.example.com/',
@@ -448,6 +562,24 @@ describe('logfire config', () => {
     expect(logfireConfig.authorizationHeaders).toEqual({ Authorization: 'local-token' })
   })
 
+  it('uses local credentials with a blank export setting and honors an explicit opt-out', () => {
+    const dataDir = makeCredentialsDir({
+      logfire_api_url: 'https://local.example.com/',
+      project_name: 'local-project',
+      project_url: 'https://example.com/project',
+      token: 'local-token',
+    })
+
+    process.env['LOGFIRE_SEND_TO_LOGFIRE'] = ''
+    configure({ dataDir })
+    expect(logfireConfig.sendToLogfire).toBe(true)
+    expect(logfireConfig.traceExporterUrl).toBe('https://local.example.com/v1/traces')
+
+    process.env['LOGFIRE_SEND_TO_LOGFIRE'] = 'false'
+    configure({ dataDir })
+    expect(logfireConfig.sendToLogfire).toBe(false)
+  })
+
   it('lets explicit and environment tokens override local credentials', () => {
     const dataDir = makeCredentialsDir({
       logfire_api_url: 'https://local.example.com',
@@ -462,11 +594,36 @@ describe('logfire config', () => {
     expect(logfireConfig.baseUrl).toBe('https://explicit.example.com')
 
     process.env['LOGFIRE_TOKEN'] = 'env-token'
-    process.env['LOGFIRE_BASE_URL'] = 'https://env.example.com'
+    process.env['LOGFIRE_BASE_URL'] = ' https://env.example.com/\n'
     configure({ dataDir })
 
     expect(logfireConfig.token).toBe('env-token')
     expect(logfireConfig.baseUrl).toBe('https://env.example.com')
+  })
+
+  it('treats a blank LOGFIRE_BASE_URL as unset', () => {
+    process.env['LOGFIRE_BASE_URL'] = ''
+    process.env['LOGFIRE_API_KEY'] = 'pylf_v1_eu_key'
+    configure({ token: 'pylf_v1_eu_abc123' })
+
+    expect(logfireConfig.traceExporterUrl).toBe('https://logfire-eu.pydantic.dev/v1/traces')
+    expect(logfireConfig.variablesBaseUrl).toBe('https://logfire-eu.pydantic.dev')
+
+    delete process.env['LOGFIRE_API_KEY']
+    const dataDir = makeCredentialsDir({
+      logfire_api_url: 'https://local.example.com',
+      project_name: 'local-project',
+      project_url: 'https://example.com/project',
+      token: 'local-token',
+    })
+    configure({ dataDir })
+
+    expect(logfireConfig.baseUrl).toBe('https://local.example.com')
+
+    process.env['LOGFIRE_BASE_URL'] = ' '
+    expect(() => {
+      configure({ token: () => 'pylf_v1_eu_abc123' })
+    }).toThrow('advanced.baseUrl or LOGFIRE_BASE_URL is required when token is a function.')
   })
 
   it('trims whitespace around a token before reading its region or sending it', () => {
@@ -558,6 +715,45 @@ describe('logfire config', () => {
         },
       })
     }).toThrow('Remote variables require an API key')
+  })
+
+  describe('process hooks', () => {
+    const allOn = { beforeExit: true, sigterm: true, uncaughtException: true, unhandledRejection: true }
+    const allOff = { beforeExit: false, sigterm: false, uncaughtException: false, unhandledRejection: false }
+
+    it('defaults to all listeners on', () => {
+      configure({ sendToLogfire: false })
+      expect(logfireConfig.processHooks).toEqual(allOn)
+    })
+
+    it('turns all listeners on with true', () => {
+      configure({ advanced: { processHooks: true }, sendToLogfire: false })
+      expect(logfireConfig.processHooks).toEqual(allOn)
+    })
+
+    it('turns all listeners off with false', () => {
+      configure({ advanced: { processHooks: false }, sendToLogfire: false })
+      expect(logfireConfig.processHooks).toEqual(allOff)
+    })
+
+    it('treats a missing key in the object form as on', () => {
+      configure({ advanced: { processHooks: { sigterm: false } }, sendToLogfire: false })
+      expect(logfireConfig.processHooks).toEqual({ ...allOn, sigterm: false })
+    })
+
+    it('keeps each key of the object form', () => {
+      configure({
+        advanced: { processHooks: { beforeExit: false, sigterm: true, uncaughtException: false, unhandledRejection: true } },
+        sendToLogfire: false,
+      })
+      expect(logfireConfig.processHooks).toEqual({ beforeExit: false, sigterm: true, uncaughtException: false, unhandledRejection: true })
+    })
+
+    it('applies only the value of the latest configure call', () => {
+      configure({ advanced: { processHooks: { sigterm: false } }, sendToLogfire: false })
+      configure({ advanced: { processHooks: { unhandledRejection: false } }, sendToLogfire: false })
+      expect(logfireConfig.processHooks).toEqual({ ...allOn, unhandledRejection: false })
+    })
   })
 
   describe('pending spans', () => {
@@ -694,6 +890,18 @@ describe('logfire config', () => {
       process.env['LOGFIRE_TRACE_SAMPLE_RATE'] = '10%'
       configure({ sampling: { head: 0.5 }, sendToLogfire: false })
       expect(logfireConfig.sampling).toEqual({ head: 0.5 })
+    })
+
+    it('rejects an out-of-range sampling.head instead of exporting everything', () => {
+      for (const head of [0, 1]) {
+        configure({ sampling: { head }, sendToLogfire: false })
+        expect(logfireConfig.sampling).toEqual({ head })
+      }
+      for (const head of [10, 1.5, -0.1, Number.NaN, Number.POSITIVE_INFINITY]) {
+        expect(() => {
+          configure({ sampling: { head }, sendToLogfire: false })
+        }).toThrow(`Expected sampling.head to be a number between 0 and 1, got ${String(head)}`)
+      }
     })
 
     it('treats an empty or whitespace-only value as unset', () => {

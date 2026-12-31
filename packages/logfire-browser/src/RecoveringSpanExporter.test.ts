@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 import { webcrypto } from 'node:crypto'
+import { ROOT_CONTEXT, trace } from '@opentelemetry/api'
 import type { ExportResult } from '@opentelemetry/core'
 import { ExportResultCode } from '@opentelemetry/core'
 import { JsonTraceSerializer } from '@opentelemetry/otlp-transformer'
@@ -9,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import { FakeLockManager } from '../../logfire-session-replay/src/fakeLockManager.testing'
 
+import { DocumentHideChunkingExporter } from './DocumentHideChunkingExporter'
 import { RecoveringSpanExporter, resolveTracePersistence } from './RecoveringSpanExporter'
 import { LogfireSpanProcessor } from './LogfireSpanProcessor'
 
@@ -30,9 +32,11 @@ function createExporter(
         headers()
           .then((value) => {
             sentHeaders.push(value)
+            // eslint-disable-next-line promise/no-callback-in-promise -- the fake exporter holds the callback so the test decides when export finishes
             callbacks.push(callback)
           })
           .catch(() => {
+            // eslint-disable-next-line promise/no-callback-in-promise -- the exporter API reports results through this callback
             callback(failure)
           })
       }
@@ -127,6 +131,92 @@ describe('RecoveringSpanExporter', () => {
       ['authorization', 'Bearer original-token'],
       ['content-type', 'application/json'],
     ])
+    expect(sessionStorage.length).toBe(0)
+  })
+
+  it('does not replay an acknowledged export if exporter cleanup fails', async () => {
+    const current = createExporter()
+    await ready(current.exporter)
+    vi.spyOn(current.inner, 'shutdown').mockRejectedValueOnce(new Error('cleanup failed'))
+    const result = vi.fn<(result: ExportResult) => void>()
+    current.exporter.export(createSpans(), result)
+    await vi.waitFor(() => {
+      expect(current.callbacks).toHaveLength(1)
+    })
+    expect(sessionStorage.length).toBe(1)
+    current.callbacks[0]?.(success)
+    await current.exporter.shutdown()
+    expect(result).toHaveBeenCalledExactlyOnceWith(success)
+    await ready(createExporter().exporter)
+    expect(fetch).not.toHaveBeenCalled()
+    expect(sessionStorage.length).toBe(0)
+  })
+
+  it('holds the owner lock until all retries settle when one header lookup fails', async () => {
+    const old = createExporter()
+    await ready(old.exporter)
+    const requests = [createSpans(), createSpans()]
+    for (const spans of requests) {
+      old.exporter.export(spans, () => undefined)
+    }
+    await vi.waitFor(() => {
+      expect(old.callbacks).toHaveLength(2)
+    })
+    const owner = locks.requested[0]
+    leaveDocument()
+
+    const headers = { Authorization: 'Bearer original-token' }
+    const resolveHeaders = vi
+      .fn<() => Promise<typeof headers>>()
+      .mockResolvedValueOnce(headers)
+      .mockResolvedValueOnce(headers)
+      .mockRejectedValueOnce(new Error('headers unavailable'))
+    let acknowledge!: (response: Response) => void
+    vi.mocked(fetch).mockImplementationOnce(
+      async () =>
+        new Promise((resolve) => {
+          acknowledge = resolve
+        })
+    )
+    const first = ready(createExporter({ headers: resolveHeaders }).exporter)
+    await vi.waitFor(() => {
+      expect(fetch).toHaveBeenCalledTimes(1)
+    })
+    const second = ready(createExporter().exporter)
+    await vi.waitFor(() => {
+      expect(locks.requested.filter((name) => name === owner)).toHaveLength(3)
+    })
+    acknowledge(new Response('{}'))
+    await Promise.all([first, second])
+
+    expect(vi.mocked(fetch).mock.calls.map(([, options]) => options?.body)).toEqual(
+      requests.map((spans) => new TextDecoder().decode(JsonTraceSerializer.serializeRequest(spans)))
+    )
+    expect(sessionStorage.length).toBe(0)
+  })
+
+  it('recovers distinct spans in one trace with their original IDs across a flush split', async () => {
+    const tracer = new WebTracerProvider().getTracer('test')
+    const parent = tracer.startSpan('parent')
+    const child = tracer.startSpan('child', {}, trace.setSpan(ROOT_CONTEXT, parent))
+    child.end()
+    parent.end()
+    const spans = [child, parent] as unknown as ReadableSpan[]
+    const old = createExporter()
+    await ready(old.exporter)
+    const flush = new DocumentHideChunkingExporter(old.exporter, 1)
+    await flush.withNewestFirstFlush(async () => {
+      flush.export(spans, () => undefined)
+      await Promise.resolve()
+    })
+    await vi.waitFor(() => {
+      expect(old.callbacks).toHaveLength(2)
+    })
+    leaveDocument()
+    await Promise.all([ready(createExporter().exporter), ready(createExporter().exporter)])
+    expect(vi.mocked(fetch).mock.calls.map(([, options]) => options?.body)).toEqual(
+      [...spans].reverse().map((span) => new TextDecoder().decode(JsonTraceSerializer.serializeRequest([span])))
+    )
     expect(sessionStorage.length).toBe(0)
   })
 
@@ -401,41 +491,53 @@ describe('RecoveringSpanExporter', () => {
     expect(sessionStorage.length).toBe(6)
   })
 
-  it('does not block forceFlush and gives live exports priority over recovery', async () => {
+  it.each([1, 3])('preempts only the recovery slot needed for a live export with concurrency %i', async (concurrencyLimit) => {
     const old = createExporter()
     await ready(old.exporter)
-    old.exporter.export(createSpans(), () => undefined)
+    for (let i = 0; i < concurrencyLimit; i += 1) {
+      old.exporter.export(createSpans(), () => undefined)
+    }
     await vi.waitFor(() => {
-      expect(old.callbacks).toHaveLength(1)
+      expect(old.callbacks).toHaveLength(concurrencyLimit)
     })
     leaveDocument()
+    const acknowledge: (() => void)[] = []
     vi.mocked(fetch).mockImplementation(
       async (_url, options) =>
-        new Promise<Response>((_resolve, reject) => {
+        new Promise<Response>((resolve, reject) => {
+          acknowledge.push(() => {
+            resolve(new Response('{}'))
+          })
           options?.signal?.addEventListener('abort', () => {
             reject(new Error('aborted'))
           })
         })
     )
-    const next = createExporter({ concurrencyLimit: 1 })
+    const next = createExporter({ concurrencyLimit })
     const recovery = next.exporter.startRecovery()
     await vi.waitFor(() => {
-      expect(fetch).toHaveBeenCalledTimes(1)
+      expect(fetch).toHaveBeenCalledTimes(concurrencyLimit)
     })
     await next.exporter.forceFlush()
-    expect(next.exporter.pendingExports).toBe(1)
+    expect(next.exporter.pendingExports).toBe(concurrencyLimit)
     const result = vi.fn<(result: ExportResult) => void>()
     next.exporter.export(createSpans(), result)
     await vi.waitFor(() => {
       expect(next.callbacks).toHaveLength(1)
     })
-    expect(next.exporter.pendingExports).toBe(1)
+    for (const complete of acknowledge) {
+      complete()
+    }
     next.callbacks[0]?.(success)
     await next.exporter.forceFlush()
     await recovery
     expect(result).toHaveBeenCalledExactlyOnceWith(success)
     expect(sessionStorage.length).toBe(1)
     await next.exporter.shutdown()
+    vi.mocked(fetch).mockResolvedValueOnce(new Response('{}'))
+    await ready(createExporter().exporter)
+    expect(fetch).toHaveBeenCalledTimes(concurrencyLimit + 1)
+    expect(sessionStorage.length).toBe(0)
   })
 })
 

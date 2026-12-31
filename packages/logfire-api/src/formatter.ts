@@ -42,11 +42,14 @@ class ChunksFormatter {
       return String(value)
     }
 
-    // Simple number formatting for demonstration
+    // Only a bare `.Nf` maps onto `toFixed`. Other specs that contain a dot (`.2%`, `.2e`, `.>8`) mean
+    // something else in Python, and rounding the value for them would print a wrong number.
     if (typeof value === 'number') {
-      if (formatSpec.includes('.')) {
-        const [, precision] = formatSpec.split('.') as [string, string]
-        return value.toFixed(parseInt(precision, 10))
+      const precisionMatch = /^\.(\d+)f$/u.exec(formatSpec)
+      // `toFixed` throws above 100 digits
+      const precision = precisionMatch ? parseInt(precisionMatch[1] as string, 10) : -1
+      if (precision >= 0 && precision <= 100) {
+        return value.toFixed(precision)
       }
     }
 
@@ -88,7 +91,7 @@ class ChunksFormatter {
   parse(formatString: string): [string, null | string, null | string, null | string][] {
     // Internal regex to parse format strings (similar to Python's Formatter.parse).
     // Keep it local so the global flag's `lastIndex` state cannot leak between parses.
-    const parseRegex = /(\{\{)|(\}\})|(\{([^{}]*)(?::([^{}]*))?\})/gu
+    const parseRegex = /(\{\{)|(\}\})|(\{([^{}:]*)(?::([^{}]*))?\})/gu
     const result: [string, null | string, null | string, null | string][] = []
     let lastIndex = 0
     let literalText = ''

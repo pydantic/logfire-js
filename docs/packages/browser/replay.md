@@ -5,13 +5,9 @@ description: Record browser sessions, choose privacy settings, and handle replay
 
 # Session replay
 
-Session replay is available to Logfire Early Access organizations. Keep replay
-behind your own application flag and expect minor API, ingest, and UI behavior
-changes before Beta.
-
-> **Early Access pricing:** Session replay is free during Early Access. Pricing
-> has not been announced and will be published before General Availability
-> (GA). Session replay will become a paid feature in a later release.
+Session replay is in beta and available on every Logfire plan. Its API and
+behavior can change between releases. See [Pricing](https://pydantic.dev/pricing)
+for the replay units that each plan includes.
 
 Install the optional replay package:
 
@@ -60,20 +56,45 @@ logfire.configureFrontend({
 
 ## Privacy controls
 
-Replay masks all rendered text and input values by default, leaves console
+Replay masks all rendered text, input values, and images by default, leaves console
 capture off, and removes query strings and fragments from captured page,
 fetch/XHR, and navigation URLs, from DOM URL attributes such as `href`, `src`,
 and `srcset`, and from the URLs in error messages, sources, and stacks and in
 console arguments. URLs with an opaque scheme, such as `mailto:` and `data:`,
-keep only the scheme. Inline styles that could reference a URL (through `url`,
+keep only the scheme. An `href` that points to a plain element id in the same page,
+such as SVG `<use href="#icon">` or `<a href="#section">`, keeps that fragment
+when the recording holds that element, so that sprite icons and anchors replay;
+references into blocked content and hash routes such as `#/reset?token=...` are still redacted. Inline styles that could reference a URL (through `url`,
 `image-set`, `src(`, or a CSS escape) are removed whole, so such elements can
 lose background images or other styling in replays. Error messages and stacks are
 limited to 1,024 and 8,192 characters. Network and navigation capture remain
 enabled. These replay-package defaults are inherited when browser options are
 omitted.
 
+Images follow text masking: with the default `maskAllText: true`, replay also
+masks images (`maskAllImages` defaults to the value of `maskAllText`). Before
+upload, it replaces the sources of `img` elements, `input type="image"`, SVG
+`<image>` (`href` and `xlink:href`), and image preload links with a gray
+placeholder, and empties `srcset` (which covers `<picture>` sources), video
+`poster`, and `background` attributes. This applies to the full snapshot and to
+later DOM changes. A masked image has the natural size of the image it
+replaces, including one that loads after it was recorded, so playback lays it
+out as the page did, and later size changes still apply. Inline styles that could reference a URL,
+such as a CSS background, are removed whole, even with `redactUrlPatterns: []`.
+In stylesheets, each image URL is replaced with the placeholder and the rest of
+the rule is kept. Stylesheets keep `@font-face` sources, `@import` and
+`@namespace` URLs, and `data:` URLs. A cross-origin stylesheet that the page
+cannot read is recorded as a link, so playback loads it with its image URLs.
+Video and audio sources, `<object>`, and `<embed>` are not covered, so their
+URLs are recorded and load in playback; use `blockSelector` for them. Set `maskAllImages: false` to record image URLs while text stays
+masked.
+
+Replay clears `srcdoc` and `ping` in snapshots and later DOM updates, even
+when text masking and URL redaction are off. Embedded HTML can contain a
+second copy of private text, and playback does not need link tracking URLs.
+
 Input masking also covers hidden inputs. Text masking also covers the
-text-bearing attributes `title`, `alt`, `aria-label`, `placeholder`, and
+text-bearing attributes `title`, `alt`, `content`, `aria-label`, `placeholder`, and
 similar, button labels set through `value`, and `data-*` attributes. UI state
 and theme attributes such as `data-state`, `data-orientation`, and `data-theme`,
 and `data-*` values that are empty, `true`, or `false`, are kept so that open
@@ -89,9 +110,11 @@ application-side care.
 
 Paths can also carry private values, such as reset tokens or email addresses.
 Use `transformUrl` to rewrite each page, navigation, network, and DOM attribute
-URL after the built-in redaction. The rewritten URLs are also the ones replay
-search shows. URLs inside error messages, stacks, and console arguments keep
-the built-in redaction only.
+URL after the built-in redaction. By default, replay resolves relative fetch
+and XMLHttpRequest URLs against the document base URL (including any
+`<base href>`) before calling `transformUrl`. Replay search shows the rewritten
+URLs. URLs inside error messages, stacks, and console arguments keep the
+built-in redaction only.
 
 ```ts
 const cleanup = logfire.configureFrontend({
@@ -161,6 +184,46 @@ An explicit `getDistinctId` remains authoritative, and `distinctId` and
 remains the fallback while the selected live getter returns `undefined`.
 
 See [Routes, users, and sessions](identity.md) to configure `getUser` and session attributes.
+
+## Consent
+
+If your application needs consent before it collects any browser telemetry,
+call `configureFrontend()` only after the user consents. Nothing is loaded,
+recorded, or sent before that call.
+
+If tracing may start at once and only replay needs consent, set
+`autoStart: false`. Replay then does not load its package, records nothing,
+writes nothing to storage, and keeps no reported errors until you call
+`sessionReplay.start()` on the configuration handle:
+
+```ts
+const cleanup = logfire.configureFrontend({
+  baseUrl: 'https://logfire-us.pydantic.dev',
+  token: '<frontend-application-token>',
+  sessionReplay: sessionReplayIntegration({ autoStart: false }),
+})
+
+// When the user consents to replay:
+await cleanup.sessionReplay?.start()
+
+// When the user withdraws consent:
+await cleanup.sessionReplay?.stop({ discard: true })
+```
+
+`start()` is safe to call more than once and while the replay package is still
+loading. A `stop()` before replay has loaded keeps the recorder from starting.
+`stop({ discard: true })` drops buffered events and queued chunks instead of
+uploading them, even after an earlier `stop()` that is still uploading; a
+request already on the wire completes. Replay's own identifiers, such as the
+recording id, stay in `sessionStorage` and `localStorage`; they hold no recorded
+content. A stopped replay does not restart in that page, so a later consent
+takes effect on the next page load, or after `await cleanup()` and a new
+`configureFrontend()` call.
+
+Upgrade `@pydantic/logfire-browser` and `@pydantic/logfire-session-replay`
+together. An older browser SDK ignores `autoStart: false` and records at once,
+and an older replay package ignores `discard` and uploads the buffered events
+as `stop()` does.
 
 ## Flush and stop
 

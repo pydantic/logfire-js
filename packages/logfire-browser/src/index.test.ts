@@ -310,6 +310,17 @@ vi.mock('@opentelemetry/instrumentation', () => ({
   },
 }))
 
+vi.mock('@opentelemetry/instrumentation-user-interaction', () => ({
+  UserInteractionInstrumentation: class {
+    constructor(config: unknown) {
+      mocks.autoInstrumentations.push(this)
+      this.config = config
+    }
+    config: unknown
+    disable = vi.fn<() => void>()
+  },
+}))
+
 vi.mock('@opentelemetry/auto-instrumentations-web', () => ({
   getWebAutoInstrumentations: (config: unknown) => mocks.getWebAutoInstrumentations(config),
 }))
@@ -383,6 +394,16 @@ vi.mock('./webVitals', () => ({
   startBrowserWebVitals: async (options: unknown) => mocks.startBrowserWebVitals(options),
 }))
 
+const routeHandoffMocks = vi.hoisted(() => {
+  const tracker = { stop: () => undefined }
+  return { start: vi.fn<(options: unknown) => typeof tracker>(() => tracker), tracker }
+})
+
+vi.mock('./routeHandoffs', () => ({
+  ROUTE_HANDOFF_SPAN_NAME: 'route_handoff',
+  startRouteHandoffs: (options: unknown) => routeHandoffMocks.start(options),
+}))
+
 vi.mock('./longAnimationFrames', () => ({
   startBrowserLongAnimationFrames: (options: unknown) => mocks.startBrowserLongAnimationFrames(options),
 }))
@@ -403,6 +424,7 @@ import {
 } from 'logfire'
 
 import { BrowserSessionSpanProcessor } from './BrowserSessionSpanProcessor'
+import { HttpSpanNameProcessor, InteractionSpanNameProcessor } from './LogfireSpanProcessor'
 import { BrowserUrlSpanProcessor } from './BrowserUrlSpanProcessor'
 import { clearConfiguredBrowserSessionForTests } from './browserSession'
 import { keepFailedTraces } from './errorsProfile'
@@ -1105,6 +1127,29 @@ describe('browser pending spans', () => {
     expect(spanProcessors.some((processor) => processor instanceof PendingSpanProcessor)).toBe(false)
   })
 
+  it.each([
+    [0, 0],
+    [0.5, 0.5],
+    [1, undefined],
+  ])('uses a sampling.head of %s', (head, expectedRatio) => {
+    const diagWarn = vi.spyOn(diag, 'warn').mockImplementation(() => undefined)
+    cleanup = configure({ sampling: { head }, traceUrl: 'http://localhost:8989/client-traces' })
+
+    const { sampler } = getLatestWebTracerProvider().options as { sampler?: { config: { root: { ratio: number } } } }
+    expect(sampler?.config.root.ratio).toBe(expectedRatio)
+    expect(diagWarn).not.toHaveBeenCalled()
+  })
+
+  it.each([10, 1.5, -0.1, Number.NaN, Number.POSITIVE_INFINITY])('warns and keeps every trace for a sampling.head of %s', (head) => {
+    const diagWarn = vi.spyOn(diag, 'warn').mockImplementation(() => undefined)
+    cleanup = configure({ sampling: { head }, traceUrl: 'http://localhost:8989/client-traces' })
+
+    expect((getLatestWebTracerProvider().options as { sampler?: unknown }).sampler).toBeUndefined()
+    expect(diagWarn).toHaveBeenCalledWith(
+      `logfire-browser: ignoring sampling.head ${String(head)}; expected a number between 0 and 1, so every trace is kept`
+    )
+  })
+
   it('does not install automatic or deferred pending spans in the tail-sampled processor pipeline', () => {
     cleanup = configure({
       sampling: { tail: () => 0.0 },
@@ -1113,8 +1158,10 @@ describe('browser pending spans', () => {
 
     const spanProcessors = getLatestSpanProcessors()
     expect(spanProcessors.some((processor) => processor instanceof PendingSpanProcessor)).toBe(false)
-    expect(spanProcessors[0]).toBeInstanceOf(TailSamplingProcessor)
-    expect((spanProcessors[0] as { deferredProcessor?: unknown }).deferredProcessor).toBeUndefined()
+    expect(spanProcessors[0]).toBeInstanceOf(HttpSpanNameProcessor)
+    expect(spanProcessors[1]).toBeInstanceOf(InteractionSpanNameProcessor)
+    expect(spanProcessors[2]).toBeInstanceOf(TailSamplingProcessor)
+    expect((spanProcessors[2] as { deferredProcessor?: unknown }).deferredProcessor).toBeUndefined()
   })
 
   it('re-exports startPendingSpan from the shared API', () => {
@@ -1170,7 +1217,9 @@ describe('browser span processors', () => {
 
     const spanProcessors = getLatestSpanProcessors()
     expect(spanProcessors[0]).toBe(customProcessor)
-    expect(spanProcessors).toHaveLength(2)
+    expect(spanProcessors[1]).toBeInstanceOf(HttpSpanNameProcessor)
+    expect(spanProcessors[2]).toBeInstanceOf(InteractionSpanNameProcessor)
+    expect(spanProcessors).toHaveLength(4)
   })
 
   it('routes a cached global tracer and manual tracer through A, inactive, and B', async () => {
@@ -1342,7 +1391,9 @@ describe('browser span processors', () => {
 
     const spanProcessors = getLatestSpanProcessors()
     expect(spanProcessors[0]).toBe(customProcessor)
-    expect(spanProcessors[1]).toBeInstanceOf(TailSamplingProcessor)
+    expect(spanProcessors[1]).toBeInstanceOf(HttpSpanNameProcessor)
+    expect(spanProcessors[2]).toBeInstanceOf(InteractionSpanNameProcessor)
+    expect(spanProcessors[3]).toBeInstanceOf(TailSamplingProcessor)
   })
 
   it('does not install the browser session processor by default', () => {
@@ -1375,7 +1426,9 @@ describe('browser span processors', () => {
     const spanProcessors = getLatestSpanProcessors()
     expect(spanProcessors[0]).toBeInstanceOf(BrowserSessionSpanProcessor)
     expect(spanProcessors[1]).toBe(customProcessor)
-    expect(spanProcessors).toHaveLength(3)
+    expect(spanProcessors[2]).toBeInstanceOf(HttpSpanNameProcessor)
+    expect(spanProcessors[3]).toBeInstanceOf(InteractionSpanNameProcessor)
+    expect(spanProcessors).toHaveLength(5)
   })
 
   it('exports stable page URL attributes through public configure and tracing boundaries', async () => {
@@ -1545,6 +1598,8 @@ describe('browser span processors', () => {
     expect(mocks.autoInstrumentationConfigs).toHaveLength(1)
     const autoConfig = mocks.autoInstrumentationConfigs[0] as Record<string, { enabled?: boolean; ignoreUrls?: (string | RegExp)[] }>
     expect(autoConfig['@opentelemetry/instrumentation-fetch']?.enabled).toBe(true)
+    expect(autoConfig['@opentelemetry/instrumentation-user-interaction']).toEqual({ enabled: false })
+    expect(mocks.autoInstrumentations[1]).toMatchObject({ config: { enabled: false } })
     expect(
       autoConfig['@opentelemetry/instrumentation-fetch']?.ignoreUrls?.some(
         (url) => url instanceof RegExp && url.test('http://localhost:8989/client-traces')
@@ -1802,6 +1857,15 @@ describe('browser span processors', () => {
     cleanup = undefined
   })
 
+  it('does not register the separate click instrumentation when disabled', () => {
+    cleanup = configure({
+      autoInstrumentations: { '@opentelemetry/instrumentation-user-interaction': { enabled: false } },
+      traceUrl: '/client-traces',
+    })
+    expect(mocks.autoInstrumentations).toHaveLength(1)
+    expect(mocks.autoInstrumentations[0]).toMatchObject({ name: 'auto-instrumentation' })
+  })
+
   it('does not load first-class browser auto-instrumentations when disabled', () => {
     cleanup = configure({
       autoInstrumentations: { enabled: false },
@@ -1877,6 +1941,7 @@ describe('browser Web Vitals config', () => {
           includeProcessedEventEntries: true,
           reportAllChanges: true,
           reportSoftNavs: true,
+          stableSelectors: true,
         },
       },
       traceUrl: 'http://localhost:8989/client-traces',
@@ -1888,6 +1953,7 @@ describe('browser Web Vitals config', () => {
       includeProcessedEventEntries: boolean
       reportAllChanges: boolean
       reportSoftNavs: boolean
+      stableSelectors: boolean
       sessionManager: unknown
       tracer: { name: string }
     }
@@ -1897,6 +1963,7 @@ describe('browser Web Vitals config', () => {
       includeProcessedEventEntries: call.includeProcessedEventEntries,
       reportAllChanges: call.reportAllChanges,
       reportSoftNavs: call.reportSoftNavs,
+      stableSelectors: call.stableSelectors,
       tracerName: call.tracer.name,
     }).toEqual({
       generateTarget,
@@ -1904,6 +1971,7 @@ describe('browser Web Vitals config', () => {
       includeProcessedEventEntries: true,
       reportAllChanges: true,
       reportSoftNavs: true,
+      stableSelectors: true,
       tracerName: 'logfire-web-vitals',
     })
   })
@@ -2166,11 +2234,12 @@ describe('browser session replay config', () => {
       stop,
     }
 
+    const startSessionReplay = vi.fn<() => BrowserSessionReplayRuntime>(() => runtime)
     cleanup = configure({
       sessionReplay: {
         load: async () => {
           await loadGate
-          return { startSessionReplay: () => runtime }
+          return { startSessionReplay }
         },
         replayUrl: '/logfire/replay',
       },
@@ -2193,8 +2262,9 @@ describe('browser session replay config', () => {
     releaseLoad()
     await flushPromise
     await stopPromise
-    expect(calls).toEqual(['flush', 'stop'])
-    expect(stop).toHaveBeenCalledTimes(1)
+    // Replay stopped while its package loaded, so the recorder never started.
+    expect(calls).toEqual([])
+    expect(startSessionReplay).not.toHaveBeenCalled()
 
     startSpan('after replay-only stop').end()
     expect(getLatestWebTracerProvider().shutdownCalls).toBe(0)
@@ -2202,7 +2272,7 @@ describe('browser session replay config', () => {
     const firstCleanup = cleanup()
     expect(cleanup()).toBe(firstCleanup)
     await firstCleanup
-    expect(stop).toHaveBeenCalledTimes(1)
+    expect(stop).not.toHaveBeenCalled()
 
     const oldReplay = replay
     const nextStop = vi.fn<() => Promise<void>>(async () => Promise.resolve())
@@ -2224,6 +2294,104 @@ describe('browser session replay config', () => {
     await waitForConfigureMicrotasks()
     await oldReplay?.stop()
     expect(nextStop).not.toHaveBeenCalled()
+  })
+
+  describe('consent-gated replay', () => {
+    function gatedReplay() {
+      let releaseLoad!: () => void
+      const loadGate = new Promise<void>((resolve) => {
+        releaseLoad = resolve
+      })
+      const captureError = vi.fn<(error: unknown) => void>()
+      const stop = vi.fn<(options?: { discard?: boolean }) => Promise<void>>(async () => Promise.resolve())
+      const startSessionReplay = vi.fn<() => BrowserSessionReplayRuntime>(() => ({
+        mode: 'buffer',
+        recording: true,
+        captureError,
+        flush: async () => Promise.resolve(),
+        getSessionId: () => 'browser-session',
+        stop,
+      }))
+      const load = vi.fn<() => Promise<{ startSessionReplay: typeof startSessionReplay }>>(async () => {
+        await loadGate
+        return { startSessionReplay }
+      })
+      return { captureError, load, releaseLoad, startSessionReplay, stop }
+    }
+
+    it('loads nothing and keeps no reported errors until start()', async () => {
+      const replay = gatedReplay()
+      cleanup = configure({
+        sessionReplay: { autoStart: false, load: replay.load, replayUrl: '/logfire/replay' },
+        traceUrl: 'http://localhost:8989/client-traces',
+      })
+      logfireApiConfig.onReportError?.(new Error('before consent'))
+      await waitForConfigureMicrotasks()
+
+      expect(replay.load).not.toHaveBeenCalled()
+      expect(cleanup.sessionReplay?.recording).toBe(false)
+      await cleanup.sessionReplay?.flush()
+
+      const starting = [cleanup.sessionReplay?.start(), cleanup.sessionReplay?.start()]
+      const duringLoad = new Error('during load')
+      logfireApiConfig.onReportError?.(duringLoad)
+      const startedDuringLoad = cleanup.sessionReplay?.start()
+      replay.releaseLoad()
+      await Promise.all([...starting, startedDuringLoad])
+
+      expect(replay.load).toHaveBeenCalledTimes(1)
+      expect(replay.startSessionReplay).toHaveBeenCalledTimes(1)
+      expect(replay.captureError.mock.calls.map(([error]) => (error as { message?: string }).message)).toEqual(['during load'])
+      expect(cleanup.sessionReplay?.recording).toBe(true)
+    })
+
+    it('never attaches the recorder when stop() discards during a lazy start()', async () => {
+      const replay = gatedReplay()
+      cleanup = configure({
+        sessionReplay: { autoStart: false, load: replay.load, replayUrl: '/logfire/replay' },
+        traceUrl: 'http://localhost:8989/client-traces',
+      })
+
+      const started = cleanup.sessionReplay?.start()
+      logfireApiConfig.onReportError?.(new Error('withdrawn'))
+      const stopped = cleanup.sessionReplay?.stop({ discard: true })
+      replay.releaseLoad()
+      await Promise.all([started, stopped])
+      await cleanup.sessionReplay?.start()
+
+      expect(replay.load).toHaveBeenCalledTimes(1)
+      expect(replay.startSessionReplay).not.toHaveBeenCalled()
+      expect(replay.captureError).not.toHaveBeenCalled()
+      expect(cleanup.sessionReplay?.recording).toBe(false)
+    })
+
+    it('forwards a discard to a running replay, also after a graceful stop', async () => {
+      const replay = gatedReplay()
+      replay.releaseLoad()
+      cleanup = configure({
+        sessionReplay: { load: replay.load, replayUrl: '/logfire/replay' },
+        traceUrl: 'http://localhost:8989/client-traces',
+      })
+      await cleanup.sessionReplay?.start()
+      expect(replay.startSessionReplay).toHaveBeenCalledTimes(1)
+
+      let finishGraceful!: () => void
+      replay.stop.mockImplementationOnce(
+        async () =>
+          new Promise<void>((resolve) => {
+            finishGraceful = resolve
+          })
+      )
+      const graceful = cleanup.sessionReplay?.stop()
+      await vi.waitFor(() => {
+        expect(replay.stop).toHaveBeenCalledTimes(1)
+      })
+      const discarding = cleanup.sessionReplay?.stop({ discard: true })
+
+      expect(replay.stop.mock.calls).toEqual([[], [{ discard: true }]])
+      finishGraceful()
+      await Promise.all([graceful, discarding])
+    })
   })
 
   it('keeps the replay facade safe when lazy startup fails', async () => {
@@ -2464,6 +2632,22 @@ describe('browser metrics config', () => {
     expect(startCall.sessionManager).toBeDefined()
     const spanProcessors = getLatestSpanProcessors()
     expect(spanProcessors[0]).toBeInstanceOf(BrowserSessionSpanProcessor)
+  })
+
+  it.each([true, {}, { routeClock: false }] as const)('does not track route handoffs for rum.webVitals %j', async (webVitals) => {
+    const before = routeHandoffMocks.start.mock.calls.length
+    cleanup = configure({ rum: { webVitals }, traceUrl: 'http://localhost:8989/client-traces' })
+    await waitForConfigureMicrotasks()
+
+    expect(routeHandoffMocks.start.mock.calls.length).toBe(before)
+    expect((mocks.webVitalsStartCalls[0] as { routeHandoffs?: unknown }).routeHandoffs).toBeUndefined()
+  })
+
+  it('passes the route handoff tracker to Web Vitals when rum.webVitals.routeClock is true', async () => {
+    cleanup = configure({ rum: { webVitals: { routeClock: true } }, traceUrl: 'http://localhost:8989/client-traces' })
+    await waitForConfigureMicrotasks()
+
+    expect((mocks.webVitalsStartCalls[0] as { routeHandoffs?: unknown }).routeHandoffs).toBe(routeHandoffMocks.tracker)
   })
 
   it('passes soft-navigation configuration with the metric recorder', async () => {

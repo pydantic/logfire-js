@@ -1,5 +1,59 @@
 # @pydantic/logfire-session-replay
 
+## 0.14.3
+
+### Patch Changes
+
+- 5eb5edf: Remove URL credentials, queries, and fragments from frontend error messages, nested causes, span status messages, and HTTP status text by default. Protect relative script URLs and inline script data in browser and replay stack traces.
+  
+  Replay now clears `srcdoc` and `ping` attributes and masks `content` attributes when text masking is enabled.
+
+## 0.14.2
+
+### Patch Changes
+
+- 3ffa731: Resolve relative fetch and XMLHttpRequest URLs against the document base so replay path redaction works on pages with a `<base>` element.
+
+## 0.14.1
+
+### Patch Changes
+
+- 8562a4f: Keep recording after a RUM session rotation when the browser grants the new recording's lock late. A new recording's lock no longer has a wait bound, because no other document can hold it; a late grant used to end recording for the rest of the session.
+
+## 0.14.0
+
+### Minor Changes
+
+- 4848119: Mask image URLs in stylesheets when `maskAllImages` is on. Before, a replay recorded with the privacy defaults kept every `background-image: url(...)` and other image URL from `<style>` elements, inlined linked stylesheets, and CSSOM changes, so a recording could still hold avatar or signed-object URLs. The recorder now replaces each `url()` value, and each string in `image-set()` and `src()`, with the gray placeholder that masked images use, and keeps the rest of the rule. This covers full snapshots, added nodes, text and attribute mutations, `insertRule()`, `replace()`, `replaceSync()`, `style.setProperty()`, and adopted stylesheets. Stylesheets keep `@font-face` sources, `@import` and `@namespace` URLs, and `data:` URLs. A reference to an element of the page, such as `url(#blur)`, is recorded as `#blur`.
+  
+  **Behavior change:** with the default `maskAllText: true`, CSS background images and other stylesheet images now show as gray placeholders in replays. Set `maskAllImages: false` to record them again.
+
+## 0.13.2
+
+### Patch Changes
+
+- 579919a: Trim whitespace around the session replay `token`, whether it is a string or a function. A trailing newline, such as one left by reading a secret file or an environment template, made the browser reject the `Authorization` header and fail every upload. A token that is only whitespace now counts as empty, so a caller's own `Authorization` header is kept.
+
+## 0.13.1
+
+### Patch Changes
+
+- f16771e: Keep same-document element references such as SVG `<use href="#icon">` and `<a href="#section">` in replays, so inline SVG sprite icons no longer render blank under the default URL redaction. Fragments that look like hash routes or parameters, such as `#/reset?token=...`, are still removed.
+
+## 0.13.0
+
+### Minor Changes
+
+- 68d4231: Let applications start session replay only after the user consents. With `autoStart: false`, replay records, stores, and sends nothing, and keeps no reported errors, until `start()` is called; the browser SDK does not load the replay package before then either (`cleanup.sessionReplay.start()`). `stop({ discard: true })` handles withdrawn consent: it detaches the recorder and drops buffered and queued replay data instead of uploading it. A `stop()` while the replay package is still loading now keeps the recorder from starting at all, where it previously attached and then stopped it.
+
+## 0.12.0
+
+### Minor Changes
+
+- 5a363fd: Mask images in session replays by default, so a replay no longer records the URLs of the images a user saw, and playback no longer loads those images from their original hosts. The new `maskAllImages` option follows `maskAllText` unless it is set explicitly. Before upload, the recorder replaces image sources with a gray placeholder in full snapshots and DOM changes: `img` and `input type="image"` sources, `srcset`, `<picture>` sources, SVG `<image>` links, video posters, `background` attributes, and image preload links. A masked image has the natural size of the image it replaces, including one that loads after it was recorded, so playback lays it out as the page did. Inline styles that could reference a URL, such as CSS backgrounds, are removed even with `redactUrlPatterns: []`. Stylesheets, video and audio sources, `<object>`, and `<embed>` are not covered.
+  
+  **Behavior change:** with the default `maskAllText: true`, replays now show placeholders where images were. To record image URLs again while text stays masked, set `maskAllImages: false`. Recordings made with `maskAllText: false` are unchanged unless `maskAllImages: true` is set.
+
 ## 0.11.1
 
 ### Patch Changes

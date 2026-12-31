@@ -2,8 +2,71 @@
 import { gunzipSync } from 'node:zlib'
 
 const scenario = process.argv[2]
-assert(scenario === 'default' || scenario === 'opt-in', 'usage: verify.mjs default|opt-in')
+assert(scenario === 'default' || scenario === 'images-only' || scenario === 'opt-in', 'usage: verify.mjs default|images-only|opt-in')
 const snapshot = await pollForEvidence(Date.now() + 10_000)
+
+// Each stylesheet marker names the rrweb path that must carry it. A marker that rrweb never recorded
+// fails the opt-in check, so a masked scenario cannot pass because a path was not exercised.
+const stylesheetMarkerPaths = {
+  css_added_sheet_secret: 'mutation',
+  css_added_text_secret: 'mutation',
+  css_adopted_secret: 'adopted',
+  css_declaration_secret: 'declaration',
+  css_inserted_rule_secret: 'rule',
+  css_late_link_secret: 'mutation',
+  css_linked_secret: 'snapshot',
+  css_replace_async_secret: 'rule',
+  css_replace_sync_secret: 'rule',
+  css_snapshot_secret: 'snapshot',
+  css_text_mutation_secret: 'mutation',
+}
+const eventSourcePaths = { 0: 'mutation', 8: 'rule', 13: 'declaration', 15: 'adopted' }
+const eventPath = (event) => (event?.type === 2 ? 'snapshot' : (eventSourcePaths[event?.data?.source] ?? 'other'))
+const pathsWith = (predicate) =>
+  [...new Set(snapshot.events.filter((event) => collectStrings(event).some(predicate)).map(eventPath))].sort()
+const stylesheetPlaceholder =
+  'url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mO4cuUGAAUAAoG6haGKAAAAAElFTkSuQmCC")'
+const keptStylesheetValues = ['font_kept=visible', 'url("#fixture-filter")', "xmlns='http://www.w3.org/2000/svg'/%3E"]
+if (scenario === 'opt-in') {
+  for (const [marker, path] of Object.entries(stylesheetMarkerPaths)) {
+    assertDeepEqual(
+      `${marker} paths`,
+      pathsWith((text) => text.includes(marker)),
+      [path]
+    )
+  }
+} else {
+  for (const marker of Object.keys(stylesheetMarkerPaths)) {
+    assertDeepEqual(
+      `${marker} paths`,
+      pathsWith((text) => text.includes(marker)),
+      []
+    )
+  }
+  assertDeepEqual(
+    'stylesheet placeholder paths',
+    pathsWith((text) => text.includes(stylesheetPlaceholder)),
+    ['adopted', 'declaration', 'mutation', 'rule', 'snapshot']
+  )
+  for (const value of keptStylesheetValues) {
+    assertDeepEqual(
+      `${value} paths`,
+      pathsWith((text) => text.includes(value)),
+      ['snapshot']
+    )
+  }
+}
+if (scenario === 'images-only') {
+  // rrweb masks a text mutation itself when all text is masked, so only this scenario reaches the
+  // recorder with stylesheet text in `texts`.
+  const maskedTexts = snapshot.events
+    .filter((event) => event?.type === 3 && event?.data?.source === 0)
+    .flatMap((event) => event.data.texts ?? [])
+    .filter((text) => typeof text.value === 'string' && text.value.includes(stylesheetPlaceholder))
+  assertEqual('masked stylesheet text mutations', maskedTexts.length, 1)
+  console.log(JSON.stringify({ replayReceipts: snapshot.replays.length, scenario }, null, 2))
+  process.exit(0)
+}
 const expectedBase = `http://127.0.0.1:4178/${scenario}/`
 const rawPage = `${expectedBase}?page_secret=${scenario}-page-secret#${scenario}-fragment-secret`
 const expectedPage = scenario === 'default' ? expectedBase : rawPage
@@ -67,13 +130,31 @@ assertEqual('UI state data attribute', imageNode.attributes?.['data-state'], 'op
 const serializedEvents = JSON.stringify(snapshot.events)
 assert(!serializedEvents.includes('hidden-value-secret'), 'hidden input value was recorded')
 assert(!serializedEvents.includes('hidden-event-secret'), 'hidden input value change was recorded')
-const urlSecrets = ['src_secret', 'srcset_secret', 'style_secret', 'mutation_style_secret']
-const textAttributeSecrets = ['alt-secret', 'title-secret', 'aria-secret', 'data-secret', 'title-mutation-secret']
-const mutationStyles = snapshot.events
+const urlSecrets = ['src_secret', 'srcset_secret', 'style_secret', 'mutation_style_secret', 'mutation_src_secret']
+const maskedImageSource =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mO4cuUGAAUAAoG6haGKAAAAAElFTkSuQmCC'
+const textAttributeSecrets = [
+  'metadata-secret',
+  'metadata-mutation-secret',
+  'alt-secret',
+  'title-secret',
+  'aria-secret',
+  'data-secret',
+  'title-mutation-secret',
+]
+const attributeMutations = snapshot.events
   .filter((event) => event?.type === 3 && event?.data?.source === 0)
   .flatMap((event) => event.data.attributes ?? [])
-  .map((item) => item.attributes?.style?.['background-image'])
-  .filter((value) => value !== undefined)
+const mutationStyles = attributeMutations.map((item) => item.attributes?.style?.['background-image']).filter((value) => value !== undefined)
+const sourcesOf = (id) =>
+  attributeMutations.filter((item) => item.id === id && item.attributes?.src !== undefined).map((item) => item.attributes.src)
+const sizedImagePlaceholder = (width, height) =>
+  `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='${width}' height='${height}' viewBox='0 0 ${width} ${height}' preserveAspectRatio='none'%3E%3Crect width='100%25' height='100%25' fill='%23d4d4d8'/%3E%3C/svg%3E`
+const addedImageId = (elementId) =>
+  snapshot.events
+    .filter((event) => event?.type === 3 && event?.data?.source === 0)
+    .flatMap((event) => event.data.adds ?? [])
+    .find((add) => add.node?.attributes?.id === elementId)?.node.id
 
 const inputValues = snapshot.events
   .filter((event) => event?.type === 3 && event?.data?.source === 5)
@@ -83,9 +164,20 @@ assert(inputValues.length > 0, 'missing rrweb input event')
 assert(!inputValues.includes('input-event-secret'), 'input value was not masked')
 
 if (scenario === 'default') {
+  assertEqual('embedded HTML', findElementById(fullSnapshot.data?.node, 'private-frame')?.attributes?.srcdoc, '')
+  assertEqual('ping URL', findElementById(fullSnapshot.data?.node, 'private-link')?.attributes?.ping, '')
+  for (const marker of ['frame-secret', 'frame-mutation-secret', 'ping-secret', 'ping-mutation-secret']) {
+    assert(!serializedEvents.includes(marker), `${marker} was recorded`)
+  }
   assertEqual('masked data attribute', privateInputNode.attributes?.['data-query-bearing'], '*'.repeat('?attribute_secret=visible'.length))
-  assertEqual('image src', imageNode.attributes?.src, 'http://127.0.0.1:4178/api/image')
-  assertEqual('image srcset', imageNode.attributes?.srcset, 'http://127.0.0.1:4178/api/image 1x')
+  assertEqual('image src', imageNode.attributes?.src, maskedImageSource)
+  assertEqual('image srcset', imageNode.attributes?.srcset, '')
+  assertDeepEqual('mutated image src', sourcesOf(imageNode.id), [maskedImageSource])
+  const lateImageId = addedImageId('late-image')
+  const srcsetImageId = addedImageId('srcset-image')
+  assert(lateImageId !== undefined && srcsetImageId !== undefined, 'missing added late images')
+  assertDeepEqual('late image size', sourcesOf(lateImageId), [sizedImagePlaceholder(4, 2)])
+  assertDeepEqual('srcset image size', sourcesOf(srcsetImageId), [sizedImagePlaceholder(2, 1)])
   assertEqual('image title', imageNode.attributes?.title, '*'.repeat('title-secret'.length))
   assertEqual('image style', imageNode.attributes?.style, '')
   assertDeepEqual('mutated style URL', mutationStyles, [''])
@@ -141,6 +233,21 @@ async function readSnapshot() {
     ),
     traces,
   }
+}
+
+function collectStrings(value, into = []) {
+  if (typeof value === 'string') {
+    into.push(value)
+  } else if (Array.isArray(value)) {
+    for (const item of value) {
+      collectStrings(item, into)
+    }
+  } else if (value !== null && typeof value === 'object') {
+    for (const item of Object.values(value)) {
+      collectStrings(item, into)
+    }
+  }
+  return into
 }
 
 function collectText(events) {

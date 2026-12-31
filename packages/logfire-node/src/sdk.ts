@@ -42,6 +42,10 @@ import { removeEmptyKeys } from './utils'
 const DEFAULT_LIFECYCLE_TIMEOUT_MILLIS = 30_000
 const PROCESS_HOOK_LIFECYCLE_TIMEOUT_MILLIS = 3_000
 
+// Constant, as in the browser package: the error's own details belong in the exception attributes and event, where scrubbing applies.
+const UNCAUGHT_ERROR_MESSAGE = 'Uncaught error'
+const UNHANDLED_REJECTION_MESSAGE = 'Unhandled promise rejection'
+
 export interface LogfireFlushOptions {
   timeoutMillis?: number
 }
@@ -64,6 +68,8 @@ interface ProcessListeners {
   unhandledRejection: (reason: unknown) => void
 }
 
+const PROCESS_LISTENER_EVENTS = ['beforeExit', 'SIGTERM', 'uncaughtExceptionMonitor', 'unhandledRejection'] as const
+
 type LogfireSignalListenerState = 'logfire-only' | 'user-listeners-present' | 'logfire-missing-no-others' | 'logfire-missing-with-others'
 
 interface ActiveRuntime {
@@ -71,7 +77,7 @@ interface ActiveRuntime {
   instrumentations: Instrumentation[]
   logRecordProcessors: LogRecordProcessor[]
   metricReaders: MetricReader[]
-  processListeners: ProcessListeners | undefined
+  processListeners: Partial<ProcessListeners> | undefined
   sdk: NodeSDK
   shutdownPromise: Promise<void> | undefined
   spanProcessors: SpanProcessor[]
@@ -166,10 +172,12 @@ function removeProcessListeners(runtime: ActiveRuntime): void {
   if (listeners === undefined) {
     return
   }
-  process.removeListener('beforeExit', listeners.beforeExit)
-  process.removeListener('SIGTERM', listeners.SIGTERM)
-  process.removeListener('uncaughtExceptionMonitor', listeners.uncaughtExceptionMonitor)
-  process.removeListener('unhandledRejection', listeners.unhandledRejection)
+  for (const event of PROCESS_LISTENER_EVENTS) {
+    const listener = listeners[event]
+    if (listener !== undefined) {
+      process.removeListener(event, listener)
+    }
+  }
   runtime.processListeners = undefined
 }
 
@@ -235,15 +243,6 @@ function runProcessHookBestEffort(operation: () => Promise<void>, errorMessage: 
   }
 }
 
-function crashReportMessage(value: unknown, fallback: string): string {
-  try {
-    const message: unknown = value instanceof Error ? value.message : undefined
-    return typeof message === 'string' && message !== '' ? message : fallback
-  } catch {
-    return fallback
-  }
-}
-
 async function shutdownBestEffort(runtime: ActiveRuntime, reason: string): Promise<void> {
   try {
     await shutdownRuntime(runtime, { timeoutMillis: PROCESS_HOOK_LIFECYCLE_TIMEOUT_MILLIS })
@@ -270,12 +269,16 @@ function shouldReemitSignal(listenerState: LogfireSignalListenerState): boolean 
 async function handleSIGTERM(runtime: ActiveRuntime, listener: () => void): Promise<void> {
   const listenerState = getLogfireSignalListenerState('SIGTERM', listener)
 
-  await shutdownBestEffort(runtime, 'SIGTERM')
-
   if (!shouldReemitSignal(listenerState)) {
-    diag.debug('logfire SDK: leaving SIGTERM termination to application handlers', listenerState)
+    // Another handler owns termination and may still record spans while it drains work, so the
+    // SDK stays up for it; its shutdown() call, or beforeExit, shuts the SDK down.
+    diag.debug('logfire SDK: flushing on SIGTERM and leaving shutdown to application handlers', listenerState)
+    await forceFlushBestEffort(runtime, 'SIGTERM')
     return
   }
+
+  await shutdownBestEffort(runtime, 'SIGTERM')
+  diag.info('logfire SDK: shutting down')
 
   try {
     process.kill(process.pid, 'SIGTERM')
@@ -554,15 +557,13 @@ export function start(): void {
     SIGTERM: () => {
       runProcessHookBestEffort(async () => {
         await handleSIGTERM(runtime, listeners.SIGTERM)
-        diag.info('logfire SDK: shutting down')
       }, 'logfire SDK: error handling SIGTERM')
     },
     uncaughtExceptionMonitor: (error: unknown) => {
       try {
-        const message = crashReportMessage(error, 'Uncaught error')
-        diag.info('logfire: caught uncaught exception', message)
+        diag.info('logfire: caught uncaught exception')
         try {
-          reportError(message, error, {})
+          reportError(UNCAUGHT_ERROR_MESSAGE, error, {})
         } catch (err: unknown) {
           diag.warn('logfire: failed to report error', err)
         }
@@ -576,10 +577,10 @@ export function start(): void {
     },
     unhandledRejection: (reason: unknown) => {
       try {
-        diag.error('unhandled rejection', reason)
+        diag.error('logfire: caught unhandled rejection')
 
         try {
-          reportError(crashReportMessage(reason, 'Unhandled promise rejection'), reason, {})
+          reportError(UNHANDLED_REJECTION_MESSAGE, reason, {})
         } catch (err: unknown) {
           diag.warn('logfire: failed to report error', err)
         }
@@ -590,10 +591,21 @@ export function start(): void {
       }
     },
   }
-  runtime.processListeners = listeners
-
-  process.on('beforeExit', listeners.beforeExit)
-  process.on('SIGTERM', listeners.SIGTERM)
-  process.on('uncaughtExceptionMonitor', listeners.uncaughtExceptionMonitor)
-  process.on('unhandledRejection', listeners.unhandledRejection)
+  const hooks = logfireConfig.processHooks
+  const enabled: Record<keyof ProcessListeners, boolean> = {
+    beforeExit: hooks.beforeExit,
+    SIGTERM: hooks.sigterm,
+    uncaughtExceptionMonitor: hooks.uncaughtException,
+    unhandledRejection: hooks.unhandledRejection,
+  }
+  const installed: Partial<ProcessListeners> = {}
+  for (const event of PROCESS_LISTENER_EVENTS) {
+    if (enabled[event]) {
+      Object.assign(installed, { [event]: listeners[event] })
+      process.on(event, listeners[event])
+    }
+  }
+  if (Object.keys(installed).length > 0) {
+    runtime.processListeners = installed
+  }
 }

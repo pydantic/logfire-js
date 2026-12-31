@@ -39,9 +39,8 @@ import { TailWorkerExporter } from './TailWorkerExporter'
 export * from './exportTailEventsToLogfire'
 
 type Env = unknown
-type LogfireEnv = Record<string, string | undefined>
 type WorkerHandler = ExportedHandler
-type DOClass<Env = unknown> = new (state: DurableObjectState, env: Env) => DurableObject
+type DOClass<Env = unknown> = new (state: DurableObjectState, env: Env) => DurableObject | Rpc.DurableObjectBranded
 
 type ConfigOptionsBase = Pick<
   TraceConfig,
@@ -76,7 +75,7 @@ function envString(env: Env, key: string): string | undefined {
     return undefined
   }
   const value = (env as Record<string, unknown>)[key]
-  return typeof value === 'string' ? value : undefined
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined
 }
 
 // Read when the config function runs, after the inject snippet at the top of the bundle set the release.
@@ -101,10 +100,10 @@ function configureScrubbing(config: Pick<InProcessConfigOptions, 'scrubbing'>): 
 
 function getInProcessConfig(config: InProcessConfigOptions): (env: Env) => TraceConfig {
   return (env: Env): TraceConfig => {
-    const token = envString(env, 'LOGFIRE_TOKEN') ?? ''
+    const token = envString(env, 'LOGFIRE_TOKEN')?.trim() ?? ''
     const envDeploymentEnvironment = envString(env, 'LOGFIRE_ENVIRONMENT')
 
-    const baseUrl = resolveBaseUrl(env as LogfireEnv, config.baseUrl, token)
+    const baseUrl = resolveBaseUrl({ LOGFIRE_BASE_URL: envString(env, 'LOGFIRE_BASE_URL') }, config.baseUrl, token)
     const resolvedEnvironment = config.environment ?? envDeploymentEnvironment
 
     const additionalSpanProcessors = [...(config.additionalSpanProcessors ?? [])]
@@ -147,7 +146,8 @@ export function instrumentInProcess<T>(handler: T, config: InProcessConfigOption
   return baseInstrument(handler as WorkerHandler, getInProcessConfig(config)) as T
 }
 
-export function instrumentDO<Env = unknown, T extends DOClass<Env> = DOClass<Env>>(doClass: T, config: InProcessConfigOptions): T {
+// `Env` cannot be inferred from `T`, so its default must accept a class typed with any env.
+export function instrumentDO<Env = never, T extends DOClass<Env> = DOClass<Env>>(doClass: T, config: InProcessConfigOptions): T {
   configureScrubbing(config)
   return baseInstrumentDO(doClass, getInProcessConfig(config)) as T
 }

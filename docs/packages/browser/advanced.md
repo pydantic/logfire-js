@@ -31,6 +31,11 @@ listeners. Every listener runs in that span's context. Spans and requests starte
 by a listener are its children. The span ends when the last listener returns or
 throws, so tail sampling sees every listener's work.
 
+If a browser prevents the SDK from wrapping History methods, listeners and
+click tracing still work. Click messages can omit the navigation destination.
+Without Zone.js, the SDK skips interaction tracing if the browser locks either
+event listener method so applications can still remove their listeners.
+
 A user interaction instrumentation passed through `instrumentations` keeps the
 upstream behavior of one span for each listener.
 
@@ -55,7 +60,28 @@ tuning, while the frontend application owns transport and service identity.
 `configureFrontend()` removes query strings, fragments, and URL credentials from
 standard page/request URL attributes (`http.url`, `url.full`, `http.target`, and
 `http.referrer`) before downstream span processors export them. It also removes
-`url.query` and `url.fragment`, including on resource timing events. Set
+`url.query` and `url.fragment`, including on resource timing events.
+The same policy applies to HTTP(S) URLs in exception messages, stack traces,
+nested error causes, span status messages, and HTTP status text. It also
+removes inline `data:` payloads and query strings and fragments from paths
+such as `/app.js?version=1` in these fields. If redaction changes a property
+name in a nested error cause, Logfire omits that entry and its schema property
+so that distinct URLs cannot overwrite each other. A truncated or invalid JSON
+`exception.cause` is replaced with `[REDACTED]`.
+
+[Scrubbing](../../scrubbing.md) checks these values as they were recorded, before
+URL parts are removed. A sensitive word that appears only in a query therefore
+still redacts the rest of the message. The same applies to application
+attributes whose names end in `.url`: a sensitive query redacts the whole value.
+`http.url`, `url.full`, and `http.target` keep their origin and path.
+
+A scrubbing callback receives the recorded value, including URL credentials and
+queries. Logfire removes those URL parts from the callback's result, but does not
+detect a query value that the callback copies out on its own. If a custom span
+processor edits one of these values, scrubbing checks the edited text instead.
+
+This policy preserves URL paths. Keep personal data and tokens out of paths
+and arbitrary log messages. Set
 `captureUrlQueryAndFragment: true` only when full URL capture is intended; URLs
 can contain authentication tokens. RUM page URL attributes and replay URLs have
 separate capture options. The lower-level `configure()` keeps its existing URL

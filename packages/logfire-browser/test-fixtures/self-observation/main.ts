@@ -77,7 +77,8 @@ const cleanup = logfire.configure({
 
 state.cleanup = async () => {
   if (state.phase === 'stopping' || state.phase === 'stopped') {
-    return cleanup()
+    await cleanup()
+    return
   }
   state.phase = 'stopping'
   await cleanup()

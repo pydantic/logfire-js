@@ -1,6 +1,16 @@
 import { describe, expect, it } from 'vite-plus/test'
 
-import { cutText, matchesUrlPatterns, mayReferenceCssUrl, redactSrcset, redactUrl, redactUrlsInText, truncateText } from './privacy'
+import {
+  cutText,
+  isElementIdReference,
+  matchesUrlPatterns,
+  mayReferenceCssUrl,
+  redactSrcset,
+  redactUrl,
+  redactUrlsInText,
+  sameDocumentFragment,
+  truncateText,
+} from './privacy'
 
 const baseUrl = 'https://app.example.test/current/page'
 
@@ -17,6 +27,10 @@ describe('redactUrl', () => {
 
   it('falls back to string stripping for malformed URLs', () => {
     expect(redactUrl('https://[invalid]?token=secret#details', [/.+/u], baseUrl)).toBe('https://[invalid]')
+  })
+
+  it('drops malformed authorities that could contain credentials', () => {
+    expect(redactUrl('https://alice:demo@[invalid]/x?code=private', [/.+/u], baseUrl)).toBe('[REDACTED]')
   })
 
   it('keeps only the scheme of opaque and blob URLs', () => {
@@ -57,7 +71,91 @@ describe('redactUrl', () => {
   })
 })
 
+describe('isElementIdReference', () => {
+  it('accepts plain element ids and a bare fragment', () => {
+    expect(['#icon-home', '#icon_home', '#icon:home', '#sprite.close', '#'].map(isElementIdReference)).toEqual([
+      true,
+      true,
+      true,
+      true,
+      true,
+    ])
+  })
+
+  it('rejects values that are not fragment-only or that look like hash routes or parameters', () => {
+    const values = [
+      'icon',
+      '/sprite.svg#icon',
+      'https://app.example.test/#icon',
+      '#/reset-password/abc123',
+      '#!/orders',
+      '#/orders?token=secret',
+      '#access_token=secret&state=1',
+      '#jane%40example.test',
+      '#icon home',
+      '##icon',
+    ]
+    expect(values.map(isElementIdReference)).toEqual(values.map(() => false))
+  })
+})
+
+describe('sameDocumentFragment', () => {
+  const pageUrl = 'https://app.example.test/current/page?tab=1#top'
+
+  it('returns the element id fragment of a URL that points into the page', () => {
+    expect(sameDocumentFragment('https://app.example.test/current/page?tab=1#section-2', pageUrl)).toBe('#section-2')
+    expect(sameDocumentFragment('#section-2', pageUrl)).toBe('#section-2')
+  })
+
+  it('returns nothing for other documents, route-like fragments, and no fragment', () => {
+    const values = [
+      'https://app.example.test/current/page#section-2',
+      'https://app.example.test/other#section-2',
+      'https://other.example.test/current/page?tab=1#section-2',
+      'https://app.example.test/current/page?tab=1#/reset?token=secret',
+      'https://app.example.test/current/page?tab=1#access_token=secret',
+      'https://app.example.test/current/page?tab=1#',
+      'https://app.example.test/current/page?tab=1',
+      'https://[invalid]#section',
+    ]
+    expect(values.map((value) => sameDocumentFragment(value, pageUrl))).toEqual(values.map(() => undefined))
+  })
+})
+
 describe('redactUrlsInText', () => {
+  it('protects inline script payloads and relative frame URLs while respecting capture settings', () => {
+    const stack = '    at data:text/javascript,throw Error("value"):1:2\nfn@/app.js?code=private#part:3:4'
+    expect(redactUrlsInText(stack, [/.+/u], baseUrl, { stackTrace: true })).toBe('    at data::1:2\nfn@https://app.example.test/app.js:3:4')
+    expect(redactUrlsInText(stack, [], baseUrl, { stackTrace: true })).toBe(stack)
+  })
+
+  it('redacts absolute URLs after a path prefix even when only the absolute URL matches', () => {
+    const stack = 'Error: /proxy/https://user:pass@cdn.test/app.js\n    at run (proxy/https://user:pass@cdn.test/app.js?code=private:2:3)'
+    expect(redactUrlsInText(stack, [/^https:/u], baseUrl, { stackTrace: true })).toBe(
+      'Error: /proxy/https://cdn.test/app.js\n    at run (proxy/https://cdn.test/app.js:2:3)'
+    )
+  })
+
+  it('drops credentials when a scheme-like host splits the URL inside its authority', () => {
+    const url = 'https://alice:demo@https://api.test/x?code=private#part'
+    const clean = '[REDACTED]https://api.test/x'
+    expect(redactUrlsInText(`Failed ${url}`, [/.+/u], baseUrl)).toBe(`Failed ${clean}`)
+    expect(redactUrlsInText(`    at run (${url}:2:3)`, [/.+/u], baseUrl, { stackTrace: true })).toBe(`    at run (${clean}:2:3)`)
+    expect(redactUrlsInText(url, [], baseUrl)).toBe(url)
+  })
+
+  it('applies a matching gateway policy to the embedded URL in messages and stack frames', () => {
+    const gateway = 'https://gateway.example/proxy/'
+    const url = `${gateway}https://user:pass@api.partner.test/v1?code=private#part`
+    const clean = `${gateway}https://api.partner.test/v1`
+    const gatewayOnly = [/^https:\/\/gateway\.example\//u]
+
+    expect(redactUrlsInText(`Failed ${url}`, gatewayOnly, baseUrl)).toBe(`Failed ${clean}`)
+    expect(redactUrlsInText(`    at run (${url}:2:3)`, gatewayOnly, baseUrl, { stackTrace: true })).toBe(`    at run (${clean}:2:3)`)
+    expect(redactUrlsInText(url, [/^https:\/\/gateway\.example\/proxy\/https:/u], baseUrl)).toBe(clean)
+    expect(redactUrlsInText(url, [/^https:\/\/other\.example\//u], baseUrl)).toBe(url)
+  })
+
   it('redacts matching URLs inside stack frames and keeps line and column numbers', () => {
     const stack = [
       'Error: boom',

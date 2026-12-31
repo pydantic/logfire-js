@@ -1,5 +1,211 @@
 # @pydantic/logfire-browser
 
+## 0.44.6
+
+### Patch Changes
+
+- 666f8f7: Apply scrubbing patterns to error text and `*.url` attributes as recorded, before `configureFrontend()` removes URL credentials, queries, and fragments. Exception events, stack traces, and span status messages are now redacted consistently with the span's own attributes. An application attribute whose name ends in `.url` is now redacted as a whole when its query matches a scrubbing pattern.
+
+## 0.44.5
+
+### Patch Changes
+
+- 5eb5edf: Remove URL credentials, queries, and fragments from frontend error messages, nested causes, span status messages, and HTTP status text by default. Protect relative script URLs and inline script data in browser and replay stack traces.
+  
+  Replay now clears `srcdoc` and `ping` attributes and masks `content` attributes when text masking is enabled.
+- 5eb5edf: Replace `web_vital.inp.script.invoker` with `web_vital.inp.script.invoker_type` to avoid recording raw URLs and element IDs. Update queries that use the old field to group by invoker type instead. The normalized script URL remains available in `web_vital.inp.script.source_url`.
+
+## 0.44.4
+
+### Patch Changes
+
+- 3aa147b: Avoid unnecessary trace retries when exporter cleanup fails, when live exports need a recovery slot, or when concurrent recovery encounters a header error. An upload can still be delivered twice if its acknowledgment is lost.
+- 3aa147b: Keep application listeners and click tracing working when the browser prevents changes to the History API. Click messages can omit the navigation destination in these browsers. If the browser locks event listener methods, skip tracing that would prevent listeners from being removed. Registering the same callback for capture and bubble now keeps each registration independent.
+- Updated dependencies [3aa147b]
+  - logfire@0.28.5
+
+## 0.44.3
+
+### Patch Changes
+
+- Updated dependencies [3fb7d83]
+  - logfire@0.28.4
+
+## 0.44.2
+
+### Patch Changes
+
+- Updated dependencies [8c37e40]
+  - logfire@0.28.3
+
+## 0.44.1
+
+### Patch Changes
+
+- efbbd4f: Keep user interaction span messages under the same redaction as their attributes. Since 0.44.0 the message shows the target element's XPath and, after a History API navigation, the destination path. Neither went through the redaction that applies elsewhere:
+  
+  - The default scrubbing patterns redacted `target_xpath` when an element id contained words such as `password`, `auth`, or `session`, but the message still exported the raw XPath. An id built from application data, such as `password=customer-secret`, reached the message unredacted. The message now shows the same redacted value as the attribute, such as `click [Scrubbed due to 'password']`. A filter on `target_xpath` still misses such elements. If your element ids never hold sensitive data, add `target_xpath` to `scrubbing.safeKeys` to keep the XPath in both places.
+  - The destination path in the message, such as `click //*[@id="open"] → /projects/123`, was the raw pathname. A `rum.session.urlAttributes` callback that redacts capability paths, such as share or device links, did not apply to it. The message now uses the callback's `path` value, the same value as `logfire.page.url.path`. With `urlAttributes: false`, or when the callback returns no path, the message has no destination path.
+
+## 0.44.0
+
+### Minor Changes
+
+- 1cd0c9c: Stop putting the target element's XPath in user interaction span names. An XPath in the name made one span name per element, which breaks grouping, autocomplete, and alerting by span name. The name is now the event type only, such as `click`, and the span message shows the event type and the XPath, such as `click //*[@id="save"]`. The XPath stays in `target_xpath`. When a listener changes the URL with the History API, the instrumentation no longer renames the span to `Navigation: <path>`. The name stays the event type, and the message adds the destination path, such as `click //*[@id="open"] → /projects/123`.
+  
+  **Behavior change:** this affects every application that has user interaction auto-instrumentation on. New interaction spans no longer have the XPath in their name, so a query, alert, or dashboard that matches the XPath in `span_name` stops matching them. Filter on `target_xpath` instead. Queries that match `Navigation:` span names must filter on the message instead. The `event_type` and `target_xpath` attributes do not change. Data recorded by earlier versions keeps the old names, so a query over a time range that includes them must match both forms.
+
+## 0.43.1
+
+### Patch Changes
+
+- Updated dependencies [08f7455]
+  - logfire@0.28.2
+
+## 0.43.0
+
+### Minor Changes
+
+- dde972f: Stop putting the URL path in fetch and XHR span names, as the OpenTelemetry HTTP span conventions require. A path in the name made one span name per URL, which breaks grouping, autocomplete, and alerting by span name. The name is now the method only, such as `GET` or `HTTP GET`, and the span message shows the method and the concrete path, such as `HTTP GET /projects/42`. The new `getUrlTemplate` option adds a low-cardinality template to the name, such as `HTTP GET /projects/{id}`, and sets it as `url.template`.
+  
+  **Behavior change:** this affects every application that has fetch or XHR auto-instrumentation on. New request spans no longer have the path in their name, so a query, alert, or dashboard that matches the path in `span_name` stops matching them. Filter on `url.full` or `http.url` instead, or set `getUrlTemplate` and filter on `url.template`. The URL attributes do not change. Data recorded by earlier versions keeps the old names, so a query over a time range that includes them must match both forms.
+
+## 0.42.3
+
+### Patch Changes
+
+- Updated dependencies [f1ee3ad]
+  - logfire@0.28.1
+
+## 0.42.2
+
+### Patch Changes
+
+- Updated dependencies [553fdc3]
+  - logfire@0.28.0
+
+## 0.42.1
+
+### Patch Changes
+
+- 0318837: Link rage, dead, and slow clicks from the first seconds of a recording to their replay. A full recording links spans only after it passes its minimum duration, so a signal from a click before then had no `logfire.session_replay.id`, and Logfire left it out of the replay's frustration counts, filters, and timeline. The SDK now holds such a signal until the recording passes the minimum, then adds the replay attributes. If the recording ends first, or the page hides, the SDK reports the signal without the link, as before.
+
+## 0.42.0
+
+### Minor Changes
+
+- eefbb93: Add `rum.webVitals.routeClock`. A route that redirects to another route before the first input, such as a sign-in callback, now reports a `route_handoff` span with the time it held the screen. When a later route painted the largest element, the LCP span carries that route and a value measured from that route's start, and it keeps the browser's value in `web_vital.lcp.document_value`. Web Vitals metrics keep the browser's value. The option is off by default.
+
+## 0.41.7
+
+### Patch Changes
+
+- Updated dependencies [63fa180]
+- Updated dependencies [63fa180]
+  - logfire@0.27.0
+
+## 0.41.6
+
+### Patch Changes
+
+- Updated dependencies [c7e5fcc]
+  - logfire@0.26.5
+
+## 0.41.5
+
+### Patch Changes
+
+- Updated dependencies [4a5cc45]
+  - logfire@0.26.4
+
+## 0.41.4
+
+### Patch Changes
+
+- Updated dependencies [9b571d5]
+  - logfire@0.26.3
+
+## 0.41.3
+
+### Patch Changes
+
+- Updated dependencies [4848119]
+  - @pydantic/logfire-session-replay@0.14.0
+
+## 0.41.2
+
+### Patch Changes
+
+- 19a7b90: Warn about a `sampling.head` outside `0` to `1` or `NaN` and keep every trace. Before, a head above `1` or `NaN` kept every trace and a negative head dropped every trace, with no sign of the mistake. The Node SDK throws for such a value; the browser SDK warns through the OpenTelemetry diagnostic logger instead, so a mistake in the option cannot stop the page that calls `configure()`.
+- Updated dependencies [134b53b]
+  - logfire@0.26.2
+
+## 0.41.1
+
+### Patch Changes
+
+- 28286fe: Stop setting a time to first byte of `0` on the FCP and LCP spans of soft navigations and back/forward cache restores. Neither has a document request to time, so the `web-vitals` library fills the `timeToFirstByte` part of the FCP and LCP attribution with a placeholder `0`. The SDK copied that placeholder to `web_vital.fcp.time_to_first_byte` and `web_vital.lcp.time_to_first_byte`, so an average or percentile of those attributes read lower than the value for real document requests.
+  
+  **Behavior change:** this affects every application that has `rum.webVitals` on, because each back/forward cache restore reports FCP and LCP in browsers that measure them. Soft navigations are affected only with `reportSoftNavs: true`. The `web_vital.fcp` and `web_vital.lcp` spans of these two navigation types no longer have a `web_vital.fcp.time_to_first_byte` or `web_vital.lcp.time_to_first_byte` attribute, so the attribute is `NULL` in a query. Averages and percentiles of the attribute rise to the value for real document requests. A filter such as `time_to_first_byte = 0` no longer matches these spans, and an expression that adds or subtracts the attribute gives `NULL` for them unless you wrap the attribute in `COALESCE(..., 0)`. The other parts still add up to `web_vital.value`, because the removed part was `0`. Data recorded by earlier versions keeps the `0` readings: exclude them with `web_vital.navigation_type NOT IN ('soft-navigation', 'back-forward-cache')`. The FCP and LCP values, the other attribution attributes, and the histograms do not change. A document load still carries the attribute, and a prerendered document still reports its real `0`.
+
+## 0.41.0
+
+### Minor Changes
+
+- d685120: Add `rum.webVitals.stableSelectors`, and keep the CSS selector of a Web Vital target that has a component name.
+  
+  `web-vitals` ends the selector of a target at the first element that has an id. When a framework generates that id at render time, such as a React `useId` id (`:r1:`, `«r1»`, `_r_1_`) or a library id built on one (`radix-:r1:`), the selector is different on each page view and does not group. With `stableSelectors: true`, the SDK treats an element with a generated id as an element with no id, so `#:r1:>span` becomes `#app>div.card>span`. The documentation lists the detected ids and the limits.
+  
+  A target that is reported as `component:<name>` now also has its CSS selector in `web_vital.lcp.target_selector`, `web_vital.inp.target_selector`, or `web_vital.cls.largest_shift_target_selector`.
+  
+  **Behavior change:** none for the target attributes until an application sets `stableSelectors: true`. With the option on, a selector that held a generated id is replaced by a selector without it, so new records for those elements no longer match the selectors stored earlier. A selector with no generated id in it stays the same, character for character. A hand-written id that looks generated is also left out: one that holds a React-style token, such as `tab-:r2:`, or one that starts with `radix`, `headlessui`, or `react-aria` and ends with a number, such as `radix-demo-2`. The `target_selector` attributes are new and appear only on records whose target is a `data-logfire-component` name; an application that passes its own `rum.webVitals.generateTarget` gets none.
+
+## 0.40.1
+
+### Patch Changes
+
+- ade61a6: Stop reporting a time to first byte of `0` for back/forward cache restores. When the browser restores a page from the back/forward cache, the `web-vitals` library emits a placeholder TTFB of `0`, because a restore has no document request to time. The SDK recorded that placeholder as a `web_vital.ttfb` span and as a `logfire.browser.web_vital.ttfb` histogram point, so TTFB averages and percentiles read lower than the real value. By default the histogram has no `web_vital.navigation_type` attribute, so a metric query could not exclude those points.
+  
+  **Behavior change:** this affects every application that has `rum.webVitals` on. A back/forward cache restore now gives no `web_vital.ttfb` span and no TTFB histogram point, so the number of TTFB records drops, and TTFB averages and percentiles rise to the value for real document requests. The size of the change depends on how often your pages are restored from the back/forward cache. Data recorded by earlier versions keeps the `0` readings: exclude them from span queries with `web_vital.navigation_type != 'back-forward-cache'`. Histogram points recorded by earlier versions can be separated only if they carry `web_vital.navigation_type`, which needs `reportSoftNavs` or a `rum.webVitals.metrics.attributes` callback that adds it. Without that attribute, expect a step up in TTFB charts at the upgrade. LCP, INP, CLS, and FCP are still reported for a restore, and a history navigation that loads the document again (`back-forward`) still reports its TTFB.
+
+## 0.40.0
+
+### Minor Changes
+
+- b21d321: Give Web Vital targets a stable name with a `data-logfire-component` attribute. The SDK reports the element behind LCP, INP, and the largest layout shift (`web_vital.lcp.target`, `web_vital.inp.target`, `web_vital.cls.largest_shift_target`) as the CSS selector that `web-vitals` generates. That selector holds class names and generated ids, such as `#:r1:>span`, so the same element gets a different value between builds and page views and does not group. An element that has the attribute, or is inside an element that has it, is now reported as `component:<name>`, for example `component:MessageList`.
+  
+  **Behavior change:** none until an application adds the attribute. An element with no named ancestor keeps the same CSS selector as before, and an application that passes its own `rum.webVitals.generateTarget` is not affected, because that function replaces the default naming. After an application adds the attribute, new records for the named elements hold `component:<name>` and not a selector, so they no longer match the selectors stored earlier for those elements. To keep CSS selectors for every element, pass `generateTarget: () => undefined`.
+
+### Patch Changes
+
+- 1c00811: Stop reporting a time to first byte of `0` for soft navigations. With `rum.webVitals.reportSoftNavs` on, the `web-vitals` library emits a placeholder TTFB of `0` for each soft navigation, because a route change inside a single-page application has no document request to time. The SDK recorded that placeholder as a `web_vital.ttfb` span and as a `logfire.browser.web_vital.ttfb` histogram point, so every TTFB average or percentile that did not exclude `web_vital.navigation_type = 'soft-navigation'` read lower than the real value.
+  
+  **Behavior change:** this affects only applications that set `reportSoftNavs: true`. They now get no `web_vital.ttfb` span and no TTFB histogram point for a soft navigation, so the number of TTFB records drops and TTFB averages and percentiles no longer include those `0` readings. A query that already excludes soft navigations returns the same result. Data recorded by earlier versions keeps the `0` readings, so keep that filter for time ranges that include them. LCP, INP, CLS, and FCP are still reported for soft navigations.
+
+## 0.39.0
+
+### Minor Changes
+
+- 68d4231: Let applications start session replay only after the user consents. With `autoStart: false`, replay records, stores, and sends nothing, and keeps no reported errors, until `start()` is called; the browser SDK does not load the replay package before then either (`cleanup.sessionReplay.start()`). `stop({ discard: true })` handles withdrawn consent: it detaches the recorder and drops buffered and queued replay data instead of uploading it. A `stop()` while the replay package is still loading now keeps the recorder from starting at all, where it previously attached and then stopped it.
+
+### Patch Changes
+
+- Updated dependencies [68d4231]
+  - @pydantic/logfire-session-replay@0.13.0
+
+## 0.38.0
+
+### Minor Changes
+
+- 5a363fd: Mask images in session replays by default, so a replay no longer records the URLs of the images a user saw, and playback no longer loads those images from their original hosts. The new `maskAllImages` option follows `maskAllText` unless it is set explicitly. Before upload, the recorder replaces image sources with a gray placeholder in full snapshots and DOM changes: `img` and `input type="image"` sources, `srcset`, `<picture>` sources, SVG `<image>` links, video posters, `background` attributes, and image preload links. A masked image has the natural size of the image it replaces, including one that loads after it was recorded, so playback lays it out as the page did. Inline styles that could reference a URL, such as CSS backgrounds, are removed even with `redactUrlPatterns: []`. Stylesheets, video and audio sources, `<object>`, and `<embed>` are not covered.
+  
+  **Behavior change:** with the default `maskAllText: true`, replays now show placeholders where images were. To record image URLs again while text stays masked, set `maskAllImages: false`. Recordings made with `maskAllText: false` are unchanged unless `maskAllImages: true` is set.
+
+### Patch Changes
+
+- Updated dependencies [5a363fd]
+  - @pydantic/logfire-session-replay@0.12.0
+
 ## 0.37.0
 
 ### Minor Changes
