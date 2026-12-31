@@ -5,7 +5,7 @@ description: Scrub sensitive data from Logfire TypeScript SDK span attributes be
 
 # Scrubbing
 
-The TypeScript SDK scrubs sensitive-looking attribute values before export. Scrubbing applies to every exported span, including spans from automatic instrumentation and attributes set after a span starts, and to span event attributes, span link attributes, and Node.js log records.
+The TypeScript SDK scrubs sensitive-looking attribute values before export. Scrubbing applies to every exported span, including spans from automatic instrumentation and attributes set after a span starts, and to span event attributes, span link attributes, Node.js log records, and the result events of [online evaluation](evals.md#online-evaluation) in every runtime.
 
 In the browser and in Cloudflare Workers, span processors you add yourself (`spanProcessors` and `additionalSpanProcessors`) run before this pass and receive unscrubbed spans. In Node.js, `additionalSpanProcessors` receive scrubbed spans when a span ends, with tail sampling too. A tail sampling callback sees the recorded values.
 

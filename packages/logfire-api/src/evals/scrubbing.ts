@@ -9,7 +9,6 @@ import type { JsonPath, ScrubbedNote } from '../AttributeScrubber'
 import { MAX_EXCEPTION_TEXT_LENGTH, scrubExceptionText } from '../exceptionText'
 import { scrubOrFail } from '../exportScrubbing'
 import { logfireApiConfig } from '../logfireApiConfig'
-import { getOwn } from '../ownRecord'
 import { scrubbedText } from '../scrubbedNotes'
 import { attributeJsonReplacer } from '../serializeAttributes'
 import { truncateString } from '../truncateString'
@@ -21,7 +20,8 @@ function isSafeAttribute(key: string): boolean {
 
 function scrubEntry(parent: string, key: string, value: unknown, notes: ScrubbedNote[] = []): unknown {
   const scrubbed = scrubOrFail([parent], Object.fromEntries([[key, value]]), notes)
-  return typeof scrubbed === 'string' ? scrubbed : getOwn(scrubbed as Record<string, unknown>, key)
+  // A scrubber can replace the name too.
+  return typeof scrubbed === 'string' ? scrubbed : Object.values(scrubbed as Record<string, unknown>)[0]
 }
 
 /**
