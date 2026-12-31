@@ -169,10 +169,9 @@ sandbox code makes:
 
 - `experimental_refineToolInput`, tool-call repair, per-tool timeouts, and hooks such as `onToolExecutionStart`. Put a
   check that must run for every call in the tool's `execute` or in `approval`.
-- The AI SDK's telemetry settings. Each call's arguments are recorded on a Logfire span, also with
-  `recordInputs: false`.
+- The AI SDK's telemetry settings. Set `codeMode()`'s own `telemetry` option too.
 
-`codeMode()` takes approval and context as options:
+`codeMode()` takes approval, context and telemetry as options:
 
 - `context`: each tool's context, keyed by tool name, as `toolsContext`. An invalid one fails the call, and the details
   go to the trace only.
@@ -180,10 +179,14 @@ sandbox code makes:
   can wait for a person. An async function can ask one itself and return `'approved'` or `'denied'`, within
   `limits.timeout`. Tools with `needsApproval` are rejected. A function that throws denies the call, and its error goes
   to the trace only. Its `messages` do not contain the calls that sandbox code already made.
+- `telemetry`: what is recorded of each call that sandbox code makes. By default, that is a Logfire span with the call's
+  arguments. `{ recordInputs: false }` leaves the arguments out, but an error message can still repeat them.
+  `{ isEnabled: false }` records nothing, including the errors of `approval` functions and invalid contexts.
 - Sandbox code gets what `execute` returns, so a tool with `toModelOutput` is rejected rather than having its
   filtering bypassed.
 - `limits`: a wall-clock `timeout` per snippet that includes time spent waiting on tools (in milliseconds, default 30,000), and caps
-  on nested calls, concurrent calls, and the sizes of code, results and tool input and output. Two limits are fixed: values
+  on nested calls, concurrent calls, and the sizes of code, results and tool input and output, for each call and
+  for all calls of a snippet together (`toolBytes`, default 100 MB). Two limits are fixed: values
   can be nested 200 levels deep, and 100 sleeps can wait at the same time.
 - `osPolicy`: Monty's clock, time zone, sleep and randomness settings. By default, as in pydantic-ai, code has no
   clock or randomness (`datetime.now()` and `random` raise an error), and sleeps wait on your server within the

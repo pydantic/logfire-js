@@ -1,7 +1,15 @@
 /** AI SDK agents use `codeMode` and `CodeModeOptions` to run tool-calling Python; `onError` reports Agent Sandboxes failures without exposing their details to models or UI streams. */
 import type { Context } from '@opentelemetry/api'
 import type { MontySession, OsPolicy, RemoteCheckoutOptions } from '@pydantic/monty'
-import type { JSONValue, StreamTextOnErrorCallback, Tool, ToolApprovalConfiguration, ToolExecutionOptions, ToolSet } from 'ai'
+import type {
+  JSONValue,
+  StreamTextOnErrorCallback,
+  TelemetryOptions,
+  Tool,
+  ToolApprovalConfiguration,
+  ToolExecutionOptions,
+  ToolSet,
+} from 'ai'
 
 import { context as otelContext } from '@opentelemetry/api'
 import { agentSandboxes } from '@pydantic/logfire-agent-sandboxes'
@@ -81,6 +89,13 @@ export interface CodeModeOptions<TOOLS extends ToolSet, RUNTIME_CONTEXT = unknow
   /** Passed to `approval` functions; tool execution does not see generateText's `runtimeContext`. */
   runtimeContext?: RUNTIME_CONTEXT
   limits?: CodeModeLimits
+  /**
+   * What code mode records of nested calls, in the shape of generateText's `telemetry`, which the AI SDK does not pass
+   * to tools: set it in both places. Every call gets a Logfire span with its arguments by default. `recordInputs: false`
+   * leaves the arguments out; error messages are still recorded and can repeat them. `isEnabled: false` records nothing,
+   * so the errors of an `approval` function and of an invalid `context` are then not reported anywhere.
+   */
+  telemetry?: Pick<TelemetryOptions, 'isEnabled' | 'recordInputs'>
   /**
    * Monty's clock, time zone, sleep and randomness settings, merged key by key over the default, which has no clock
    * or randomness and waits for sleeps on the host (pydantic-ai's policy). For example, `{ datetime: 'system',
@@ -219,6 +234,12 @@ function schemaArgNames(kwargs: Record<string, unknown>, renamed: ReadonlyMap<st
 
 function toolInputTooLarge(name: string, maxBytes: number): string {
   return `The arguments to ${name}() are more than ${String(maxBytes)} bytes of JSON, over the limit for one call.`
+}
+
+const USE_FEWER_BYTES = 'Request less data, or split the work across several `run_code` calls.'
+
+function toolBytesLeft(maxBytes: number): string {
+  return `what is left of the ${String(maxBytes)} bytes that tool arguments and results may use per \`run_code\` call`
 }
 
 /** The JSON a tool result is sent as. Throws for one over the limits, or with no JSON form, such as a bigint or a cycle. */
@@ -381,6 +402,7 @@ class Snippet {
   printed: PrintCapture
   deadline = Number.POSITIVE_INFINITY
   callCount = 0
+  toolBytes = 0
   pendingSleeps = 0
   budgetExhausted = false
   stopped: StopReason | undefined
@@ -1001,9 +1023,18 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
     const toolCallId = `${snippet.id}__${String(snippet.callCount)}`
     const kwargs = schemaArgNames(keywordArguments(pythonName, args, limits.toolInputBytes), this.schemaArgNames.get(pythonName))
 
-    if (byteLength(JSON.stringify(kwargs)) > limits.toolInputBytes) {
+    const inputBytes = byteLength(JSON.stringify(kwargs))
+    if (inputBytes > limits.toolInputBytes) {
       throw pythonError('ValueError', toolInputTooLarge(pythonName, limits.toolInputBytes))
     }
+    if (snippet.toolBytes + inputBytes > limits.toolBytes) {
+      snippet.budgetExhausted = true
+      throw pythonError(
+        'RuntimeError',
+        `The arguments to ${pythonName}() need more than ${toolBytesLeft(limits.toolBytes)}, so it did not run. ${USE_FEWER_BYTES}`
+      )
+    }
+    snippet.toolBytes += inputBytes
     const unsupported = unsupportedInput(kwargs)
     if (unsupported !== undefined) {
       throw pythonError('ValueError', `The arguments to ${pythonName}() ${unsupported}.`)
@@ -1068,10 +1099,8 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
     let failure: { error: unknown } | undefined
     snippet.calls.push(record)
     try {
-      return await logfire.span(
-        'run_code called {tool_name}',
-        { tool_name: toolName, tool_call_id: toolCallId, arguments: input },
-        {},
+      return await this.traced(
+        { tool_name: toolName, tool_call_id: toolCallId, ...(this.options.telemetry?.recordInputs === false ? {} : { arguments: input }) },
         async () => {
           let output: unknown
           try {
@@ -1090,9 +1119,19 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
           // The tool returned, so a value that has no JSON form is reported as such and not as a tool error.
           record.status = 'returned'
           let json: string
+          const left = limits.toolBytes - snippet.toolBytes
           try {
-            json = toolOutputJson(output, limits.toolOutputBytes)
+            json = toolOutputJson(output, Math.min(limits.toolOutputBytes, left))
           } catch (error) {
+            if (error instanceof ValueTooLargeError && left < limits.toolOutputBytes) {
+              snippet.budgetExhausted = true
+              record.outputPreview = '<over the total limit>'
+              throw pythonError(
+                'RuntimeError',
+                `${pythonName}() returned more than ${toolBytesLeft(limits.toolBytes)}. ` +
+                  `The call ran, so do not repeat it to get the same result. ${USE_FEWER_BYTES}`
+              )
+            }
             if (error instanceof ValueTooLargeError) {
               record.outputPreview = `<more than ${String(limits.toolOutputBytes)} bytes, over the limit>`
               throw pythonError(
@@ -1114,6 +1153,7 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
                 'The call ran, so do not repeat it to get the same result.'
             )
           }
+          snippet.toolBytes += byteLength(json)
           const result = JSON.parse(json) as unknown
           record.outputPreview = preview(result)
           return result
@@ -1127,6 +1167,10 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
         releaseOnce()
       }
     }
+  }
+
+  private async traced(attributes: Record<string, unknown>, call: () => Promise<unknown>): Promise<unknown> {
+    return this.options.telemetry?.isEnabled === false ? call() : logfire.span('run_code called {tool_name}', attributes, {}, call)
   }
 
   private async execute(target: TOOLS[string], input: unknown, options: ToolExecutionOptions<unknown>): Promise<unknown> {
@@ -1162,6 +1206,9 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
 
   /** For a failure of the application's own configuration, whose text must not reach the sandbox or the model. */
   private reportToDeveloper(message: string, error: unknown, toolName: string, toolCallId: string): void {
+    if (this.options.telemetry?.isEnabled === false) {
+      return
+    }
     const recorded = traceError(error, this.errorBytes)
     logfire.reportError(message, recorded instanceof Error ? recorded : new Error(String(recorded)), {
       tool_name: toolName,

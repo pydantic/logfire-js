@@ -1,5 +1,5 @@
 ---
-'@pydantic/logfire-ai-sdk-code-mode': patch
+'@pydantic/logfire-ai-sdk-code-mode': minor
 ---
 
 Keep code mode's limits in force for values, errors and waits that they did not cover.
@@ -15,5 +15,7 @@ Keep code mode's limits in force for values, errors and waits that they did not 
 - `onToolError` keeps the original error when it returns something other than a string or an error.
 - An abort, `close()` or the time limit now also stops calls that wait behind tools that block the event loop, and an abort or `close()` stops a call that waits for a free sandbox. A queued `run_code` call returns at its own abort.
 - `limits.timeout` above 2,147,483,647 milliseconds is refused. It stopped every snippet at once.
+- A new limit, `limits.toolBytes`, caps the arguments and results of all nested calls in one snippet together. The default is 100 MB, or what one call may use when that is more.
+- A new `telemetry` option takes `recordInputs: false`, to leave the arguments of nested calls out of their spans, and `isEnabled: false`, to record no spans. The AI SDK does not pass its own `telemetry` setting to tools.
 - A snippet can have at most 100 sleeps waiting at the same time.
 - An `osPolicy` key set to `undefined` keeps its default.
