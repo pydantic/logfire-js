@@ -158,7 +158,7 @@ export interface SessionReplayConfig {
    * `placeholder`, and `data-*`. Defaults to true.
    */
   maskAllText?: boolean
-  /** Mask the values of all inputs, including hidden inputs. Defaults to true. */
+  /** Mask form values and omit checkbox and radio states and interactions. Defaults to true. */
   maskAllInputs?: boolean
   /**
    * Replace image sources with a gray placeholder before upload, so playback loads no recorded

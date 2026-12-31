@@ -42,9 +42,9 @@ async function recordUpload(act: (replay: ReturnType<typeof startSessionReplay>)
 
 it.each([undefined, false])('masks form values independently of text masking (maskAllText %s)', async (maskAllText) => {
   document.body.innerHTML = `
-    <input type="radio" name="group" value="sampleA">
+    <input type="radio" name="group" value="sampleA" checked>
     <input type="radio" name="group" value="sampleB">
-    <input type="checkbox" value="sampleC">
+    <input type="checkbox" value="sampleC" checked aria-checked="true" data-checked="true" data-state="checked">
     <input type="hidden" value="sampleD">
     <input value="sampleE">
     <select><option value="sampleF">Label</option></select>
@@ -55,30 +55,71 @@ it.each([undefined, false])('masks form values independently of text masking (ma
         input.setAttribute('value', 'sampleUpdate')
         if (input instanceof HTMLInputElement && input.matches('[type=radio], [type=checkbox]')) {
           input.click()
+          input.checked = true
+          input.toggleAttribute('checked')
+          input.setAttribute('aria-checked', 'false')
+          input.setAttribute('data-state', 'unchecked')
         }
       }
-      document.body.insertAdjacentHTML('beforeend', '<input type="checkbox" value="sampleAdded">')
+      document.body.insertAdjacentHTML('beforeend', '<input type="checkbox" value="sampleAdded" checked>')
     },
     maskAllText === undefined ? {} : { maskAllText }
   )
   expect(body).not.toContain('sample')
   expect(body).toContain('"value":"************"')
   expect(body).toContain('"value":"***********"')
-  expect(events.map((event) => event.data)).toContainEqual(
-    expect.objectContaining({ source: IncrementalSource.Input, isChecked: true, text: '************' })
-  )
+  expect(body).not.toMatch(/checked/iu)
+  expect(events.map((event) => event.data)).not.toContainEqual(expect.objectContaining({ source: IncrementalSource.Input }))
+})
+
+it('preserves unrelated values in snapshots and mutations', async () => {
+  document.body.innerHTML = '<progress value="40" max="100"></progress><meter value="0.5"></meter><ol><li value="5"></li></ol>'
+  const { body } = await recordUpload(() => {
+    document.querySelector('progress')?.setAttribute('value', '50')
+  })
+  for (const value of ['40', '0.5', '5', '50']) {
+    expect(body).toContain(`"value":"${value}"`)
+  }
 })
 
 it('keeps form values when input masking is disabled', async () => {
-  document.body.innerHTML = '<input type="checkbox" value="visible">'
+  document.body.innerHTML = '<input type="checkbox" value="visible" checked>'
   const { body } = await recordUpload(
     () => {
       document.querySelector('input')?.setAttribute('value', 'updated')
+      document.querySelector('input')?.click()
     },
     { maskAllInputs: false }
   )
+  expect(body).toContain('"checked":true')
+  expect(body).toContain('"isChecked":false')
   expect(body).toContain('"value":"visible"')
   expect(body).toContain('"value":"updated"')
+})
+
+it('hides both sides of checked-state flags and implicit option values when visible text is enabled', async () => {
+  document.body.innerHTML = `
+    <label for="one"><span>Choice</span></label>
+    <input id="one" type="checkbox" checked data-headlessui-state="checked">
+    <input type="checkbox" data-headlessui-state="" data-state="">
+    <select><option>fixtureInitial</option><option value="explicit">Visible label</option></select>
+    <p class="private">fixtureSelective</p>`
+  const { body, events } = await recordUpload(
+    () => {
+      document.querySelector('span')?.click()
+      document.querySelector('#one')?.setAttribute('data-headlessui-state', '')
+      const option = document.querySelector('option')
+      if (option?.firstChild) {
+        option.firstChild.textContent = 'fixtureUpdate'
+        option.setAttribute('selected', '')
+        option.insertAdjacentHTML('afterend', '<option>fixtureAdded</option>')
+      }
+    },
+    { maskAllText: false, maskTextSelector: '.private' }
+  )
+  expect(body).not.toMatch(/fixture|data-headlessui-state|data-state|"selected"|checked/iu)
+  expect(body).toContain('Visible label')
+  expect(events.map((event) => event.data)).not.toContainEqual(expect.objectContaining({ source: IncrementalSource.MouseInteraction }))
 })
 
 it('scrubs automatic errors, rejections and opt-in console arguments before upload', async () => {

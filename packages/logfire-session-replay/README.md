@@ -287,16 +287,23 @@ second copy of private text, and playback does not need link tracking URLs.
 
 The recorder masks all rendered text and input values by default
 (`maskAllText: true`, `maskAllInputs: true`). `maskAllInputs` also masks
-hidden, radio, checkbox, and option values in snapshots and updates. Checkbox and radio
-checked states remain visible. `maskAllText` also masks the text-bearing attributes
+hidden, radio, checkbox, and option values in snapshots and updates. By default,
+replay hides checked states and omits direct interactions with radio buttons,
+checkboxes, and their labels. It omits `aria-checked`, `data-checked`,
+`data-headlessui-state`, and selection changes on options. If an option has
+no explicit value, replay masks its text because the form submits it. Set `maskAllInputs: false`
+to record values and checked states. Pointer positions and other page changes
+can still reveal choices. Use `blockSelector` for sensitive sections.
+
+`maskAllText` also masks the text-bearing attributes
 `title`, `alt`, `content`, `aria-label`, `aria-description`, `aria-placeholder`,
 `aria-roledescription`, `aria-valuetext`, `label`, `placeholder`, the value of
 `button`, `submit`, and `reset` inputs, and `data-*` attributes. So that styled
 states and themes replay correctly, `data-*` values that are empty, `true`, or
 `false` are kept, as are the attributes `data-state`, `data-orientation`,
 `data-side`, `data-align`, `data-placement`, `data-popper-placement`,
-`data-disabled`, `data-highlighted`, `data-selected`, `data-checked`,
-`data-active`, `data-headlessui-state`, `data-slot`, `data-variant`,
+`data-disabled`, `data-highlighted`, `data-selected`,
+`data-active`, `data-slot`, `data-variant`,
 `data-size`, `data-theme`, and `data-bs-theme`. The recorder also disables canvas recording
 and font collection, skips inlined images and cross-origin iframe recording,
 omits nonvisual DOM metadata, throttles pointer, scroll, and media sampling,

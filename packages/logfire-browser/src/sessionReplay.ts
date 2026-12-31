@@ -119,6 +119,7 @@ export interface BrowserSessionReplayOptions {
   onErrorSampleRate?: number
 
   maskAllText?: boolean
+  /** Mask form values and omit checkbox and radio states and interactions. Defaults to true. */
   maskAllInputs?: boolean
   /**
    * Replace recorded image sources with a placeholder before upload. Defaults to the value of

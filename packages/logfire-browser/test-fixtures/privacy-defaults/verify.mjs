@@ -128,6 +128,18 @@ assertEqual('masked hidden input value', hiddenInputNode.attributes?.value, '*'.
 assertEqual('UI state data attribute', imageNode.attributes?.['data-state'], 'open')
 
 const serializedEvents = JSON.stringify(snapshot.events)
+for (const id of ['private-radio', 'private-checkbox']) {
+  const choice = findElementById(fullSnapshot.data?.node, id)
+  assert(choice !== undefined, 'missing choice control')
+  assert(!('checked' in choice.attributes), 'initial checked state was recorded')
+  assert(
+    !snapshot.events.some((event) => event.type === 3 && [2, 5].includes(event.data.source) && event.data.id === choice.id),
+    'choice interaction was recorded'
+  )
+}
+for (const marker of ['radio-value-secret', 'checkbox-value-secret', '"checked":', '"isChecked":']) {
+  assert(!serializedEvents.includes(marker), `${marker} was recorded`)
+}
 assert(!serializedEvents.includes('hidden-value-secret'), 'hidden input value was recorded')
 assert(!serializedEvents.includes('hidden-event-secret'), 'hidden input value change was recorded')
 const urlSecrets = ['src_secret', 'srcset_secret', 'style_secret', 'mutation_style_secret', 'mutation_src_secret']

@@ -83,7 +83,12 @@ UTF-16 code units when serialized appear as `[Omitted]` so partial JSON cannot
 hide field boundaries.
 
 `maskAllInputs` masks radio, checkbox, hidden input, and option values even when
-text masking is off. Radio buttons and checkboxes keep their checked state.
+text masking is off. An option without a value attribute submits its text,
+so replay masks that text too. By default replay omits checked states and direct
+interactions with radio buttons, checkboxes, and their labels. Setting
+`maskAllInputs: false` restores both values and checked states. Pointer
+movement and changes elsewhere on the page can still reveal choices.
+Use `blockSelector` to exclude sensitive sections.
 
 Images follow text masking: with the default `maskAllText: true`, replay also
 masks images (`maskAllImages` defaults to the value of `maskAllText`). Before

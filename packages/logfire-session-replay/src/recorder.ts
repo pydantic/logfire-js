@@ -289,7 +289,10 @@ export function startRecording(options: RecorderOptions): RecorderHandle {
   const reportedErrors = new Set<string>()
   const recordOptions: RrwebRecordOptions = {
     emit: (event) => {
-      options.emit(sanitizeRecorderEvent(event, sanitizeOptions))
+      const sanitized = sanitizeRecorderEvent(event, sanitizeOptions)
+      if (sanitized !== undefined) {
+        options.emit(sanitized)
+      }
       if (pendingImages.size > 0 && removesNodes(event)) {
         releaseDetachedImages()
       }
@@ -339,6 +342,9 @@ export function startRecording(options: RecorderOptions): RecorderHandle {
   }
   if (options.maskAllText) {
     recordOptions.maskTextSelector = '*'
+  } else if (options.maskAllInputs) {
+    // Without a value attribute the option's text is its submitted value.
+    recordOptions.maskTextSelector = ['option:not([value])', options.maskTextSelector].filter(Boolean).join(', ')
   } else if (options.maskTextSelector !== undefined && options.maskTextSelector.length > 0) {
     recordOptions.maskTextSelector = options.maskTextSelector
   }
@@ -380,7 +386,16 @@ function errorMessage(error: unknown): string {
   }
 }
 
-function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): RrwebEvent {
+function isChoiceControl(node: Node | undefined): boolean {
+  if (node?.nodeType !== 1) {
+    return false
+  }
+  const element = node as Element
+  const selector = 'input[type="radio"],input[type="checkbox"],[role="radio"],[role="checkbox"],[role="switch"]'
+  return element.closest(selector) !== null || element.closest('label')?.control?.matches(selector) === true
+}
+
+function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): RrwebEvent | undefined {
   if (typeof event.data !== 'object' || event.data === null) {
     return event
   }
@@ -399,10 +414,23 @@ function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): Rrw
     return href === data['href'] ? event : { ...event, data: { ...data, href } }
   }
 
-  // rrweb sends raw values for choice controls, including the radio it unchecks.
-  if (event.type === EventType.IncrementalSnapshot && options.maskInputs && data['source'] === IncrementalSource.Input) {
-    const text = maskText(data['text'])
-    return text === data['text'] ? event : { ...event, data: { ...data, text } }
+  if (
+    event.type === EventType.IncrementalSnapshot &&
+    options.maskInputs &&
+    (data['source'] === IncrementalSource.Input || data['source'] === IncrementalSource.MouseInteraction)
+  ) {
+    // A radio change identifies both the selected option and the one it replaced.
+    const node = typeof data['id'] === 'number' ? options.findNode(data['id']) : undefined
+    if (isChoiceControl(node)) {
+      return undefined
+    }
+    if (data['source'] === IncrementalSource.Input) {
+      if (node === undefined || data['isChecked'] === true) {
+        return undefined
+      }
+      const { isChecked: _checked, ...input } = data
+      return { ...event, data: { ...input, text: maskText(data['text']) } }
+    }
   }
 
   if (event.type === EventType.IncrementalSnapshot && options.maskImages && STYLESHEET_SOURCES.has(data['source'])) {
@@ -548,7 +576,16 @@ function sanitizeSnapshotValue(value: unknown, options: SanitizeOptions): unknow
   const sanitized: Record<string, unknown> = {}
   for (const [key, item] of Object.entries(node)) {
     let next: unknown
-    if (key === 'attributes' && !Array.isArray(item)) {
+    if (key === 'attributes' && Array.isArray(item) && options.maskInputs) {
+      // An empty update still identifies the control whose state changed.
+      next = (sanitizeSnapshotValue(item, options) as unknown[]).filter((update) => {
+        if (typeof update !== 'object' || update === null || !('attributes' in update)) {
+          return true
+        }
+        const attrs: unknown = update.attributes
+        return typeof attrs !== 'object' || attrs === null || Object.keys(attrs).length > 0
+      })
+    } else if (key === 'attributes' && !Array.isArray(item)) {
       next = sanitizeAttributes(item, options, node)
     } else if (options.maskImages && key === 'textContent' && node['type'] === SERIALIZED_TEXT_NODE_TYPE) {
       next = maskStyleText(item, node['id'], options)
@@ -565,6 +602,33 @@ function sanitizeSnapshotValue(value: unknown, options: SanitizeOptions): unknow
   return changed ? sanitized : value
 }
 
+const CHOICE_STATE_ATTRIBUTES = new Set([
+  'checked',
+  'aria-checked',
+  'data-checked',
+  'selected',
+  'data-headlessui-state',
+  'data-state',
+  'aria-selected',
+  'data-selected',
+])
+function isChoiceState(name: string, value: unknown, element: ElementContext): boolean {
+  if (name === 'aria-selected' || name === 'data-selected') {
+    return element.tagName === 'option' || element.tagName === '' || element.getAttribute('role') === 'option'
+  }
+  if (name === 'data-state') {
+    return (
+      value === null ||
+      value === '' ||
+      (typeof value === 'string' && /\b(?:checked|unchecked|indeterminate)\b/iu.test(value)) ||
+      element.tagName === 'input' ||
+      element.getAttribute('aria-checked') !== undefined ||
+      /^(?:radio|checkbox|switch)$/iu.test(element.getAttribute('role') ?? '')
+    )
+  }
+  return true
+}
+
 function sanitizeAttributes(value: unknown, options: SanitizeOptions, node: Record<string, unknown>): unknown {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return value
@@ -579,7 +643,15 @@ function sanitizeAttributes(value: unknown, options: SanitizeOptions, node: Reco
   const sanitized: Record<string, unknown> = {}
   for (const [name, attributeValue] of Object.entries(attributes)) {
     const lowerName = name.toLowerCase()
-    let next: unknown
+    if (
+      options.maskInputs &&
+      CHOICE_STATE_ATTRIBUTES.has(lowerName) &&
+      isChoiceState(lowerName, attributeValue, element ?? describeElement(node, attributes, options))
+    ) {
+      changed = true
+      continue
+    }
+    let next: unknown = attributeValue
     if (element !== undefined && typeof attributeValue === 'string' && attributeValue.length > 0 && loadsImage(element, lowerName)) {
       next = IMAGE_ONLY_ATTRIBUTE_NAMES.has(lowerName) ? '' : MASKED_IMAGE_SOURCE
       maskedImage = true

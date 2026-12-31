@@ -675,7 +675,7 @@ describe('startRecording', () => {
     expect(lastOptions().maskTextSelector).toBe('*')
 
     startRecordingForTest({ emit: () => {}, maskAllText: false, maskTextSelector: '.secret' })
-    expect(lastOptions().maskTextSelector).toBe('.secret')
+    expect(lastOptions().maskTextSelector).toBe('option:not([value]), .secret')
   })
 
   it('reports each distinct rrweb callback error once and tells rrweb to drop it', () => {
