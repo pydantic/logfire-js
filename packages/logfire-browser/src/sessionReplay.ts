@@ -286,7 +286,11 @@ function createReplayConfig(
 
   if (telemetryOptions.scrubber !== undefined) {
     const { scrubber } = telemetryOptions
-    config.scrubber = { scrubText: (path, text) => scrubber.scrubText?.(path, text) ?? '[Scrubbed]' }
+    const adapter = {
+      scrubText: scrubber.scrubText?.bind(scrubber) ?? (() => '[Scrubbed]'),
+      textScrubbingDisabled: 'textScrubbingDisabled' in scrubber && scrubber.textScrubbingDisabled === true,
+    }
+    config.scrubber = adapter
   }
   if (options.headers !== undefined) {
     config.headers = options.headers

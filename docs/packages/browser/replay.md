@@ -80,8 +80,9 @@ scrubbing for both spans and replay. URL redaction is independent.
 Replay replaces sensitive text with `[Scrubbed]` and omits object fields whose
 names match sensitive patterns. When a JSON value matches, replay masks the
 whole argument because that value can label a sibling. Replay checks multiline
-messages together between stack frames. If it cannot separate a sensitive
-multiline message from its stack, it withholds the stack. Relative URLs in
+messages together between stack frames. A message repeated in the stack
+uses the same sanitized text. Replay keeps recognized frame-only stacks and
+withholds ambiguous stacks for sensitive multiline messages. Relative URLs in
 error and console text resolve against the page origin to avoid adding private
 page paths. Malformed, deeply nested URLs can cause a whole line to be withheld.
 

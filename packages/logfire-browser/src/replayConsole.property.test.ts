@@ -23,3 +23,34 @@ it('protects labels split across console substitutions before URL redaction', ()
     { numRuns: 500 }
   )
 })
+
+it('does not repeat replacement callbacks for aggregate views or stack copies', () => {
+  fc.assert(
+    fc.property(fc.constantFrom('password', 'api_key', 'customLabel'), fc.boolean(), fc.boolean(), (label, consoleEvent, allow) => {
+      let calls = 0
+      const scrubber = new LogfireAttributeScrubber(['customLabel'], ({ value }) => {
+        calls++
+        return allow ? value : 'hidden'
+      })
+      const message = label + '=fixture'
+      const data = consoleEvent
+        ? { tag: CustomTag.Console, payload: { args: [label, 'fixture'] } }
+        : { tag: CustomTag.Error, payload: { message, stack: 'Error: ' + message + '\n    at load (/x.js:1:2)' } }
+      sanitizeCustomEvent({ type: EventType.Custom, data, timestamp: 1 }, data, { patterns: [/.+/u], scrubber })
+      expect(calls).toBe(1)
+    })
+  )
+})
+
+it('never restores redacted text across stack and message truncation boundaries', () => {
+  const options = { patterns: [/.+/u], scrubber: new LogfireAttributeScrubber() }
+  fc.assert(
+    fc.property(fc.integer({ min: 985, max: 1060 }), fc.constantFrom('Error: ', 'TypeError: '), (n, prefix) => {
+      const message = 'x'.repeat(n) + '\npassword:\n    at fixture (/foo.js:1:2)'
+      const data = { tag: CustomTag.Error, payload: { message, stack: prefix + message + '\n    at load (/x.js:1:2)' } }
+      const result = sanitizeCustomEvent({ type: EventType.Custom, data, timestamp: 1 }, data, options)
+      expect(JSON.stringify(result)).not.toContain('fixture')
+    }),
+    { numRuns: 500 }
+  )
+})

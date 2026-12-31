@@ -39,7 +39,7 @@ export interface AttributeScrubber {
  */
 export interface BaseScrubber extends AttributeScrubber {
   /** Scrub untrusted text without attribute exemptions or copying matches into the replacement. */
-  scrubText?(path: JsonPath, text: string): string
+  scrubText?(path: JsonPath, text: string, detectOnly?: boolean): string
 
   /**
    * List of keys that are considered safe and do not need scrubbing
@@ -153,6 +153,20 @@ function isStackFrameLine(line: string): boolean {
   const at = line.lastIndexOf('@')
   return at >= 0 && URL_LOCATION_PATTERN.test(line.slice(at + 1))
 }
+
+// Unlike attribute scrubbing, replay also has to distinguish text containing
+// an @ URL from named Firefox and Safari frames.
+export function isReplayStackFrame(line: string): boolean {
+  if (V8_FRAME_LINE_PATTERN.test(line)) {
+    return true
+  }
+  const at = line.lastIndexOf('@')
+  return (
+    at >= 0 &&
+    URL_LOCATION_PATTERN.test(line.slice(at + 1)) &&
+    /^(?:[^\s:=]*|(?:global|module|eval) code|(?:async )?(?:get|set) [^\s:=]+)$/u.test(line.slice(0, at))
+  )
+}
 const MAX_DEPTH_REPLACEMENT = '[Scrubbed due to max depth]'
 const CYCLE_REPLACEMENT = '[Scrubbed due to cycle]'
 
@@ -198,13 +212,14 @@ export class LogfireAttributeScrubber implements BaseScrubber {
   }
 
   /** Free text can contain a complete secret, including a match for the entire string. */
-  scrubText(path: JsonPath, text: string): string {
+  scrubText(path: JsonPath, text: string, detectOnly = false): string {
     const clean = (line: string): string => {
       const match = this.findMatch(line)
       if (match === null) {
         return line
       }
-      const replacement = this.callback?.({ path, patternMatch: match, value: line })
+      // A joined or reserialized view can repeat a match already handled on a field.
+      const replacement = detectOnly ? undefined : this.callback?.({ path, patternMatch: match, value: line })
       return typeof replacement === 'string' ? replacement : '[Scrubbed]'
     }
     if (path.length === 1 && path[0] === EXCEPTION_STACKTRACE_KEY) {
@@ -214,7 +229,7 @@ export class LogfireAttributeScrubber implements BaseScrubber {
       const result: string[] = []
       let start = 0
       for (const [index, line] of lines.entries()) {
-        if (isStackFrameLine(line) && (V8_FRAME_LINE_PATTERN.test(line) || !/[\s:=]/u.test(line.slice(0, line.lastIndexOf('@'))))) {
+        if (isReplayStackFrame(line)) {
           if (start < index) {
             result.push(clean(lines.slice(start, index).join('\n')))
           }
@@ -350,6 +365,8 @@ export class NoopAttributeScrubber implements BaseScrubber {
    * List of keys that are considered safe and don't need scrubbing
    */
   SAFE_KEYS: string[] = []
+
+  readonly textScrubbingDisabled = true
 
   scrubText(_path: JsonPath, text: string): string {
     return text

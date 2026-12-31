@@ -97,14 +97,17 @@ export function redactUrlsInText(
   baseUrl: string,
   // Only text known to be a stack trace keeps `:line:column` after a frame URL. Elsewhere, such as in
   // console arguments, a line that merely looks like a frame must not restore digits from a query.
-  { stackTrace = false }: { stackTrace?: boolean } = {}
+  { stackTrace = false, onRedact }: { stackTrace?: boolean; onRedact?: (url: string) => void } = {}
 ): string {
   if (patterns.length === 0) {
     return text
   }
   return replaceUrlsInText(
     text,
-    (url) => stripQueryAndFragment(url, baseUrl),
+    (url) => {
+      onRedact?.(url)
+      return stripQueryAndFragment(url, baseUrl)
+    },
     stackTrace,
     (url) => matchesUrlPatterns(url, patterns)
   )

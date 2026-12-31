@@ -477,7 +477,7 @@ it('does not inject private page paths into relative URLs in error or console te
 })
 
 it('preserves unchanged JSON text and large integer literals with scrubbing off', async () => {
-  const message = ' [ 9007199254740993, "password" ]'
+  const message = ' [ 9007199254740993, "password", "a\\nb" ]'
   const { events } = await recordUpload(
     (replay) => {
       replay.captureError(message)
@@ -500,4 +500,79 @@ it('preserves frame locations for percent-encoded queries and drops shadowed JSO
     { tag: CustomTag.Error, payload: { message: 'boom', stack: 'Error: boom\n    at run (http://localhost:3000/app:1:2)' } },
     ...Array.from({ length: 2 }, () => ({ tag: CustomTag.Error, payload: { message: '{"a":0}' } })),
   ])
+})
+
+it('reuses sanitized messages in stacks even when only the URL or length changed', async () => {
+  const { events, body } = await recordUpload((replay) => {
+    for (const message of [
+      String.raw`{"url":"\/x?code=fixtureA"}`,
+      String.raw`{"url":"xyz\u003fcode=fixtureB"}`,
+      'x'.repeat(1024) + '\npassword:\n    at fixtureC (/app.js:1:2)',
+      'failed\n    at https://api.test/path?code=id:123:456',
+    ]) {
+      replay.captureError({ message, stack: 'Error: ' + message + '\n    at load (/app.js:3:4)' })
+    }
+  })
+  expect(body).not.toMatch(/fixture|123:456/u)
+  const errors = events.filter((event) => event.type === EventType.Custom)
+  expect(errors).toHaveLength(4)
+  for (const event of errors) {
+    const { payload } = event.data as { payload: { message: string; stack: string } }
+    expect(payload.stack).toBe('Error: ' + payload.message + '\n    at load (/app.js:3:4)')
+  }
+})
+
+it('preserves headerless Safari and Firefox frames after masking multiline messages', async () => {
+  const stack = 'global code@https://app.test/auth.js:1:2\nget token@https://app.test/auth.js:2:4\nload@https://app.test/run.js:3:5'
+  const { events } = await recordUpload((replay) => {
+    replay.captureError({ message: 'password:\nfixture', stack })
+  })
+  expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual([
+    { tag: CustomTag.Error, payload: { message: '[Scrubbed]', stack } },
+  ])
+})
+
+it('enforces configured patterns across JSON fields regardless of sibling edits', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  try {
+    const { events, body } = await recordUpload(
+      (replay) => {
+        for (const sibling of [{}, { url: '/x?q=1' }, { password: 'omitted' }]) {
+          const obj = { pin: 'fixture', ...sibling }
+          console.warn(obj)
+          replay.captureError(JSON.stringify(obj))
+        }
+      },
+      { captureConsole: true, scrubber: new LogfireAttributeScrubber(['"pin":"[^"]+"']) }
+    )
+    expect(body).not.toContain('fixture')
+    expect(events.filter((event) => event.type === EventType.Custom)).toHaveLength(6)
+  } finally {
+    warn.mockRestore()
+  }
+})
+
+it('keeps harmless substitutions when a complete URL is independently redacted', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  try {
+    const { events } = await recordUpload(
+      () => {
+        console.warn('Fetching %s', 'https://api.test/items?page=1')
+        console.warn('%cLoaded /dashboard?tab=1', 'color: blue')
+        console.warn('Step %d: GET /items?page=1', 2)
+        console.warn('param x?:', 'number')
+      },
+      { captureConsole: true }
+    )
+    expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual(
+      [
+        ['Fetching %s', 'https://api.test/items'],
+        ['%cLoaded http://localhost:3000/dashboard', 'color: blue'],
+        ['Step %d: GET http://localhost:3000/items', '2'],
+        ['param x?:', 'number'],
+      ].map((args) => ({ tag: CustomTag.Console, payload: { level: 'warn', args } }))
+    )
+  } finally {
+    warn.mockRestore()
+  }
 })

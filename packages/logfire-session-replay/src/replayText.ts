@@ -1,3 +1,4 @@
+import { isReplayStackFrame } from '../../logfire-api/src/AttributeScrubber'
 import { cutText, redactUrl, redactUrlsInText, truncationSuffix } from './privacy'
 import { CustomTag } from './types'
 import type { RrwebEvent, SessionReplayConfig } from './types'
@@ -23,9 +24,10 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
   const fields = payload as Record<string, unknown>
   // A relative URL in text must never inherit sensitive segments from the page path.
   const baseUrl = window.location.origin === 'null' ? window.location.href : window.location.origin
+  const disabled = 'textScrubbingDisabled' in scrubber && scrubber.textScrubbingDisabled === true && patterns.length === 0
   const call = { sensitive: false }
-  const scrub = (value: string, path: (string | number)[]): string => {
-    const result = scrubber.scrubText(path, value)
+  const scrub = (value: string, path: (string | number)[], detectOnly = false): string => {
+    const result = scrubber.scrubText(path, value, detectOnly)
     if (typeof result !== 'string' || result !== value) {
       call.sensitive = true
     }
@@ -33,11 +35,21 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
   }
   const clean = (key: string, text: string): string => {
     try {
+      if (disabled) {
+        return text
+      }
       const stackTrace = key === 'exception.stacktrace'
       const redact = (value: string) => {
-        const redacted = redactUrlsInText(value, patterns, baseUrl, { stackTrace })
-        // An incomplete URL can continue in another argument or a JSON sibling.
-        if (key === 'console.args' && redacted !== value && /[=?:#]\s*$|%(?![\da-fA-F]{2})[scdifOo]/u.test(value)) {
+        const context = { incomplete: false }
+        const redacted = redactUrlsInText(value, patterns, baseUrl, {
+          stackTrace,
+          onRedact(url) {
+            if (key === 'console.args' && /[=?:#]$|%(?![\da-fA-F]{2})[scdifOo]/u.test(url)) {
+              context.incomplete = true
+            }
+          },
+        })
+        if (context.incomplete) {
           call.sensitive = true
           return SCRUBBED
         }
@@ -68,28 +80,43 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
     }
     if (typeof fields['stack'] === 'string') {
       const message = fields['message']
-      sanitized['stack'] = boundText(fields['stack'], MAX_ERROR_STACK_LENGTH, (text) => {
-        // A message can itself contain frame-shaped lines. Replace its known copy
-        // before letting the stack parser decide which lines are frames.
-        if (typeof message === 'string' && message !== '' && call.sensitive) {
-          // ErrorEvent.message can include a browser prefix missing from Error.stack.
-          const copy = text.startsWith(message) ? message : message.replace(/^Uncaught (?:\(in promise\) )?/u, '')
-          const start = text.indexOf(copy)
-          if (copy !== '' && start >= 0 && !text.slice(0, start).includes('\n')) {
-            const tail = text.slice(start + copy.length)
-            if (tail === '' || /^\r?\n/u.test(tail)) {
-              return String(sanitized['message']) + (tail === '' ? '' : clean('exception.stacktrace', tail))
-            }
-          }
-          // With no reliable boundary a multiline message can masquerade as frames.
-          if (message.includes('\n')) {
+      const stack = fields['stack']
+      const cleanStack = (text: string) => clean('exception.stacktrace', text)
+      // Locate the original header before either limit is applied. A truncated
+      // message may omit the only sensitive label or contain frame-shaped lines.
+      const copy =
+        typeof message === 'string' && !stack.startsWith(message) ? message.replace(/^Uncaught (?:\(in promise\) )?/u, '') : message
+      const start = typeof copy === 'string' && copy !== '' ? stack.slice(0, MAX_ERROR_MESSAGE_LENGTH + copy.length).indexOf(copy) : -1
+      const end = start + (typeof copy === 'string' ? copy.length : 0)
+      if (
+        !disabled &&
+        start >= 0 &&
+        start <= MAX_ERROR_MESSAGE_LENGTH &&
+        !stack.slice(0, start).includes('\n') &&
+        (end === stack.length || stack[end] === '\n' || stack.slice(end, end + 2) === '\r\n')
+      ) {
+        const prefix = call.sensitive ? '' : cleanStack(stack.slice(0, start))
+        const header = prefix + String(sanitized['message'])
+        sanitized['stack'] = header + boundText(stack.slice(end), Math.max(0, MAX_ERROR_STACK_LENGTH - header.length), cleanStack)
+      } else {
+        sanitized['stack'] = boundText(stack, MAX_ERROR_STACK_LENGTH, (text) => {
+          if (
+            !disabled &&
+            typeof message === 'string' &&
+            message.includes('\n') &&
+            sanitized['message'] !== message &&
+            !text.split(/\r?\n/u).every((line) => line === '' || isReplayStackFrame(line))
+          ) {
             return SCRUBBED
           }
-        }
-        return clean('exception.stacktrace', text)
-      })
+          return cleanStack(text)
+        })
+      }
     }
   } else if (data['tag'] === CustomTag.Console && Array.isArray(fields['args'])) {
+    if (disabled) {
+      return event
+    }
     const original: unknown[] = fields['args']
     const args = original.map((arg) => {
       if (typeof arg !== 'string') {
@@ -105,9 +132,10 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
     if (!call.sensitive && args.length > 1 && original.every((arg): arg is string => typeof arg === 'string')) {
       try {
         const { text, consumed } = formatConsoleText(original)
-        scrub([text, ...original.slice(consumed)].join(' '), ['console.args'])
+        scrub([text, ...original.slice(consumed)].join(' '), ['console.args'], true)
         // A substitution can supply part of a URL, including its query value.
-        if (consumed > 1 && redactUrlsInText(text, patterns, baseUrl) !== text) {
+        const rendered = formatConsoleText(args).text
+        if (consumed > 1 && redactUrlsInText(rendered, patterns, baseUrl) !== rendered) {
           call.sensitive = true
         }
       } catch {
@@ -148,7 +176,7 @@ function cleanJson(
   text: string,
   key: string,
   redact: (text: string) => string,
-  scrub: (text: string, path: (string | number)[]) => string
+  scrub: (text: string, path: (string | number)[], detectOnly?: boolean) => string
 ): string | undefined {
   let parsed: unknown
   try {
@@ -156,7 +184,7 @@ function cleanJson(
   } catch {
     return undefined
   }
-  const state = { sensitiveValue: false, changed: false }
+  const state = { sensitiveValue: false, changed: false, keys: 0 }
   const visit = (value: unknown, path: (string | number)[]): unknown => {
     if (Array.isArray(value)) {
       return value.map((item: unknown, index) => visit(item, [...path, index]))
@@ -164,6 +192,7 @@ function cleanJson(
     if (typeof value === 'object' && value !== null) {
       const entries: [string, unknown][] = []
       for (const [name, item] of Object.entries(value)) {
+        state.keys++
         const fieldPath = [...path, name]
         // The key itself may contain the match. Do not copy it or merge distinct fields.
         if (scrub(name, fieldPath) !== name || redact(name) !== name) {
@@ -193,18 +222,16 @@ function cleanJson(
   if (state.sensitiveValue) {
     return SCRUBBED
   }
-  // JSON.parse loses integer precision and duplicate keys. Only reuse the original
-  // spelling when both policies also accept the unparsed text.
-  if (!state.changed) {
-    if (scrub(text, [key]) !== text) {
-      return SCRUBBED
-    }
-    // Escapes can hide sensitive content in a shadowed duplicate field.
-    if (!text.includes('\\') && redact(text) === text) {
-      return text
-    }
+  // Check the emitted representation even if URL removal or field omission
+  // changed another key. Never run replacement callbacks again during validation.
+  // Parsing collapses duplicate keys. Only reuse the original bytes if all
+  // fields were visited, including when a key contains a JSON escape.
+  const keyCount = text.match(/"(?:\\.|[^"\\])*"\s*:/gu)?.length ?? 0
+  const output = state.changed || keyCount !== state.keys ? JSON.stringify(sanitized) : text
+  if (scrub(output, [key], true) !== output) {
+    return SCRUBBED
   }
-  return JSON.stringify(sanitized)
+  return output
 }
 
 // The text is cut before redaction, which bounds the work on an oversized message, and the marker is
