@@ -521,7 +521,16 @@ destructured arrays. List a name for them to record them.
 
 Call `await waitForEvaluations()` before `logfire.shutdown()`, and before another
 `logfire.configure()` call. Evaluators that finish later still reach your sinks,
-but their results are not exported to Logfire.
+but their results are not exported to Logfire. The span of an
+evaluator is not sent to a configuration that was made after the evaluated call
+started, except in the browser. Spans that your evaluator creates itself follow
+the active configuration.
+
+Result events are scrubbed before they reach the logger provider, also when your
+application registered its own. Sinks receive the original values. The active
+baggage is copied to each event unless `includeBaggage` is `false`. If an event
+has more attributes than the logger provider keeps, baggage is dropped before the
+result.
 
 ## Runtime Notes
 

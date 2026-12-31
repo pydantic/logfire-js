@@ -27,7 +27,7 @@ import {
   waitForEvaluations,
   withOnlineEvaluation,
 } from '../../evals'
-import type { EvaluatorOutput, SinkPayload } from '../../evals'
+import type { EvaluatorContext, EvaluatorOutput, SinkPayload } from '../../evals'
 // Ensure the dispatch-suppression hook holds up: an evaluator running inside
 // Dataset.evaluate must not also fire as an online eval.
 import { withMemoryLogExporter } from './withMemoryLogExporter'
@@ -1078,6 +1078,60 @@ describe('online evals — gen_ai.evaluation.result emission', () => {
     expect(errors[0]?.evaluator).toBeInstanceOf(SlowEvaluator)
     expect(errors[0]?.location).toBe('on_max_concurrency')
     expect(errors[0]?.output).toBe('x')
+  })
+
+  it('evaluates a slow call with its spans', async () => {
+    const names: string[][] = []
+    class ReadsSpans extends Evaluator {
+      static override evaluatorName = 'ReadsSpans'
+      evaluate(ctx: EvaluatorContext): boolean {
+        names.push(
+          ctx.spanTree
+            .find({})
+            .map((node) => node.name)
+            .sort()
+        )
+        return true
+      }
+    }
+    const run = withOnlineEvaluation(
+      async () => {
+        TraceAPI.getTracer('app').startSpan('early').end()
+        await sleep(50)
+        TraceAPI.getTracer('app').startSpan('late').end()
+      },
+      { evaluators: [new OnlineEvaluator({ evaluator: new ReadsSpans(), maxConcurrency: 100 })], target: 'slow' }
+    )
+
+    await withMemoryLogExporter(async () => {
+      await Promise.all([run(), ...Array.from({ length: 50 }, async () => run())])
+      await waitForEvaluations()
+    })
+
+    expect(names).toEqual(Array.from({ length: 51 }, () => ['Calling slow', 'early', 'late']))
+  })
+
+  it('lets other work run between the records of a call with many results', async () => {
+    class Many extends Evaluator {
+      static override evaluatorName = 'Many'
+      evaluate(): EvaluatorOutput {
+        return Object.fromEntries(Array.from({ length: 1000 }, (_, index) => [`r${index.toString()}`, index]))
+      }
+    }
+    let turns = 0
+    const run = withOnlineEvaluation(async () => 1, { evaluators: [new Many()], target: 'many' })
+
+    const { logs } = await withMemoryLogExporter(async () => {
+      await run()
+      const timer = setInterval(() => {
+        turns += 1
+      }, 0)
+      await waitForEvaluations()
+      clearInterval(timer)
+    })
+
+    expect(logs).toHaveLength(1000)
+    expect(turns).toBeGreaterThan(3)
   })
 
   it('waitForEvaluations times out when dispatches remain pending', async () => {

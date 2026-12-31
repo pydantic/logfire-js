@@ -1,4 +1,4 @@
-import type { Span } from '@opentelemetry/api'
+import type { HrTime, Span } from '@opentelemetry/api'
 import { diag, SpanStatusCode } from '@opentelemetry/api'
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base'
 import { ATTR_EXCEPTION_MESSAGE, ATTR_EXCEPTION_STACKTRACE } from '@opentelemetry/semantic-conventions'
@@ -236,24 +236,89 @@ export function scrubbedSpanCopy(span: ReadableSpan, options: ExportScrubbingOpt
   return copy
 }
 
+interface EmittedLogRecord {
+  readonly body: unknown
+  owner?: ScrubbableLogRecord
+  readonly scrubber: typeof logfireApiConfig.scrubber
+  readonly texts: ReadonlyMap<string, unknown>
+}
+
+// Keyed by the timestamp array, which the OpenTelemetry SDK keeps by reference. A record that a processor or
+// a callback emits in the meantime has another one, and so does every record of another copy of this module:
+// both are scrubbed in full.
+const emittedLogRecords = new WeakMap<object, EmittedLogRecord>()
+
+/**
+ * Emit a log record that `scrubber` scrubbed already, because its logger provider can belong to the
+ * application. The export pass then skips the texts that are still the same.
+ *
+ * @param emit Must pass its argument on as the `timestamp` of the record.
+ */
+export function emitScrubbedLogRecord(
+  record: Readonly<{ attributes: Readonly<Record<string, unknown>>; body: unknown; scrubber: typeof logfireApiConfig.scrubber }>,
+  emit: (timestamp: HrTime) => void
+): void {
+  const now = Date.now()
+  const timestamp: HrTime = [Math.trunc(now / 1000), (now % 1000) * 1_000_000]
+  emittedLogRecords.set(timestamp, {
+    body: record.body,
+    scrubber: record.scrubber,
+    // Copied, because a logger can change the attributes that it receives. Only text, because the content of an
+    // object can change as well.
+    texts: new Map(Object.entries(record.attributes).filter(([, value]) => typeof value === 'string')),
+  })
+  try {
+    emit(timestamp)
+  } finally {
+    emittedLogRecords.delete(timestamp)
+  }
+}
+
+function findEmittedLogRecord(logRecord: ScrubbableLogRecord): EmittedLogRecord | undefined {
+  const { hrTime } = logRecord as { hrTime?: unknown }
+  const emitted = typeof hrTime === 'object' && hrTime !== null ? emittedLogRecords.get(hrTime) : undefined
+  if (emitted === undefined) {
+    return undefined
+  }
+  // A processor can emit a copy with the same timestamp.
+  emitted.owner ??= logRecord
+  return emitted.owner === logRecord ? emitted : undefined
+}
+
+function canSkipTexts(emitted: EmittedLogRecord, logRecord: ScrubbableLogRecord): boolean {
+  // A statement is scrubbed in another way once its database is known to be a key-value store.
+  const hasOtherDatabase = usesKeyValueStore(logRecord.attributes) && !usesKeyValueStore(Object.fromEntries(emitted.texts))
+  return emitted.scrubber === logfireApiConfig.scrubber && !hasOtherDatabase
+}
+
+function noteId({ matched_substring, path }: ScrubbedNote): string {
+  return JSON.stringify([matched_substring, path])
+}
+
 /** Scrub an OpenTelemetry log record's attributes and body before the batch processor queues it. */
 export function scrubLogRecordForExport(logRecord: ScrubbableLogRecord): void {
   const notes: ScrubbedNote[] = []
   const attributes = { ...logRecord.attributes }
-  scrubAttributes(attributes, ['attributes'], notes, {})
+  const emitted = findEmittedLogRecord(logRecord)
+  const known = emitted !== undefined && canSkipTexts(emitted, logRecord) ? emitted : undefined
+  scrubAttributes(attributes, ['attributes'], notes, {}, known?.texts)
   for (const [key, value] of Object.entries(attributes)) {
     if (value !== logRecord.attributes[key]) {
       logRecord.setAttribute(key, value)
     }
   }
-  if (logRecord.body !== undefined) {
+  if (logRecord.body !== undefined && !(typeof logRecord.body === 'string' && logRecord.body === known?.body)) {
     const body = scrubOrFail(['log_body'], logRecord.body, notes)
     if (body !== logRecord.body) {
       logRecord.setBody(body as never)
     }
   }
-  if (notes.length > 0) {
-    logRecord.setAttribute(ATTRIBUTES_SCRUBBED_KEY, mergeScrubbedNotes(logRecord.attributes[ATTRIBUTES_SCRUBBED_KEY], notes))
+  // A value that is scrubbed again matches the same pattern as before, also in its replacement text.
+  const existing = logRecord.attributes[ATTRIBUTES_SCRUBBED_KEY]
+  const existingIds = new Set(notes.length === 0 ? [] : parseScrubbedNotes(existing).map(noteId))
+  const newNotes = notes.filter((note) => !existingIds.has(noteId(note)))
+  if (newNotes.length > 0) {
+    logRecord.setAttribute(ATTRIBUTES_SCRUBBED_KEY, mergeScrubbedNotes(existing, newNotes))
   }
 }
 
@@ -324,17 +389,20 @@ function sameAttributeValue(a: unknown, b: unknown): boolean {
   return a === b
 }
 
-export function mergeScrubbedNotes(existing: unknown, notes: ScrubbedNote[]): string {
-  let previous: unknown[] = []
+function parseScrubbedNotes(existing: unknown): ScrubbedNote[] {
   if (typeof existing === 'string' && existing.length <= MAX_EXISTING_NOTES_LENGTH) {
     try {
-      previous = [...validScrubbedNotes(JSON.parse(existing))]
+      return [...validScrubbedNotes(JSON.parse(existing))]
     } catch {
       // An unparseable note list is replaced rather than exported alongside the new notes.
     }
   }
+  return []
+}
+
+export function mergeScrubbedNotes(existing: unknown, notes: ScrubbedNote[]): string {
   const merged: ScrubbedNote[] = []
-  addScrubbedNotes(merged, previous as ScrubbedNote[])
+  addScrubbedNotes(merged, parseScrubbedNotes(existing))
   addScrubbedNotes(merged, notes)
   return JSON.stringify(merged)
 }

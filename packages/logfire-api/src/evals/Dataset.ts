@@ -61,7 +61,7 @@ import { Semaphore } from './Semaphore'
 import { buildDatasetJsonSchema, datasetFromObject, datasetToObject, parseJson, parseYaml, stringifyYaml } from './serialization'
 import type { FromOptions, JsonSchema, ToOptions } from './serialization'
 import type { SpanTree } from './spanTree'
-import { buildSpanTree, getEvalsSpanProcessor, SpanTreeRecordingError } from './spanTree'
+import { buildSpanTree, createSpanBucket, drainSpanBucket, runWithSpanBucket, SpanTreeRecordingError } from './spanTree'
 
 export interface DatasetOptions<Inputs, Output, Metadata = unknown> {
   cases?: readonly Case<Inputs, Output, Metadata>[]
@@ -436,8 +436,7 @@ async function runOneCase<Inputs, Output, Metadata>(args: {
       metrics: {},
     }
 
-    const evalsProcessor = getEvalsSpanProcessor()
-    evalsProcessor.openBucket(exporterContextId)
+    const spanBucket = createSpanBucket()
 
     let output: Output
     let taskDuration = 0
@@ -462,7 +461,7 @@ async function runOneCase<Inputs, Output, Metadata>(args: {
       }
 
       output = await runWithTaskRun(taskRunState, async () => {
-        return evalsProcessor.runWithBucket(exporterContextId, async (): Promise<Output> => {
+        return runWithSpanBucket(spanBucket, async (): Promise<Output> => {
           if (retryTask !== undefined) {
             return pRetry(runTaskOnce, retryTask)
           }
@@ -470,8 +469,7 @@ async function runOneCase<Inputs, Output, Metadata>(args: {
         })
       })
     } catch (err) {
-      // Drain bucket so we don't leak even on task failure.
-      evalsProcessor.drainBucket(exporterContextId)
+      drainSpanBucket(spanBucket)
       // Still record the exception on the case span — the platform shows it.
       recordEvalsException(caseSpan, err)
       const failure = buildCaseFailure(err, {
@@ -488,7 +486,7 @@ async function runOneCase<Inputs, Output, Metadata>(args: {
     }
 
     // Build span tree and auto-extract metrics
-    const capturedSpans = evalsProcessor.drainBucket(exporterContextId)
+    const capturedSpans = drainSpanBucket(spanBucket)
     let spanTree: SpanTree
     if (capturedSpans.length === 0) {
       spanTree = buildSpanTree([], new SpanTreeRecordingError())

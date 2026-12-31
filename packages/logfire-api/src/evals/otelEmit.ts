@@ -27,7 +27,13 @@ import {
   GEN_AI_SCORE_LABEL,
   GEN_AI_SCORE_VALUE,
 } from './constants'
-import { limitErrorText, scrubByKey } from './scrubbing'
+import type { BaseScrubber, ScrubbedNote } from '../AttributeScrubber'
+import { ATTRIBUTES_SCRUBBED_KEY } from '../constants'
+import type { ScrubbableLogRecord } from '../exportScrubbing'
+import { emitScrubbedLogRecord, mergeScrubbedNotes, scrubLogRecordForExport } from '../exportScrubbing'
+import { logfireApiConfig } from '../logfireApiConfig'
+import { setOwn } from '../ownRecord'
+import { compactBaggage, limitErrorText, scrubByKey } from './scrubbing'
 
 function getLogger(): Logger {
   return LogsAPI.getLogger(EVALS_OTEL_SCOPE)
@@ -48,6 +54,8 @@ export function spanReferenceFromSpan(span: Span): SpanReference {
 }
 
 interface EmitOptions {
+  /** `baggageAttrs` that `prepareBaggage()` already handled, for a call with several results. */
+  baggage?: PreparedBaggage
   baggageAttrs?: Record<string, unknown>
   parentSpanRef?: SpanReference
   target: string
@@ -70,9 +78,8 @@ export function emitEvaluationResult(result: EvaluationResultJson, opts: EmitOpt
   }
 
   encodeScoreAttrs(value, attrs)
-  applyBaggage(attrs, opts.baggageAttrs)
 
-  emit(buildBody(result.name, value), attrs, opts.parentSpanRef)
+  emit(buildBody(result.name, value), attrs, opts)
 }
 
 export function emitEvaluatorFailure(failure: EvaluatorFailureRecord, opts: EmitOptions): void {
@@ -92,12 +99,11 @@ export function emitEvaluatorFailure(failure: EvaluatorFailureRecord, opts: Emit
   if (failure.evaluator_version !== undefined) {
     attrs[GEN_AI_EVALUATOR_VERSION] = failure.evaluator_version
   }
-  applyBaggage(attrs, opts.baggageAttrs)
 
   // A safe key exempts the attribute only.
   const bodyMessage = limitErrorText('log_body', ['log_body'], failure.error_message)
   const body = bodyMessage === '' ? `evaluation: ${failure.name} failed` : `evaluation: ${failure.name} failed: ${bodyMessage}`
-  emit(body, attrs, opts.parentSpanRef, SeverityNumber.WARN)
+  emit(body, attrs, opts, SeverityNumber.WARN)
 }
 
 function encodeScoreAttrs(value: boolean | number | string, attrs: Record<string, unknown>): void {
@@ -123,17 +129,62 @@ function buildBody(name: string, value: boolean | number | string): string {
   return `evaluation: ${name}=${formatted}`
 }
 
-function emit(body: string, attrs: Record<string, unknown>, parentRef?: SpanReference, severityNumber?: SeverityNumber): void {
+function emit(body: string, ownAttrs: Record<string, unknown>, opts: EmitOptions, severityNumber?: SeverityNumber): void {
+  const baggage = opts.baggage ?? prepareBaggage(opts.baggageAttrs ?? {})
+  const own = scrubRecord({ attributes: ownAttrs })
+  const scrubbedBody = scrubRecord({ attributes: {}, body })
+  // In the order in which one pass over the whole record finds them.
+  const notes = [...own.notes, ...baggage.notes, ...scrubbedBody.notes]
+  if (notes.length > 0) {
+    own.attributes[ATTRIBUTES_SCRUBBED_KEY] = mergeScrubbedNotes(undefined, notes)
+  }
+  const attributes = { ...own.attributes, ...baggage.attributes }
+
   const logger = getLogger()
   const ctxBase = ContextAPI.active()
-  const ctx = parentRef === undefined ? ctxBase : TraceAPI.setSpanContext(ctxBase, { ...parentRef, traceFlags: 1 })
+  const ctx = opts.parentSpanRef === undefined ? ctxBase : TraceAPI.setSpanContext(ctxBase, { ...opts.parentSpanRef, traceFlags: 1 })
   ContextAPI.with(ctx, () => {
-    logger.emit({
-      attributes: attrs as Record<string, boolean | number | string>,
-      body,
-      eventName: EVAL_RESULT_EVENT_NAME,
-      ...(severityNumber === undefined ? {} : { severityNumber }),
+    // The scrubber that ran first: if a scrubbing callback replaced it since then, the export pass scrubs again.
+    emitScrubbedLogRecord({ attributes, body: scrubbedBody.body, scrubber: baggage.scrubber }, (timestamp) => {
+      logger.emit({
+        attributes: withKeysFirst(Object.keys(own.attributes), attributes) as Record<string, boolean | number | string>,
+        body: scrubbedBody.body as string,
+        eventName: EVAL_RESULT_EVENT_NAME,
+        timestamp,
+        ...(severityNumber === undefined ? {} : { severityNumber }),
+      })
     })
+  })
+}
+
+/** Scrub like the export pass of the Node.js SDK. Another logger provider can have no such pass. */
+function scrubRecord({ attributes, body }: { attributes: Record<string, unknown>; body?: string }) {
+  const record: ScrubbableLogRecord & { body?: unknown } = {
+    attributes: { ...attributes },
+    body,
+    setAttribute(key, value) {
+      setOwn(record.attributes, key, value)
+    },
+    setBody(scrubbed) {
+      record.body = scrubbed
+    },
+  }
+  scrubLogRecordForExport(record)
+  const { [ATTRIBUTES_SCRUBBED_KEY]: notes, ...scrubbed } = record.attributes
+  return { attributes: scrubbed, body: record.body, notes: typeof notes === 'string' ? (JSON.parse(notes) as ScrubbedNote[]) : [] }
+}
+
+/**
+ * A log record keeps only its first attributes, 128 by default. The result matters more than the baggage of
+ * the request, but an object always lists keys such as `0` before all others.
+ */
+function withKeysFirst(first: string[], attributes: Record<string, unknown>): Record<string, unknown> {
+  if (Object.keys(attributes)[0] === first[0]) {
+    return attributes
+  }
+  return new Proxy(attributes, {
+    // Read again each time, because a logger can add or remove attributes.
+    ownKeys: (target) => [...new Set([...first.filter((key) => Object.hasOwn(target, key)), ...Reflect.ownKeys(target)])],
   })
 }
 
@@ -276,19 +327,21 @@ function pythonStringRepr(value: string): string {
   return `${quote}${escaped}${quote}`
 }
 
-function applyBaggage(attrs: Record<string, unknown>, baggage: Record<string, unknown> | undefined): void {
-  if (baggage === undefined) {
-    return
-  }
-  // Standard semconv keys win over baggage on conflict. `Object.hasOwn` rather than `in`, so a
-  // baggage key that happens to name an inherited member, `toString` for one, is not mistaken
-  // for a conflict and dropped.
-  for (const [k, v] of Object.entries(baggage)) {
-    if ((k.startsWith('logfire.') && !k.startsWith('logfire.variables.')) || k.startsWith('gen_ai.evaluation.') || k === 'error.type') {
-      continue
-    }
-    if (!Object.hasOwn(attrs, k)) {
-      attrs[k] = v
-    }
-  }
+export interface PreparedBaggage {
+  readonly attributes: Readonly<Record<string, unknown>>
+  readonly notes: readonly ScrubbedNote[]
+  readonly scrubber: BaseScrubber
+}
+
+/** The baggage to copy onto each record of a call, scrubbed once for all of them. */
+export function prepareBaggage(baggage: Readonly<Record<string, unknown>>): PreparedBaggage {
+  const { scrubber } = logfireApiConfig
+  const copied = Object.fromEntries(Object.entries(baggage).filter(([key]) => !isReservedKey(key)))
+  const { attributes, notes } = scrubRecord({ attributes: compactBaggage(copied) })
+  return { attributes, notes, scrubber }
+}
+
+/** Baggage comes from the caller of the application, and must not set attributes that Logfire reads. */
+function isReservedKey(key: string): boolean {
+  return (key.startsWith('logfire.') && !key.startsWith('logfire.variables.')) || key.startsWith('gen_ai.evaluation.') || key === ERROR_TYPE
 }
