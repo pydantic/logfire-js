@@ -16,7 +16,7 @@
     "dotenv": "^16.4.7"
   },
   "devDependencies": {
-    "@grpc/grpc-js": "^1.14.5",
+    "@grpc/grpc-js": "^1.14.6",
     "@tsconfig/node22": "^22.0.0",
     "@types/node": "^22.5.1",
     "typescript": "catalog:"
