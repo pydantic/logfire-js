@@ -350,9 +350,10 @@ input masking work independently of scrubbing.
 Replay replaces sensitive text with `[Scrubbed]` and omits object fields whose
 names match sensitive patterns. When a JSON value matches, replay masks the
 whole argument because that value can label a sibling. A scrubbing callback decides
-what happens to a match in a single string. Replay checks JSON values and calls
-with several arguments as a whole without the callback, so it always masks a
-match there. Replay checks multiline
+what happens to a match in a single string or JSON value. Replay then checks the
+complete JSON text, and all arguments of a call together, without the callback
+and masks any match. A callback can therefore keep a match in JSON only if the
+pattern does not match the complete text, for example because it is anchored. Replay checks multiline
 messages together between stack frames. A message repeated in the stack
 uses the same sanitized text. Replay keeps recognized frame-only stacks and
 withholds ambiguous stacks for sensitive multiline messages. Relative URLs in
