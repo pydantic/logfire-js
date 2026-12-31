@@ -247,9 +247,11 @@ it('strips URLs from nested causes and from the notes about them', async () => {
   span.end()
 
   const [result] = await finish()
-  expect(result?.attributes['exception.cause']).toBe(JSON.stringify({ message: MARKER }))
+  expect(result?.attributes['exception.cause']).toBe(JSON.stringify({ [MARKER]: MARKER, message: MARKER }))
   expect(JSON.parse(String(result?.attributes['logfire.scrubbed']))).toEqual([
-    { matched_substring: 'password', path: ['attributes', 'exception.cause', 'https://a.example/x'] },
+    // The scrubber replaces the name too, because the query of a URL can hold a value.
+    { matched_substring: 'password', path: ['attributes', 'exception.cause'] },
+    { matched_substring: 'password', path: ['attributes', 'exception.cause', MARKER] },
     { matched_substring: 'password', path: ['attributes', 'exception.cause', 'message'] },
   ])
 })
