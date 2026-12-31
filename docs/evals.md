@@ -513,6 +513,10 @@ names when they can be inspected. Pass `extractArgs: ['name', ...]` when bundled
 or minified code needs stable input names, or `extractArgs: false` to keep
 positional input values.
 
+Call `await waitForEvaluations()` before `logfire.shutdown()`, and before another
+`logfire.configure()` call. Evaluators that finish later still reach your sinks,
+but their results are not exported to Logfire.
+
 ## Runtime Notes
 
 - Browser and Cloudflare Worker usage is limited to in-memory datasets and

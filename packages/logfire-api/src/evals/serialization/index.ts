@@ -8,4 +8,4 @@ export {
 } from './dataset'
 export { buildDatasetJsonSchema, type JsonSchema } from './jsonSchema'
 export { decodeEvaluator, decodeReportEvaluator, decodeSpec, type EncodedEvaluator, encodeEvaluatorSpec } from './spec'
-export { parseYaml, stringifyYaml } from './yaml'
+export { parseJson, parseYaml, stringifyYaml } from './yaml'

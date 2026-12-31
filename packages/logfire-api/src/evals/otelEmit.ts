@@ -8,7 +8,7 @@
  */
 
 import type { Span } from '@opentelemetry/api'
-import type { Logger } from '@opentelemetry/api-logs'
+import type { Logger, LoggerProvider } from '@opentelemetry/api-logs'
 
 import { context as ContextAPI, trace as TraceAPI } from '@opentelemetry/api'
 import { logs as LogsAPI, SeverityNumber } from '@opentelemetry/api-logs'
@@ -27,9 +27,14 @@ import {
   GEN_AI_SCORE_LABEL,
   GEN_AI_SCORE_VALUE,
 } from './constants'
+import { scrubByKey } from './scrubbing'
 
 function getLogger(): Logger {
   return LogsAPI.getLogger(EVALS_OTEL_SCOPE)
+}
+
+export function isCurrentLoggerProvider(provider: LoggerProvider): boolean {
+  return LogsAPI.getLoggerProvider() === provider
 }
 
 export interface SpanReference {
@@ -49,6 +54,9 @@ interface EmitOptions {
 }
 
 export function emitEvaluationResult(result: EvaluationResultJson, opts: EmitOptions): void {
+  // The case span nests a result under its name. Here the name is a separate attribute, so a name such
+  // as `user_ssn` no longer marks the label and the reason.
+  const value = typeof result.value === 'string' ? scrubByKey(GEN_AI_SCORE_LABEL, result.name, result.value) : result.value
   const attrs: Record<string, unknown> = {
     [GEN_AI_EVAL_NAME]: result.name,
     [GEN_AI_EVAL_TARGET]: opts.target,
@@ -58,13 +66,13 @@ export function emitEvaluationResult(result: EvaluationResultJson, opts: EmitOpt
     attrs[GEN_AI_EVALUATOR_VERSION] = result.evaluator_version
   }
   if (result.reason !== null) {
-    attrs[GEN_AI_EXPLANATION] = result.reason
+    attrs[GEN_AI_EXPLANATION] = scrubByKey(GEN_AI_EXPLANATION, result.name, result.reason)
   }
 
-  encodeScoreAttrs(result.value, attrs)
+  encodeScoreAttrs(value, attrs)
   applyBaggage(attrs, opts.baggageAttrs)
 
-  emit(buildBody(result.name, result.value), attrs, opts.parentSpanRef)
+  emit(buildBody(result.name, value), attrs, opts.parentSpanRef)
 }
 
 export function emitEvaluatorFailure(failure: EvaluatorFailureRecord, opts: EmitOptions): void {

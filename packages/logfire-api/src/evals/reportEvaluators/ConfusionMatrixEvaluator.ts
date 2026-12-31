@@ -1,8 +1,8 @@
 import type { ReportCase } from '../reporting'
 
-import { attributeJsonReplacer } from '../../serializeAttributes'
 import { registerReportEvaluator } from '../registry'
 import { ReportEvaluator } from '../ReportEvaluator'
+import { scrubByKey, valueText } from '../scrubbing'
 import type { ConfusionMatrixAnalysis, ReportEvaluatorContext } from '../ReportEvaluator'
 
 export type ExtractFrom = 'expected_output' | 'labels' | 'metadata' | 'output'
@@ -69,7 +69,9 @@ export class ConfusionMatrixEvaluator extends ReportEvaluator {
 
   evaluate(ctx: ReportEvaluatorContext): ConfusionMatrixAnalysis {
     const pairs: { expected: string; predicted: string }[] = []
-    const labels = new Set<string>()
+    // Each label with the text to export for it. Rows stay separate when two labels scrub to the
+    // same text, so the counts remain correct.
+    const labels = new Map<string, string>()
 
     for (const c of ctx.report.cases) {
       if (!isReportCase(c)) {
@@ -80,12 +82,15 @@ export class ConfusionMatrixEvaluator extends ReportEvaluator {
       if (predicted === null || expected === null) {
         continue
       }
-      pairs.push({ expected, predicted })
-      labels.add(expected)
-      labels.add(predicted)
+      pairs.push({ expected: expected.label, predicted: predicted.label })
+      for (const { exported, label } of [expected, predicted]) {
+        if (!labels.has(label) || exported !== label) {
+          labels.set(label, exported)
+        }
+      }
     }
 
-    const classLabels = [...labels].sort()
+    const classLabels = [...labels.keys()].sort()
     const index = new Map(classLabels.map((label, i) => [label, i] as const))
     const matrix = classLabels.map(() => classLabels.map(() => 0))
     for (const { expected, predicted } of pairs) {
@@ -97,7 +102,7 @@ export class ConfusionMatrixEvaluator extends ReportEvaluator {
       }
     }
     return {
-      class_labels: classLabels,
+      class_labels: classLabels.map((label) => labels.get(label) ?? label),
       matrix,
       title: this.title,
       type: 'confusion_matrix',
@@ -130,52 +135,47 @@ function isReportCase(c: unknown): c is ReportCase {
   return typeof c === 'object' && c !== null && 'output' in c && 'task_duration' in c
 }
 
-function extractLabel(c: ReportCase, opts: ExtractOpts): null | string {
+interface ExtractedLabel {
+  exported: string
+  label: string
+}
+
+function keyedLabel(from: 'labels' | 'metadata', key: string, value: unknown): ExtractedLabel {
+  return { exported: scrubByKey(from, key, value), label: valueText(value) }
+}
+
+function plainLabel(value: unknown): ExtractedLabel | null {
+  if (value === undefined || value === null) {
+    return null
+  }
+  const label = valueText(value)
+  return { exported: label, label }
+}
+
+function extractLabel(c: ReportCase, opts: ExtractOpts): ExtractedLabel | null {
   switch (opts.from) {
     case 'expected_output':
-      return c.expected_output === undefined || c.expected_output === null ? null : safeStringify(c.expected_output)
+      return plainLabel(c.expected_output)
     case 'labels': {
       if (opts.key === undefined) {
         throw new Error("'key' is required when from='labels'")
       }
       const r = c.labels[opts.key]
-      return r === undefined ? null : String(r.value)
+      return r === undefined ? null : keyedLabel('labels', opts.key, r.value)
     }
     case 'metadata': {
       if (c.metadata === undefined || c.metadata === null) {
         return null
       }
       if (opts.key === undefined) {
-        return safeStringify(c.metadata)
+        return plainLabel(c.metadata)
       }
       const v = (c.metadata as Record<string, unknown>)[opts.key]
-      return v === undefined || v === null ? null : safeStringify(v)
+      return v === undefined || v === null ? null : keyedLabel('metadata', opts.key, v)
     }
     case 'output':
-      return c.output === null || c.output === undefined ? null : safeStringify(c.output)
+      return plainLabel(c.output)
     default:
       return null
-  }
-}
-
-/**
- * A matrix axis label for a case's own output or metadata. The bare `JSON.stringify` this used to
- * end on is not total: it throws on a BigInt at any depth, which lost the whole analysis to a
- * report-evaluator failure. A top-level BigInt joins the other primitives, because a label wants
- * `9007199254740993` and not a quoted string, and the rest goes through the replacer the attribute
- * seam already applies.
- */
-function safeStringify(v: unknown): string {
-  if (typeof v === 'string') {
-    return v
-  }
-  if (typeof v === 'bigint' || typeof v === 'boolean' || typeof v === 'number') {
-    return String(v)
-  }
-  try {
-    const serialized: unknown = JSON.stringify(v, attributeJsonReplacer)
-    return typeof serialized === 'string' ? serialized : String(v)
-  } catch {
-    return String(v)
   }
 }

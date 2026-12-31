@@ -200,7 +200,8 @@ function scrubAttributes(
   }
 }
 
-function scrubOrFail(path: JsonPath, value: unknown, notes: ScrubbedNote[]): unknown {
+/** Scrub `value`, replacing it when an application's scrubbing callback throws. */
+export function scrubOrFail(path: JsonPath, value: unknown, notes: ScrubbedNote[]): unknown {
   try {
     const [scrubbed, valueNotes] = logfireApiConfig.scrubber.scrubValue(path, value)
     notes.push(...valueNotes)
@@ -219,7 +220,7 @@ function sameAttributeValue(a: unknown, b: unknown): boolean {
   return a === b
 }
 
-function mergeScrubbedNotes(existing: unknown, notes: ScrubbedNote[]): string {
+export function mergeScrubbedNotes(existing: unknown, notes: ScrubbedNote[]): string {
   let previous: unknown[] = []
   if (typeof existing === 'string') {
     try {

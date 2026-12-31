@@ -51,12 +51,14 @@ import { runWithTaskRun } from './currentTaskRun'
 import { buildEvaluatorFailureRecord } from './evaluatorResults'
 import { extractMetricsFromSpanTree } from './extractMetrics'
 import { evalsSpan, setEvalsSpanAttributes } from './internal'
+import { escapeControlCharacters } from './render'
 import { computeAssertionPassRate, computeAverages } from './reporting'
 import type { EvaluationReport, ReportCase, ReportCaseFailure } from './reporting'
 import { runEvaluators } from './runEvaluators'
 import { hasNodeFs } from './runtime'
+import { scrubLabelShares } from './scrubbing'
 import { Semaphore } from './Semaphore'
-import { buildDatasetJsonSchema, datasetFromObject, datasetToObject, parseYaml, stringifyYaml } from './serialization'
+import { buildDatasetJsonSchema, datasetFromObject, datasetToObject, parseJson, parseYaml, stringifyYaml } from './serialization'
 import type { FromOptions, JsonSchema, ToOptions } from './serialization'
 import type { SpanTree } from './spanTree'
 import { buildSpanTree, getEvalsSpanProcessor, SpanTreeRecordingError } from './spanTree'
@@ -100,7 +102,7 @@ export class Dataset<Inputs = unknown, Output = unknown, Metadata = unknown> {
     text: string,
     options: FromOptions & { format: 'json' | 'yaml' }
   ): Dataset<I, O, M> {
-    const parsed = options.format === 'json' ? (JSON.parse(text) as unknown) : parseYaml(text)
+    const parsed = options.format === 'json' ? parseJson(text) : parseYaml(text)
     return datasetFromObject<I, O, M>(parsed, options)
   }
 
@@ -268,7 +270,8 @@ export class Dataset<Inputs = unknown, Output = unknown, Metadata = unknown> {
         if (options.metadata !== undefined) {
           experimentMetadata['metadata'] = options.metadata
         }
-        experimentMetadata['averages'] = computeAverages(experimentName, cases)
+        const averages = computeAverages(experimentName, cases)
+        experimentMetadata['averages'] = { ...averages, labels: scrubLabelShares(EXPERIMENT_METADATA_KEY, averages.labels) }
 
         const finalAttrs: Record<string, unknown> = { [EXPERIMENT_METADATA_KEY]: experimentMetadata }
         const passRate = computeAssertionPassRate(cases)
@@ -374,12 +377,12 @@ function reportProgress(progress: EvaluateOptions['progress'], event: { caseName
       })
     }
   } else if (progress === true) {
-    console.error(`[${event.done.toString()}/${event.total.toString()}] ${event.caseName}`)
+    console.error(`[${event.done.toString()}/${event.total.toString()}] ${escapeControlCharacters(event.caseName)}`)
   }
 }
 
 function reportProgressFailure(event: { caseName: string }, error: unknown): void {
-  console.error(`[logfire] evaluate() progress callback failed for case ${event.caseName}:`, error)
+  console.error(`[logfire] evaluate() progress callback failed for case ${escapeControlCharacters(event.caseName)}:`, error)
 }
 
 async function runOneCase<Inputs, Output, Metadata>(args: {

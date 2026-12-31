@@ -6,10 +6,11 @@ export function evaluationResultsFromOutput(
   source: EvaluatorSpec,
   evaluatorVersion?: string
 ): EvaluationResultJson[] {
-  if (isEvaluationScalar(raw)) {
-    return [buildEvaluationResultJson(defaultName, raw, source, evaluatorVersion)]
+  const output = unwrapPrimitive(raw)
+  if (isEvaluationScalar(output)) {
+    return [buildEvaluationResultJson(defaultName, output, source, evaluatorVersion)]
   }
-  return Object.entries(raw).map(([name, value]) => buildEvaluationResultJson(name, value, source, evaluatorVersion))
+  return Object.entries(output).map(([name, value]) => buildEvaluationResultJson(name, value, source, evaluatorVersion))
 }
 
 /**
@@ -23,8 +24,21 @@ function isSoleEvaluationReason(value: unknown): value is EvaluationReason {
     return false
   }
   return Object.entries(value).every(
-    ([key, entry]) => (key === 'value' && isScalar(entry)) || (key === 'reason' && (typeof entry === 'string' || entry === undefined))
+    ([key, entry]) =>
+      (key === 'value' && isScalar(unwrapPrimitive(entry))) ||
+      (key === 'reason' && (typeof unwrapPrimitive(entry) === 'string' || entry === undefined))
   )
+}
+
+/**
+ * Template helpers such as Hono's `html` return a `String` object typed as `string`. Left wrapped, it
+ * is read as a map with one entry per character.
+ */
+function unwrapPrimitive<T>(value: T): T {
+  if (value instanceof String || value instanceof Number || value instanceof Boolean) {
+    return value.valueOf() as T
+  }
+  return value
 }
 
 function isScalar(value: unknown): value is boolean | number | string {
@@ -37,8 +51,8 @@ export function buildEvaluationResultJson(
   source: EvaluatorSpec,
   evaluatorVersion?: string
 ): EvaluationResultJson {
-  const reason = isEvaluationReason(value) ? (value.reason ?? null) : null
-  const scalar = isEvaluationReason(value) ? value.value : value
+  const reason = isEvaluationReason(value) ? (unwrapPrimitive(value.reason) ?? null) : null
+  const scalar = unwrapPrimitive(isEvaluationReason(value) ? value.value : value)
   if (typeof scalar === 'number' && !Number.isFinite(scalar)) {
     // `EvaluationScalar` is `bool | int | Annotated[float, Field(allow_inf_nan=False)] | str`, so
     // pydantic-evals rejects these and reports an evaluator failure. Both callers here run inside

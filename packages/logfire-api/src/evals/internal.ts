@@ -10,6 +10,7 @@
  */
 
 import type { Span, Tracer } from '@opentelemetry/api'
+import type { ReadableSpan } from '@opentelemetry/sdk-trace-base'
 
 import { context as ContextAPI, trace as TraceAPI } from '@opentelemetry/api'
 
@@ -17,14 +18,17 @@ import {
   ATTRIBUTES_LEVEL_KEY,
   ATTRIBUTES_MESSAGE_KEY,
   ATTRIBUTES_MESSAGE_TEMPLATE_KEY,
+  ATTRIBUTES_SCRUBBED_KEY,
   ATTRIBUTES_SPAN_TYPE_KEY,
   ATTRIBUTES_TAGS_KEY,
 } from '../constants'
-import { beginScrubbedSpan, recordScrubbedAttributes } from '../exportScrubbing'
+import type { ScrubbedNote } from '../AttributeScrubber'
+import { beginScrubbedSpan, mergeScrubbedNotes, recordScrubbedAttributes, scrubOrFail } from '../exportScrubbing'
 import { logfireFormatWithExtras } from '../formatter'
 import { logfireApiConfig } from '../logfireApiConfig'
 import { serializeAttributes } from '../serializeAttributes'
 import { EVALS_OTEL_SCOPE } from './constants'
+import { valueText } from './scrubbing'
 
 // Logfire `info` level — duplicated here to avoid importing the barrel index.ts
 // (which would create a cycle once the evals barrel is re-exported).
@@ -112,6 +116,30 @@ export function setEvalsSpanAttributes(span: Span, attributes: Record<string, un
     span.setAttribute(k, v)
   }
   recordScrubbedAttributes(span, serialized)
+}
+
+function isAttributeScalar(value: unknown): value is boolean | number | string {
+  return typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string'
+}
+
+/** Set one already serialized attribute, scrubbed like the attributes that a span starts with. */
+export function setScrubbedAttribute(span: Span, key: string, value: boolean | number | string): void {
+  if (logfireApiConfig.scrubber.isSafeAttributeKey?.(key) === true) {
+    span.setAttribute(key, value)
+    return
+  }
+  const notes: ScrubbedNote[] = []
+  const result = scrubOrFail(['attributes'], { [key]: value }, notes) as Record<string, unknown> | string
+  const replacement = typeof result === 'string' ? result : result[key]
+  // A scrubbing callback can return any value, and OpenTelemetry drops an attribute that is an object.
+  const scrubbed = isAttributeScalar(replacement) ? replacement : valueText(replacement)
+  const attributes: Record<string, typeof value> = { [key]: scrubbed }
+  if (notes.length > 0) {
+    const existing = (span as Partial<ReadableSpan>).attributes?.[ATTRIBUTES_SCRUBBED_KEY]
+    attributes[ATTRIBUTES_SCRUBBED_KEY] = mergeScrubbedNotes(existing, notes)
+  }
+  span.setAttributes(attributes)
+  recordScrubbedAttributes(span, attributes)
 }
 
 function recordExceptionOnSpan(span: Span, err: unknown): void {

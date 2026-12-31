@@ -11,6 +11,8 @@
  */
 
 import { context as ContextAPI, propagation, trace as TraceAPI, TraceFlags } from '@opentelemetry/api'
+import type { LoggerProvider } from '@opentelemetry/api-logs'
+import { logs as LogsAPI } from '@opentelemetry/api-logs'
 
 import type { Evaluator } from './Evaluator'
 import type { EvaluationResultJson, EvaluatorContext, EvaluatorFailureRecord, EvaluatorOutput } from './types'
@@ -20,9 +22,10 @@ import { attributeJsonReplacer } from '../serializeAttributes'
 import { getCurrentTaskRun } from './currentTaskRun'
 import { buildEvaluatorFailureRecord, evaluationResultsFromOutput } from './evaluatorResults'
 import { extractMetricsFromSpanTree } from './extractMetrics'
-import { evalsSpan } from './internal'
-import { emitEvaluationResult, emitEvaluatorFailure, spanReferenceFromSpan } from './otelEmit'
+import { evalsSpan, setScrubbedAttribute } from './internal'
+import { emitEvaluationResult, emitEvaluatorFailure, isCurrentLoggerProvider, spanReferenceFromSpan } from './otelEmit'
 import type { SpanReference } from './otelEmit'
+import { compactBaggage } from './scrubbing'
 import { Semaphore } from './Semaphore'
 import type { SpanTree } from './spanTree'
 import { buildSpanTree, getEvalsSpanProcessor, SpanTreeRecordingError } from './spanTree'
@@ -208,7 +211,10 @@ export function disableEvaluation(): { dispose(): void } {
   }
 }
 
-/** Wait for any in-flight online-eval dispatches to settle. Test-only utility. */
+/**
+ * Wait for any in-flight online-eval dispatches to settle. Call it before `shutdown()` or another
+ * `configure()`: results that arrive after the logger provider changed are not exported.
+ */
 export async function waitForEvaluations(opts: { timeoutMs?: number } = {}): Promise<void> {
   const timeoutMs = opts.timeoutMs ?? 30_000
   const deadline = Date.now() + timeoutMs
@@ -287,6 +293,7 @@ export function withOnlineEvaluation<F extends (...args: never[]) => Promise<unk
       }
     }
 
+    const loggerProvider = LogsAPI.getLoggerProvider()
     const evalsProcessor = getEvalsSpanProcessor()
     const exporterContextId = buildOnlineExporterContextId()
     evalsProcessor.openBucket(exporterContextId)
@@ -299,7 +306,7 @@ export function withOnlineEvaluation<F extends (...args: never[]) => Promise<unk
           try {
             output = await callFn()
             if (opts.recordReturn === true) {
-              span.setAttribute('return', encodeReturnAttribute(output))
+              setScrubbedAttribute(span, 'return', encodeReturnAttribute(output))
             }
             return ref
           } finally {
@@ -325,6 +332,7 @@ export function withOnlineEvaluation<F extends (...args: never[]) => Promise<unk
       cfg,
       durationSec,
       inputNames: contextArgNames,
+      loggerProvider,
       metrics,
       output,
       sampledEvaluators,
@@ -388,6 +396,8 @@ interface DispatchArgs {
   cfg: OnlineEvalConfig
   durationSec: number
   inputNames: null | readonly string[]
+  /** The provider registered when the call started. */
+  loggerProvider: LoggerProvider
   metrics: Record<string, number>
   output: unknown
   sampledEvaluators: OnlineEvaluator[]
@@ -410,9 +420,12 @@ async function dispatchEvaluators(args: DispatchArgs): Promise<void> {
   }
 
   const emitOtel = args.userOptions.emitOtelEvents ?? args.cfg.emitOtelEvents
+  // The call or its evaluators can outlive the configuration that they started under. The project that
+  // `configure()` set up since then must not receive their results.
+  const canEmit = (): boolean => emitOtel && isCurrentLoggerProvider(args.loggerProvider)
   const globalSink = args.userOptions.sink ?? args.cfg.sink
   const hasPerEvaluatorSink = args.sampledEvaluators.some((ev) => ev.sink !== undefined)
-  if (!emitOtel && globalSink === undefined && !hasPerEvaluatorSink) {
+  if (!canEmit() && globalSink === undefined && !hasPerEvaluatorSink) {
     return
   }
 
@@ -452,13 +465,14 @@ async function dispatchEvaluators(args: DispatchArgs): Promise<void> {
     }
   }
 
-  if (emitOtel) {
+  if (canEmit()) {
+    const baggageAttrs = compactBaggage(args.baggageAttrs)
     // Per evaluator and guarded: emission runs before the sinks, so an evaluator whose spec or
     // result cannot be serialized would otherwise take the whole dispatch down with it and the
     // sinks would never see the evaluators that did succeed. A failure is reported under the
     // `sink` location, which is the one that means "delivering results downstream went wrong".
     for (const { ev, failures, results } of runs) {
-      const emitOptions = { baggageAttrs: args.baggageAttrs, parentSpanRef: args.callSpanRef, target: args.target }
+      const emitOptions = { baggageAttrs, parentSpanRef: args.callSpanRef, target: args.target }
       try {
         for (const r of results) {
           emitEvaluationResult(r, emitOptions)

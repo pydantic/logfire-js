@@ -428,7 +428,7 @@ describe('report-level evaluators land on the experiment span', () => {
   })
 
   it('ConfusionMatrixEvaluator labels an output that JSON.stringify cannot serialize', () => {
-    // `safeStringify` ended on a bare `JSON.stringify`, which throws on a BigInt at any depth.
+    // The label text ended on a bare `JSON.stringify`, which throws on a BigInt at any depth.
     // `runEvaluators` catches that, so the whole analysis was replaced by a report-evaluator
     // failure rather than the matrix the user asked for.
     const evaluator = new ConfusionMatrixEvaluator({ expected: { from: 'expected_output' }, predicted: { from: 'output' } })
@@ -1141,5 +1141,52 @@ describe('renderReport', () => {
     expect(text).toContain('{"tokens":"9007199254740993"}')
     expect(text).toContain('{"small":5,"tokens":"90071992…')
     expect(text).toContain('undefined')
+  })
+
+  const reportOf = (overrides: Partial<EvaluationReport>): EvaluationReport => ({
+    analyses: [],
+    cases: [],
+    failures: [],
+    name: 'demo',
+    report_evaluator_failures: [],
+    span_id: null,
+    trace_id: null,
+    ...overrides,
+  })
+
+  it('pads other rows to a limited width when one cell is very long', () => {
+    const long = 'x'.repeat(10_000)
+    const cases = [long, ...Array.from({ length: 50 }, (_, i) => `case ${i.toString()}`)].map((name) => makeReportCase({ name }))
+
+    const lines = renderReport(reportOf({ cases })).split('\n')
+
+    expect(lines.filter((line) => line.length > 300).map((line) => line.startsWith(`| ${long} |`))).toEqual([true])
+  })
+
+  it('prints control characters as escapes', () => {
+    const text = renderReport(
+      reportOf({
+        analyses: [{ title: 'a\u001b[2J', type: 'scalar', value: 1 }],
+        cases: [makeReportCase({ name: 'c\u009b1m\t', output: '\u0085' })],
+        failures: [
+          { error_message: 'first\r\n::error::second\u0007', error_type: 'Error', inputs: 1, name: 'f\n', span_id: null, trace_id: null },
+        ],
+        name: 'demo\u007f',
+      }),
+      { includeOutput: true }
+    )
+
+    expect(text).not.toMatch(/[^\P{Cc}\n]/u)
+    const lines = text.split('\n')
+    expect(lines[0]).toBe('Experiment: demo\\u007f')
+    expect(lines[6]?.startsWith('| c\\u009b1m\\t |')).toBe(true)
+    expect(lines.slice(-6)).toEqual([
+      'Failures:',
+      '  ✗ f\\n: Error: first',
+      '    | ::error::second\\u0007',
+      '',
+      'Analyses: 1',
+      '  • a\\u001b[2J (scalar)',
+    ])
   })
 })
