@@ -4,7 +4,7 @@ import { LogfireAttributeScrubber } from 'logfire'
 
 import { replaceUrlsInText } from '../../../shared/browserUrlText'
 
-function sanitizeUrl(value: string): string {
+function sanitizeUrl(value: string, protocols = /^https?:$/u): string {
   try {
     // A fixed base lets URL parse relative targets and protocol-relative URLs without
     // depending on the current page. Rebuilding from origin/pathname omits credentials.
@@ -17,7 +17,7 @@ function sanitizeUrl(value: string): string {
       absolute = false
       url = new URL(value, base)
     }
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    if (!protocols.test(url.protocol)) {
       return '[REDACTED]'
     }
     const origin = absolute || url.origin !== base ? url.origin : ''
@@ -45,7 +45,8 @@ function sanitizeTextUrl(url: string): string {
   if (!url.startsWith('//') && !/^[a-z][\w+.-]*:/iu.test(url)) {
     return url.split(/[?#]/u, 1)[0] ?? ''
   }
-  return sanitizeUrl(url)
+  // Browsers name the socket URL in connection errors, where its host helps to find the cause.
+  return sanitizeUrl(url, /^(?:https?|wss?):$/u)
 }
 
 function sanitizeText(text: string, stackTrace = false): string {

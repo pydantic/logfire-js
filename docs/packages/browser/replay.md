@@ -71,6 +71,60 @@ limited to 1,024 and 8,192 characters. Network and navigation capture remain
 enabled. These replay-package defaults are inherited when browser options are
 omitted.
 
+Replay applies the browser SDK's `scrubbing` settings to error messages, stack
+messages, and console arguments before URL redaction. Replay also checks
+console arguments together with format substitutions applied. Stack frames retain file
+paths and locations. Setting `scrubbing: false` disables sensitive-data
+scrubbing for both spans and replay. URL redaction is independent.
+
+Replay replaces sensitive text with `[Scrubbed]` and omits object fields whose
+names match sensitive patterns. When a JSON value matches, replay masks the
+whole argument because that value can label a sibling. A scrubbing callback decides
+what happens to a match in a single string or JSON value. Replay then checks the
+complete JSON text, and all arguments of a call together, without the callback
+and masks any match. A callback can therefore keep a match in JSON only if the
+pattern does not match the complete text, for example because it is anchored. Replay checks multiline
+messages together between stack frames. A message repeated in the stack
+uses the same sanitized text. Replay keeps recognized frame-only stacks and
+withholds ambiguous stacks for sensitive multiline messages. Relative URLs in
+error and console text resolve against the page origin to avoid adding private
+page paths. Replay applies its length limits after this step. It reads up to
+65,536 characters past a limit to complete the line, so a match later in a long
+line also counts. Very long lines that pack many URLs
+together without spaces can be withheld as a whole.
+
+Update the browser and replay packages together. Older browser SDKs do
+not forward scrubbing settings, so updated replay uses its own defaults.
+Older replay packages do not apply the browser's scrubber. If the browser
+passes an older scrubber without `scrubText`, replay withholds the text.
+
+Replay captures up to ten console arguments. When scrubbing or URL redaction
+is active, a sensitive, truncated, or omitted argument masks the entire
+multi-argument call. A label and its value can appear in separate arguments.
+Replay reads plain data properties without invoking getters or serialization
+hooks. For an `Error` logged to the console, replay uses a stored stack
+string. If the browser exposes the stack through a getter, replay uses
+the stored message or `[Omitted]`. Objects that contain unsupported values or cycles, exceed 32 levels
+of nesting, or serialize to more than 1,024 UTF-16 code units appear as
+`[Omitted]`.
+
+`maskAllInputs` defaults to true. It masks input and option values in
+snapshots and updates, including hidden fields, cleared textarea content,
+and the text of options without explicit values. Button, submit, and reset
+input labels follow `maskAllText`, which also defaults to true.
+
+Custom elements such as `<text-field>` follow the same setting: replay masks
+their `value` and `current-value` attributes. This also applies to components
+that use `value` for something else, such as a progress bar. A custom element
+with `type` set to `button`, `submit`, or `reset` follows `maskAllText`.
+
+Input masking hides checked states and direct interactions with radio
+buttons, checkboxes, select controls, their labels, ARIA options, switches,
+and checkable menu items. Select and option values all appear as `***`.
+Playback can show a default option regardless of the user's selection. Set `maskAllInputs: false` to record values and checked states.
+Pointer movement and other page changes can still reveal choices.
+Use `blockSelector` to exclude sensitive sections.
+
 Images follow text masking: with the default `maskAllText: true`, replay also
 masks images (`maskAllImages` defaults to the value of `maskAllText`). Before
 upload, it replaces the sources of `img` elements, `input type="image"`, SVG
@@ -113,8 +167,7 @@ Use `transformUrl` to rewrite each page, navigation, network, and DOM attribute
 URL after the built-in redaction. By default, replay resolves relative fetch
 and XMLHttpRequest URLs against the document base URL (including any
 `<base href>`) before calling `transformUrl`. Replay search shows the rewritten
-URLs. URLs inside error messages, stacks, and console arguments keep the
-built-in redaction only.
+URLs. `transformUrl` does not run on URLs inside error messages, stacks, or console arguments.
 
 ```ts
 const cleanup = logfire.configureFrontend({

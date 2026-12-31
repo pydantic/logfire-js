@@ -1,22 +1,16 @@
 import { record } from '@rrweb/record'
 
+import { LogfireAttributeScrubber } from '../../logfire-api/src/AttributeScrubber'
 import { findCssReplacements, maskCssDeclarationValue, maskCssImageUrls, mayHoldCssImageUrl } from './cssImageUrls'
 import type { CssReplacement } from './cssImageUrls'
-import {
-  cssElementReference,
-  cutText,
-  isElementIdReference,
-  mayReferenceCssUrl,
-  redactSrcset,
-  redactUrl,
-  redactUrlsInText,
-  sameDocumentFragment,
-  truncationSuffix,
-} from './privacy'
+import { FORM_VALUE_ATTRIBUTES, isChoiceControl, maskFormValue, omitChoiceState } from './formPrivacy'
+import type { FormElement } from './formPrivacy'
+import { cssElementReference, isElementIdReference, mayReferenceCssUrl, redactSrcset, redactUrl, sameDocumentFragment } from './privacy'
 import type { UrlTransform } from './privacy'
+import { sanitizeCustomEvent } from './replayText'
 import { markSdkInternalError } from './sdkInternalError'
-import { CustomTag, EventType, IncrementalSource } from './types'
-import type { RrwebEvent } from './types'
+import { EventType, IncrementalSource } from './types'
+import type { RrwebEvent, SessionReplayConfig } from './types'
 
 // rrweb stores an iframe `src` as `rr_src` when it does not record the frame's document.
 const URL_ATTRIBUTE_NAMES = new Set(['action', 'background', 'cite', 'data', 'formaction', 'href', 'poster', 'rr_src', 'src', 'xlink:href'])
@@ -58,7 +52,6 @@ const UI_STATE_DATA_ATTRIBUTE_NAMES = new Set([
 ])
 // Flag values such as `data-expanded="true"` carry no personal data and are matched by selectors.
 const FLAG_DATA_ATTRIBUTE_VALUES = new Set(['', 'false', 'true'])
-const TEXT_VALUE_INPUT_TYPES = new Set(['button', 'reset', 'submit'])
 // Attributes that only ever load an image, whatever element carries them.
 const IMAGE_ONLY_ATTRIBUTE_NAMES = new Set(['background', 'imagesrcset', 'poster', 'srcset'])
 // A 1x1 gray PNG for an image whose natural size is not known yet. It stretches to whatever size the
@@ -97,13 +90,12 @@ const STYLESHEET_SOURCES = new Set<unknown>([
   IncrementalSource.StyleDeclaration,
   IncrementalSource.AdoptedStyleSheet,
 ])
-const MAX_ERROR_MESSAGE_LENGTH = 1024
-const MAX_ERROR_STACK_LENGTH = 8192
 // One inaccessible node can make rrweb throw on every mutation, so each distinct message is reported
 // once, and a page that keeps producing new messages stops being reported after this many.
 const MAX_REPORTED_RECORDER_ERRORS = 10
-// rrweb's `maskAllInputs` map, plus hidden inputs, whose values often carry tokens and ids.
+// Include hidden inputs and choice controls omitted from rrweb's default map.
 const MASK_ALL_INPUT_OPTIONS = {
+  checkbox: true,
   color: true,
   date: true,
   'datetime-local': true,
@@ -112,6 +104,7 @@ const MASK_ALL_INPUT_OPTIONS = {
   month: true,
   number: true,
   password: true,
+  radio: true,
   range: true,
   search: true,
   select: true,
@@ -140,12 +133,15 @@ export interface RecorderOptions {
   maskTextSelector?: string
   blockSelector?: string
   checkoutEveryNms?: number
+  scrubber?: SessionReplayConfig['scrubber']
   redactUrlPatterns: RegExp[]
   transformUrl?: UrlTransform | undefined
   onError?: ((error: unknown) => void) | undefined
 }
 
 interface SanitizeOptions {
+  scrubber: NonNullable<SessionReplayConfig['scrubber']>
+  maskInputs: boolean
   maskTextAttributes: boolean
   maskImages: boolean
   patterns: RegExp[]
@@ -168,13 +164,8 @@ interface StyleText {
   replacements: CssReplacement[]
 }
 
-/** What image masking needs to know about the element that carries a set of attributes. */
-interface ElementContext {
-  tagName: string
+interface ElementContext extends FormElement {
   isSVG: boolean
-  getAttribute: (name: string) => string | undefined
-  /** The live element, used to measure a masked image. */
-  findNode: () => Element | undefined
   /** Whether the attributes describe a whole serialized element rather than an attribute mutation. */
   serialized: boolean
 }
@@ -184,6 +175,8 @@ export function startRecording(options: RecorderOptions): RecorderHandle {
     options.beforeUserActivity?.()
   }
   const sanitizeOptions: SanitizeOptions = {
+    scrubber: options.scrubber ?? new LogfireAttributeScrubber(),
+    maskInputs: options.maskAllInputs,
     maskTextAttributes: options.maskAllText,
     maskImages: options.maskAllImages ?? false,
     patterns: options.redactUrlPatterns,
@@ -279,9 +272,28 @@ export function startRecording(options: RecorderOptions): RecorderHandle {
     }
   }
   const reportedErrors = new Set<string>()
+  let sanitizingText = false
+  const sanitize = (event: RrwebEvent): RrwebEvent | undefined => {
+    if (event.type !== EventType.Custom) {
+      return sanitizeRecorderEvent(event, sanitizeOptions)
+    }
+    // A scrubbing callback can log to the captured console. Recording that call would run the callback again.
+    if (sanitizingText) {
+      return undefined
+    }
+    sanitizingText = true
+    try {
+      return sanitizeRecorderEvent(event, sanitizeOptions)
+    } finally {
+      sanitizingText = false
+    }
+  }
   const recordOptions: RrwebRecordOptions = {
     emit: (event) => {
-      options.emit(sanitizeRecorderEvent(event, sanitizeOptions))
+      const sanitized = sanitize(event)
+      if (sanitized !== undefined) {
+        options.emit(sanitized)
+      }
       if (pendingImages.size > 0 && removesNodes(event)) {
         releaseDetachedImages()
       }
@@ -331,6 +343,12 @@ export function startRecording(options: RecorderOptions): RecorderHandle {
   }
   if (options.maskAllText) {
     recordOptions.maskTextSelector = '*'
+  } else if (options.maskAllInputs) {
+    // Cleared textareas can retain their initial value in child text nodes, and browsers copy the
+    // chosen option of a customizable select into selectedcontent.
+    recordOptions.maskTextSelector = ['textarea', 'option:not([value])', 'selectedcontent', options.maskTextSelector]
+      .filter(Boolean)
+      .join(', ')
   } else if (options.maskTextSelector !== undefined && options.maskTextSelector.length > 0) {
     recordOptions.maskTextSelector = options.maskTextSelector
   }
@@ -372,7 +390,7 @@ function errorMessage(error: unknown): string {
   }
 }
 
-function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): RrwebEvent {
+function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): RrwebEvent | undefined {
   if (typeof event.data !== 'object' || event.data === null) {
     return event
   }
@@ -380,7 +398,7 @@ function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): Rrw
 
   const data = event.data as Record<string, unknown>
   if (event.type === EventType.Custom) {
-    return sanitizeCustomEvent(event, data, options.patterns)
+    return sanitizeCustomEvent(event, data, options)
   }
   if (event.type === EventType.Meta) {
     if (typeof data['href'] !== 'string') {
@@ -389,6 +407,39 @@ function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): Rrw
 
     const href = redactUrl(data['href'], options.patterns, window.location.href, options.transformUrl)
     return href === data['href'] ? event : { ...event, data: { ...data, href } }
+  }
+
+  if (
+    options.maskInputs &&
+    event.type === EventType.IncrementalSnapshot &&
+    data['source'] === IncrementalSource.Scroll &&
+    typeof data['id'] === 'number' &&
+    options.findNode(data['id'])?.nodeName === 'SELECT'
+  ) {
+    return undefined
+  }
+
+  if (
+    event.type === EventType.IncrementalSnapshot &&
+    (data['source'] === IncrementalSource.Input || (options.maskInputs && data['source'] === IncrementalSource.MouseInteraction))
+  ) {
+    // A radio change identifies both the selected option and the one it replaced.
+    const node = typeof data['id'] === 'number' ? options.findNode(data['id']) : undefined
+    if (options.maskInputs && isChoiceControl(node)) {
+      return undefined
+    }
+    if (data['source'] === IncrementalSource.Input) {
+      if (options.maskInputs && (node === undefined || data['isChecked'] === true)) {
+        return undefined
+      }
+      const element = describeElement(data, {}, options)
+      const mask = maskFormValue(element, options.maskInputs, options.maskTextAttributes)
+      if (!options.maskInputs && !mask) {
+        return event
+      }
+      const { isChecked: _checked, ...input } = data
+      return { ...event, data: { ...(options.maskInputs ? input : data), text: mask ? maskText(data['text']) : data['text'] } }
+    }
   }
 
   if (event.type === EventType.IncrementalSnapshot && options.maskImages && STYLESHEET_SOURCES.has(data['source'])) {
@@ -403,53 +454,16 @@ function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): Rrw
     return event
   }
 
-  const sanitizedData = sanitizeSnapshotValue(data, options)
+  // Reuse ancestor lookups only within this batch. Controls can move or change roles between events.
+  const sanitizedData = sanitizeSnapshotValue(data, { ...options, choiceParents: new WeakMap<Element, boolean>() })
   return sanitizedData === data ? event : { ...event, data: sanitizedData }
 }
 
-// Network and navigation payloads are redacted where they are captured. Error and console payloads
-// carry URLs inside free text (messages, stacks, arguments), so they are redacted here, where every
-// custom event passes.
-function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unknown>, patterns: RegExp[]): RrwebEvent {
-  const payload = data['payload']
-  if (typeof payload !== 'object' || payload === null) {
-    return event
-  }
-  const fields = payload as Record<string, unknown>
-  const baseUrl = window.location.href
-  let sanitized: Record<string, unknown>
-  if (data['tag'] === CustomTag.Error) {
-    sanitized = { ...fields }
-    if (typeof fields['message'] === 'string') {
-      sanitized['message'] = boundText(fields['message'], MAX_ERROR_MESSAGE_LENGTH, (text) => redactUrlsInText(text, patterns, baseUrl))
-    }
-    if (typeof fields['source'] === 'string') {
-      sanitized['source'] = redactUrl(fields['source'], patterns, baseUrl)
-    }
-    if (typeof fields['stack'] === 'string') {
-      sanitized['stack'] = boundText(fields['stack'], MAX_ERROR_STACK_LENGTH, (text) =>
-        redactUrlsInText(text, patterns, baseUrl, { stackTrace: true })
-      )
-    }
-  } else if (data['tag'] === CustomTag.Console && Array.isArray(fields['args'])) {
-    sanitized = {
-      ...fields,
-      args: fields['args'].map((arg: unknown) => (typeof arg === 'string' ? redactUrlsInText(arg, patterns, baseUrl) : arg)),
-    }
-  } else {
-    return event
-  }
-  return { ...event, data: { ...data, payload: sanitized } }
+interface SnapshotOptions extends SanitizeOptions {
+  choiceParents: WeakMap<Element, boolean>
 }
 
-// The text is cut before redaction, which bounds the work on an oversized message, and the marker is
-// added after it, so redaction never reads the marker as part of a URL that the cut ended.
-function boundText(text: string, maxLength: number, redact: (text: string) => string): string {
-  const [kept, dropped] = cutText(text, maxLength)
-  return `${redact(kept)}${truncationSuffix(dropped)}`
-}
-
-function sanitizeSnapshotValue(value: unknown, options: SanitizeOptions): unknown {
+function sanitizeSnapshotValue(value: unknown, options: SnapshotOptions): unknown {
   if (Array.isArray(value)) {
     let changed = false
     const sanitized: unknown[] = []
@@ -472,8 +486,17 @@ function sanitizeSnapshotValue(value: unknown, options: SanitizeOptions): unknow
   const sanitized: Record<string, unknown> = {}
   for (const [key, item] of Object.entries(node)) {
     let next: unknown
-    if (key === 'attributes' && !Array.isArray(item)) {
-      next = sanitizeAttributes(item, options, options.maskImages ? describeElement(node, item, options) : undefined)
+    if (key === 'attributes' && Array.isArray(item) && options.maskInputs) {
+      // An empty update still identifies the control whose state changed.
+      next = (sanitizeSnapshotValue(item, options) as unknown[]).filter((update) => {
+        if (typeof update !== 'object' || update === null || !('attributes' in update)) {
+          return true
+        }
+        const attrs: unknown = update.attributes
+        return typeof attrs !== 'object' || attrs === null || Object.keys(attrs).length > 0
+      })
+    } else if (key === 'attributes' && !Array.isArray(item)) {
+      next = sanitizeAttributes(item, options, node)
     } else if (options.maskImages && key === 'textContent' && node['type'] === SERIALIZED_TEXT_NODE_TYPE) {
       next = maskStyleText(item, node['id'], options)
     } else if (options.maskImages && key === 'texts' && Array.isArray(item)) {
@@ -489,24 +512,32 @@ function sanitizeSnapshotValue(value: unknown, options: SanitizeOptions): unknow
   return changed ? sanitized : value
 }
 
-function sanitizeAttributes(value: unknown, options: SanitizeOptions, element: ElementContext | undefined): unknown {
+function sanitizeAttributes(value: unknown, options: SnapshotOptions, node: Record<string, unknown>): unknown {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return value
   }
 
   const attributes = value as Record<string, unknown>
-  const masksValue =
-    options.maskTextAttributes && typeof attributes['type'] === 'string' && TEXT_VALUE_INPUT_TYPES.has(attributes['type'].toLowerCase())
+  const element = describeElement(node, attributes, options)
   let changed = false
+  const maskSelection = options.maskInputs && (element.tagName === 'select' || element.tagName === 'option')
   let maskedImage = false
   const sanitized: Record<string, unknown> = {}
   for (const [name, attributeValue] of Object.entries(attributes)) {
     const lowerName = name.toLowerCase()
+    if (maskSelection && (lowerName === 'value' || lowerName === 'rr_scrolltop' || lowerName === 'rr_scrollleft')) {
+      changed = true
+      continue
+    }
+    if (options.maskInputs && omitChoiceState(lowerName, attributeValue, element, options.choiceParents)) {
+      changed = true
+      continue
+    }
     let next: unknown
-    if (element !== undefined && typeof attributeValue === 'string' && attributeValue.length > 0 && loadsImage(element, lowerName)) {
+    if (options.maskImages && typeof attributeValue === 'string' && attributeValue.length > 0 && loadsImage(element, lowerName)) {
       next = IMAGE_ONLY_ATTRIBUTE_NAMES.has(lowerName) ? '' : MASKED_IMAGE_SOURCE
       maskedImage = true
-    } else if (masksValue && lowerName === 'value') {
+    } else if (FORM_VALUE_ATTRIBUTES.has(lowerName) && maskFormValue(element, options.maskInputs, options.maskTextAttributes)) {
       next = maskText(attributeValue)
     } else {
       next = sanitizeAttribute(lowerName, attributeValue, options)
@@ -516,9 +547,14 @@ function sanitizeAttributes(value: unknown, options: SanitizeOptions, element: E
     }
     sanitized[name] = next
   }
+  // The length and even the presence of a select value can identify the selected option.
+  if (maskSelection && element.serialized) {
+    sanitized['value'] = '***'
+    changed = true
+  }
   // An image can get its source from `srcset` or a `<picture>` source alone, so every serialized
   // image, and every image whose source changes, gets a placeholder `src`.
-  if (element?.tagName === 'img' && !element.isSVG && (element.serialized || maskedImage)) {
+  if (options.maskImages && element.tagName === 'img' && !element.isSVG && (element.serialized || maskedImage)) {
     changed = setImagePlaceholder(sanitized, element, options) || changed
   }
   return changed ? sanitized : value
@@ -591,7 +627,7 @@ function isBlockedElement(element: Element, blockSelector: string | undefined): 
   )
 }
 
-function describeElement(node: Record<string, unknown>, attributes: unknown, options: SanitizeOptions): ElementContext | undefined {
+function describeElement(node: Record<string, unknown>, attributes: unknown, options: SanitizeOptions): ElementContext {
   const id = node['id']
   const findNode = (): Element | undefined => {
     const live = typeof id === 'number' ? options.findNode(id) : undefined

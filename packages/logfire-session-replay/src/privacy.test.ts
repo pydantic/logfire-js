@@ -123,6 +123,49 @@ describe('sameDocumentFragment', () => {
 })
 
 describe('redactUrlsInText', () => {
+  it.each([
+    ['target=/orders?q="one"&other=two', 'target=https://app.example.test/orders'],
+    ['GET checkout?code=<one>&other=two', 'GET https://app.example.test/current/checkout'],
+    ['GET checkout?code="one two"&next=three failed', 'GET https://app.example.test/current/checkout failed'],
+    ["GET /items?q='one two'&code=private", 'GET https://app.example.test/items'],
+    ["GET /x?q='O'Reilly Jones'&code=private", 'GET https://app.example.test/x'],
+    [String.raw`GET /x?q="one\" two"&code=private`, 'GET https://app.example.test/x'],
+    ['GET a+b?code=private', 'GET https://app.example.test/current/a+b'],
+    ['GET ?filters[id]=private', 'GET https://app.example.test/current/page'],
+    ['GET #code=private', 'GET https://app.example.test/current/page'],
+    [JSON.stringify({ url: '/foo?q="abc def"&code=private' }), JSON.stringify({ url: 'https://app.example.test/foo' })],
+    ['GET ?code=one', 'GET https://app.example.test/current/page'],
+    ['GET ../orders?q=`one`#two', 'GET https://app.example.test/orders'],
+    ['GET https://example.test/x?q=a"b&next=c failed', 'GET https://example.test/x failed'],
+  ])('removes split queries and relative references from %s', (text, expected) => {
+    expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe(expected)
+    expect(redactUrlsInText(text, [/^https:\/\/other/u], baseUrl)).toBe(text)
+    expect(redactUrlsInText(text, [], baseUrl)).toBe(text)
+  })
+
+  it.each(["['a','b']", "['a', 'b']", '["a", "b"]', "a',b", "O'Reilly"])('keeps the whole query when scanning %s', (list) => {
+    const url = `https://a.com/x?filters=${list}&code=fixture`
+    expect(redactUrlsInText(`GET ${url} failed`, [/.+/u], baseUrl)).toBe('GET https://a.com/x failed')
+    expect(redactUrlsInText(url, [], baseUrl)).toBe(url)
+  })
+
+  it('does not pass surrounding punctuation to the URL policy', () => {
+    const policy = [/^https:\/\/a\.com\/x\?code=\w+$/u]
+    for (const quote of ['"', "'", '`']) {
+      const wrapped = `fetch(${quote}https://a.com/x?code=fixture${quote})`
+      expect(redactUrlsInText(wrapped, policy, baseUrl)).toBe(`fetch(${quote}https://a.com/x${quote})`)
+    }
+  })
+
+  it('tests quoted URLs separately against anchored patterns', () => {
+    const text = 'GET "https://a.com/x?code=fixture" and <https://a.com/x?code=fixture>'
+    expect(redactUrlsInText(text, [/^https:\/\/a\.com\/x\?code=\w+$/u], baseUrl)).toBe('GET "https://a.com/x" and <https://a.com/x>')
+    const json = JSON.stringify({ url: '/public?x=', more: '/private?code=fixture' })
+    expect(redactUrlsInText(json, [/^\/private/u], baseUrl)).toBe(
+      JSON.stringify({ url: '/public?x=', more: 'https://app.example.test/private' })
+    )
+  })
+
   it('protects inline script payloads and relative frame URLs while respecting capture settings', () => {
     const stack = '    at data:text/javascript,throw Error("value"):1:2\nfn@/app.js?code=private#part:3:4'
     expect(redactUrlsInText(stack, [/.+/u], baseUrl, { stackTrace: true })).toBe('    at data::1:2\nfn@https://app.example.test/app.js:3:4')
@@ -289,4 +332,108 @@ describe('truncateText', () => {
   it('does not split a surrogate pair', () => {
     expect(cutText('abc\u{1F600}def', 4)).toEqual(['abc', 5])
   })
+})
+
+it('only withholds an ambiguous tail for a URL selected by the policy', () => {
+  const text = 'GET /public?code= fixture then /private?code=fixture'
+  expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe('GET https://app.example.test/public')
+  expect(redactUrlsInText(text, [/^\/private/u], baseUrl)).toBe('GET /public?code= fixture then https://app.example.test/private')
+})
+
+it('reconsiders quoted candidates inside excluded URL tokens', () => {
+  expect(redactUrlsInText('GET /public?x=abc,"/private?code=fixture"', [/^\/private/u], baseUrl)).toBe(
+    'GET /public?x=abc,"https://app.example.test/private"'
+  )
+})
+
+it('starts each line independently after discarding an ambiguous query tail', () => {
+  const text = 'GET /public?code= fixture\nGET /private?code=fixture'
+  expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe('GET https://app.example.test/public\nGET https://app.example.test/private')
+})
+
+it('bounds repeated scans of overlapping malformed queries', () => {
+  const text = ' /public?x=['.repeat(5000) + ' then /private?code=fixture'
+  expect(redactUrlsInText(text, [/^\/private/u], baseUrl)).toBe('[REDACTED]')
+})
+
+it('separates adjacent authorities, excluded data URLs and quoted paths', () => {
+  for (const prefix of ["fetch('/public','", "fetch('https://public.test/a','", 'GET /a/b,', 'data:text/plain,foo bar ']) {
+    expect(redactUrlsInText(prefix + '/private?code=fixture', [/^\/private/u], baseUrl)).toBe(prefix + 'https://app.example.test/private')
+  }
+  for (const prefix of ["fetch('/public','", 'foo/bar=', 'GET /a/b,']) {
+    expect(redactUrlsInText(prefix + '//user:fixture@private.test/path', [/.+/u], baseUrl)).toBe(prefix + 'https://private.test/path')
+  }
+  const data = 'Error: data:text/plain,hello world '
+  expect(redactUrlsInText(data + 'https://api.test/x?code=fixture', [/^https:\/\/api\.test/u], baseUrl)).toBe(data + 'https://api.test/x')
+})
+
+it.each([
+  'fetch("/items?q=fixture",{method:"POST"})',
+  'href="/items?q=fixture">click</a>',
+  'Error: [{"url":"/items?q=fixture"},{"url":"/other?k=2"}]',
+])('recognizes the structural boundary in %s', (text) => {
+  expect(redactUrlsInText(text, [/^\/items\?q=\w+$/u], baseUrl)).toBe(text.replace('/items?q=fixture', 'https://app.example.test/items'))
+})
+
+it.each([
+  `GET 'https://api.test/x?q=foo', 'bar'&token=fixture' failed`,
+  'GET "https://api.test/x?filters=a","b"&token=fixture"',
+  'Error: ' + JSON.stringify({ url: '/x?q=["a] b"]&code=fixture' }),
+])('withholds the entire list in %s', (text) => {
+  expect(redactUrlsInText(text, [/.+/u], baseUrl)).not.toContain('fixture')
+})
+
+it('separates adjacent URL arguments from parenthesized path keys', () => {
+  const text = "fetch('https://public.test/a(','//user:fixture@private.dev/path')"
+  expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe("fetch('https://public.test/a(','https://private.dev/path')")
+})
+
+it('processes long lists of quoted URLs within the scan budget', () => {
+  const start = performance.now()
+  const spaced = Array<string>(10000).fill("'/items?q=1'").join(', ')
+  expect(redactUrlsInText(spaced, [/.+/u], baseUrl)).toBe(Array<string>(10000).fill("'https://app.example.test/items'").join(', '))
+  // Without a space, the next item could also be part of a quoted list in the first query.
+  const packed = Array<string>(10000).fill("'/items?q=1'").join(',')
+  expect(redactUrlsInText(packed, [/.+/u], baseUrl)).toBe("'https://app.example.test/items'")
+  expect(performance.now() - start).toBeLessThan(1000)
+})
+
+it('keeps the scheme of WebSocket URLs', () => {
+  expect(redactUrlsInText("WebSocket connection to 'wss://api.example.test/live?ticket=fixture' failed", [/.+/u], baseUrl)).toBe(
+    "WebSocket connection to 'wss://api.example.test/live' failed"
+  )
+})
+
+it('removes every item of a quoted list inside a query', () => {
+  expect(redactUrlsInText("GET '/items?ids='a','b','fixture'' failed", [/.+/u], baseUrl)).toBe(
+    "GET 'https://app.example.test/items' failed"
+  )
+})
+
+it('keeps path punctuation after an apostrophe while removing the query', () => {
+  const text = "GET 'https://api.example.test/x'!b?code=fixture' failed"
+  expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe("GET 'https://api.example.test/x'!b' failed")
+})
+
+it('keeps punctuation inside quoted query values until the closing wrapper', () => {
+  const text = "GET 'https://api.example.test/x?filter=a':b&code=fixture' failed"
+  expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe("GET 'https://api.example.test/x' failed")
+})
+
+it.each([',', '=', '('])('applies the origin policy across %s before a slash', (separator) => {
+  const path = 'https://api.example.test/a' + separator + '/b'
+  expect(redactUrlsInText('GET ' + path + '?code=fixture failed', [/^https:\/\/api\.example\.test\//u], baseUrl)).toBe(
+    'GET ' + path + ' failed'
+  )
+})
+
+it.each([',', '=', '('])('retains the relative policy prefix before %s and a slash', (separator) => {
+  const path = '/api/redirect' + separator + '/private'
+  expect(redactUrlsInText(path + '?token=fixture', [/^\/api\//u], baseUrl)).toBe('https://app.example.test' + path)
+})
+
+it('removes dot-prefixed queries on relative filenames', () => {
+  expect(redactUrlsInText('GET callback.html?.flag&code=fixture failed', [/.+/u], baseUrl)).toBe(
+    'GET https://app.example.test/current/callback.html failed'
+  )
 })

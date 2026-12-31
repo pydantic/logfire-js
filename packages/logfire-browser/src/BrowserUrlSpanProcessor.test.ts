@@ -138,6 +138,30 @@ describe('BrowserUrlSpanProcessor', () => {
     expect(attributes).toEqual({ 'callback.url': 'https://app.example/reset', 'link.kind': 'follows' })
   })
 
+  it('removes list queries from error messages and stack frames', () => {
+    const url = "https://a.com/x?filters=['a', 'b']&code=fixture"
+    const span = {
+      attributes: { 'exception.message': `GET ${url}`, 'exception.stacktrace': `    at run (${url}:2:4)` },
+      events: [],
+      links: [],
+    } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(span.attributes).toEqual({
+      'exception.message': 'GET https://a.com/x',
+      'exception.stacktrace': '    at run (https://a.com/x:2:4)',
+    })
+  })
+
+  it('keeps URL boundaries in quoted and structured error text', () => {
+    const span = {
+      attributes: { 'exception.message': `GET "/items?q='one two'&code=private" {"a":"/a?x=1","b":"/b?y=2"}` },
+      events: [],
+      links: [],
+    } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(span.attributes['exception.message']).toBe('GET "/items" {"a":"/a","b":"/b"}')
+  })
+
   it('removes a stack trace query that contains an apostrophe', () => {
     const span = {
       attributes: { 'exception.stacktrace': "Error: GET 'https://api.example.com/x?name=O'Reilly&token=secret' failed" },
@@ -177,5 +201,30 @@ describe('BrowserUrlSpanProcessor', () => {
     } as unknown as ReadableSpan
     new BrowserUrlSpanProcessor().onEnd(span)
     expect(span.attributes).toEqual({ 'url.full': '[REDACTED]' })
+  })
+})
+
+it('removes queries following quoted path keys and list items', () => {
+  const span = {
+    attributes: { 'exception.message': "GET '/items('123')?code=fixture' and 'https://a.com/x?filters=a','b','c'&code=fixture'" },
+    events: [],
+    links: [],
+  } as unknown as ReadableSpan
+  new BrowserUrlSpanProcessor().onEnd(span)
+  expect(span.attributes['exception.message']).toBe("GET '/items('123')' and 'https://a.com/x'")
+})
+
+it('keeps the host and path of WebSocket URLs in text and withholds them in URL attributes', () => {
+  const url = 'wss://alice:fixture@api.example.test/live'
+  const text = (first: string, second: string) => `WebSocket connection to '${first}' failed, then ${second} and news://group/a`
+  const span = {
+    attributes: { 'url.full': url, 'exception.message': text(url, `https://a.test/x/${url}?ticket=fixture`) },
+    events: [],
+    links: [],
+  } as unknown as ReadableSpan
+  new BrowserUrlSpanProcessor().onEnd(span)
+  expect(span.attributes).toEqual({
+    'url.full': '[REDACTED]',
+    'exception.message': text('wss://api.example.test/live', 'https://a.test/x/wss://api.example.test/live'),
   })
 })

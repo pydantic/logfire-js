@@ -93,6 +93,13 @@ async function run(): Promise<void> {
   if (input === null) {
     throw new Error('missing input target')
   }
+  const checkbox = document.querySelector<HTMLInputElement>('#private-checkbox')
+  if (checkbox === null) {
+    throw new Error('missing checkbox')
+  }
+  checkbox.click()
+  checkbox.checked = false
+  checkbox.setAttribute('checked', '')
   input.value = 'input-event-secret'
   input.dispatchEvent(new Event('input', { bubbles: true }))
   await delay(50)

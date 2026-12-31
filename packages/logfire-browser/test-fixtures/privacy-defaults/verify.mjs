@@ -128,6 +128,18 @@ assertEqual('masked hidden input value', hiddenInputNode.attributes?.value, '*'.
 assertEqual('UI state data attribute', imageNode.attributes?.['data-state'], 'open')
 
 const serializedEvents = JSON.stringify(snapshot.events)
+for (const id of ['private-radio', 'private-checkbox']) {
+  const choice = findElementById(fullSnapshot.data?.node, id)
+  assert(choice !== undefined, 'missing choice control')
+  assert(!('checked' in choice.attributes), 'initial checked state was recorded')
+  assert(
+    !snapshot.events.some((event) => event.type === 3 && [2, 5].includes(event.data.source) && event.data.id === choice.id),
+    'choice interaction was recorded'
+  )
+}
+for (const marker of ['radio-value-secret', 'checkbox-value-secret', '"checked":', '"isChecked":']) {
+  assert(!serializedEvents.includes(marker), `${marker} was recorded`)
+}
 assert(!serializedEvents.includes('hidden-value-secret'), 'hidden input value was recorded')
 assert(!serializedEvents.includes('hidden-event-secret'), 'hidden input value change was recorded')
 const urlSecrets = ['src_secret', 'srcset_secret', 'style_secret', 'mutation_style_secret', 'mutation_src_secret']
@@ -192,10 +204,11 @@ if (scenario === 'default') {
   for (const secret of [...urlSecrets, ...textAttributeSecrets]) {
     assert(serializedEvents.includes(secret), `${secret} opt-in marker missing`)
   }
-  assertEqual(
-    'console opt-in marker count',
-    consoleEvents.filter((event) => JSON.stringify(event.data.payload).includes('privacy-console-secret')).length,
-    1
+  assert(!serializedEvents.includes('privacy-console-secret'), 'console argument was not scrubbed')
+  assertDeepEqual(
+    'opt-in console arguments',
+    consoleEvents.map((event) => event.data.payload.args),
+    [['[Scrubbed]', '[Scrubbed]']]
   )
   assertDeepEqual('raw initial rendered text', initialText, ['initial-visible-secret'])
   assert(mutationText.includes('mutated-visible-secret'), 'mutated rendered text opt-in marker missing')

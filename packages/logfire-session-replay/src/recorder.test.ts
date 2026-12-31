@@ -607,6 +607,7 @@ describe('startRecording', () => {
     expect(options.slimDOMOptions).toBe('all')
     expect('maskAllInputs' in options).toBe(false)
     expect(options.maskInputOptions).toEqual({
+      checkbox: true,
       color: true,
       date: true,
       'datetime-local': true,
@@ -615,6 +616,7 @@ describe('startRecording', () => {
       month: true,
       number: true,
       password: true,
+      radio: true,
       range: true,
       search: true,
       select: true,
@@ -673,7 +675,7 @@ describe('startRecording', () => {
     expect(lastOptions().maskTextSelector).toBe('*')
 
     startRecordingForTest({ emit: () => {}, maskAllText: false, maskTextSelector: '.secret' })
-    expect(lastOptions().maskTextSelector).toBe('.secret')
+    expect(lastOptions().maskTextSelector).toBe('textarea, option:not([value]), selectedcontent, .secret')
   })
 
   it('reports each distinct rrweb callback error once and tells rrweb to drop it', () => {
@@ -791,6 +793,22 @@ describe('startRecording', () => {
     expect(mutation.data.adds[0]?.node.attributes.action).toBe('/checkout?token=add')
   })
 
+  it('redacts opaque URL payloads when the page has no origin', () => {
+    const emitted: RrwebEvent[] = []
+    startRecordingForTest({ emit: (event) => emitted.push(event), redactUrlPatterns: [/.+/u] })
+    vi.stubGlobal('window', { location: new URL('file:///example') })
+    try {
+      emitFromRrweb({
+        type: EventType.Custom,
+        timestamp: 1,
+        data: { tag: CustomTag.Error, payload: { message: 'data:text/plain,fixture' } },
+      })
+      expect(emitted[0]?.data).toEqual({ tag: CustomTag.Error, payload: { message: 'data:' } })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('redacts URLs in error messages, sources, stacks, and console arguments at the custom-event boundary', () => {
     const emitted: RrwebEvent[] = []
     startRecordingForTest({ emit: (event) => emitted.push(event), redactUrlPatterns: [/.+/u] })
@@ -826,7 +844,7 @@ describe('startRecording', () => {
       data: {
         tag: CustomTag.Error,
         payload: {
-          message: 'GET https://api.example.test/x failed',
+          message: '[Scrubbed]',
           source: 'https://app.example.test/app.js',
           stack: 'Error: boom\n    at load (https://app.example.test/app.js:10:5)',
         },
@@ -834,7 +852,7 @@ describe('startRecording', () => {
     })
     expect(emitted[1]).toEqual({
       ...consoleEvent,
-      data: { tag: CustomTag.Console, payload: { level: 'error', args: ['fetch https://api.example.test/x failed', '42'] } },
+      data: { tag: CustomTag.Console, payload: { level: 'error', args: ['[Scrubbed]', '[Scrubbed]'] } },
     })
     expect(emitted[2]).toBe(network)
     expect(error.data.payload.source).toBe('https://app.example.test/app.js?token=secret')
@@ -1076,7 +1094,7 @@ describe('startRecording', () => {
 
   it('keeps text-bearing attributes when text masking is off', () => {
     const emitted: RrwebEvent[] = []
-    startRecordingForTest({ emit: (event) => emitted.push(event), maskAllText: false })
+    startRecordingForTest({ emit: (event) => emitted.push(event), maskAllText: false, maskAllInputs: false })
     const fullSnapshot = {
       type: EventType.FullSnapshot,
       data: { node: { attributes: { title: 'Jane Doe', 'data-user-email': 'jane@example.test', type: 'submit', value: 'Pay' } } },
@@ -1091,7 +1109,7 @@ describe('startRecording', () => {
   it('bounds error messages and stacks after redacting their URLs', () => {
     const emitted: RrwebEvent[] = []
     startRecordingForTest({ emit: (event) => emitted.push(event), redactUrlPatterns: [/.+/u] })
-    const message = `GET https://api.example.test/x?token=secret failed ${'m'.repeat(2000)}`
+    const message = `GET https://api.example.test/x?token=sample failed ${'m'.repeat(2000)}`
     const stack = `Error: boom\n${'    at load (https://app.example.test/app.js?token=secret:10:5)\n'.repeat(200)}`
     const error = {
       type: EventType.Custom,
@@ -1102,15 +1120,16 @@ describe('startRecording', () => {
     emitFromRrweb(error)
 
     const frame = '    at load (https://app.example.test/app.js?token=secret:10:5)\n'
-    const keptFrames = Math.floor((8192 - 'Error: boom\n'.length) / frame.length)
-    const partialFrame = frame.slice(0, 8192 - 'Error: boom\n'.length - keptFrames * frame.length)
+    // The frame at the limit is read to its end, so its location survives.
+    const keptFrames = Math.ceil((8192 - 'Error: boom\n'.length) / frame.length)
+    const readLength = 'Error: boom\n'.length + keptFrames * frame.length - 1
     expect(emitted[0]).toEqual({
       ...error,
       data: {
         tag: CustomTag.Error,
         payload: {
-          message: `GET https://api.example.test/x failed ${'m'.repeat(1024 - 'GET https://api.example.test/x?token=secret failed '.length)}...(+${String(message.length - 1024)} chars)`,
-          stack: `Error: boom\n${'    at load (https://app.example.test/app.js:10:5)\n'.repeat(keptFrames)}${partialFrame.replace(/\?token=[^:]*/u, '')}...(+${String(stack.length - 8192)} chars)`,
+          message: `GET https://api.example.test/x failed ${'m'.repeat(1024 - 'GET https://api.example.test/x failed '.length)}...(+${String(message.length - '?token=sample'.length - 1024)} chars)`,
+          stack: `Error: boom\n${'    at load (https://app.example.test/app.js:10:5)\n'.repeat(keptFrames).trimEnd()}...(+${String(stack.length - readLength)} chars)`,
         },
       },
     })
@@ -1167,4 +1186,36 @@ describe('startRecording', () => {
       'logfire session replay: rrweb failed to start recording'
     )
   })
+})
+
+it('bounds ancestor searches for 5000 snapshot nodes and 1000 updates and refreshes the result each batch', () => {
+  const parent = document.createElement('div')
+  const rows = Array.from({ length: 5000 }, (_, id) => {
+    mirrorNodes.set(id, parent.appendChild(document.createElement('div')))
+    return element('div', { 'data-state': 'open' }, { id })
+  })
+  const updates = rows.slice(0, 1000).map(({ id, attributes }) => ({ id, attributes }))
+  const emitted: RrwebEvent[] = []
+  startRecordingForTest({ emit: (event) => emitted.push(event) })
+  const closest = vi.spyOn(Element.prototype, 'closest')
+  try {
+    const snapshot = { type: EventType.FullSnapshot, timestamp: 1, data: { node: { childNodes: rows } } }
+    emitFromRrweb(snapshot)
+    expect(emitted[0]).toBe(snapshot)
+    expect(closest.mock.calls.length).toBeLessThanOrEqual(2)
+    const mutation = {
+      type: EventType.IncrementalSnapshot,
+      timestamp: 2,
+      data: { source: IncrementalSource.Mutation, attributes: updates },
+    }
+    parent.setAttribute('role', 'switch')
+    emitFromRrweb(mutation)
+    expect(emitted[1]?.data).toEqual({ source: IncrementalSource.Mutation, attributes: [] })
+    parent.removeAttribute('role')
+    emitFromRrweb(mutation)
+    expect(emitted[2]?.data).toEqual(mutation.data)
+    expect(closest.mock.calls.length).toBeLessThanOrEqual(6)
+  } finally {
+    closest.mockRestore()
+  }
 })

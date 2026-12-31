@@ -285,17 +285,32 @@ Replay clears `srcdoc` and `ping` in snapshots and later DOM updates, even
 when text masking and URL redaction are off. Embedded HTML can contain a
 second copy of private text, and playback does not need link tracking URLs.
 
-The recorder masks all rendered text and input values by default
-(`maskAllText: true`, `maskAllInputs: true`). `maskAllInputs` also masks
-hidden input values. `maskAllText` also masks the text-bearing attributes
+`maskAllInputs` defaults to true. It masks input and option values in
+snapshots and updates, including hidden fields, cleared textarea content,
+and the text of options without explicit values. Button, submit, and reset
+input labels follow `maskAllText`, which also defaults to true.
+
+Custom elements such as `<text-field>` follow the same setting: replay masks
+their `value` and `current-value` attributes. This also applies to components
+that use `value` for something else, such as a progress bar. A custom element
+with `type` set to `button`, `submit`, or `reset` follows `maskAllText`.
+
+Input masking hides checked states and direct interactions with radio
+buttons, checkboxes, select controls, their labels, ARIA options, switches,
+and checkable menu items. Select and option values all appear as `***`.
+Playback can show a default option regardless of the user's selection. Set `maskAllInputs: false` to record values and checked states.
+Pointer movement and other page changes can still reveal choices.
+Use `blockSelector` to exclude sensitive sections.
+
+`maskAllText` also masks the text-bearing attributes
 `title`, `alt`, `content`, `aria-label`, `aria-description`, `aria-placeholder`,
 `aria-roledescription`, `aria-valuetext`, `label`, `placeholder`, the value of
 `button`, `submit`, and `reset` inputs, and `data-*` attributes. So that styled
 states and themes replay correctly, `data-*` values that are empty, `true`, or
 `false` are kept, as are the attributes `data-state`, `data-orientation`,
 `data-side`, `data-align`, `data-placement`, `data-popper-placement`,
-`data-disabled`, `data-highlighted`, `data-selected`, `data-checked`,
-`data-active`, `data-headlessui-state`, `data-slot`, `data-variant`,
+`data-disabled`, `data-highlighted`, `data-selected`,
+`data-active`, `data-slot`, `data-variant`,
 `data-size`, `data-theme`, and `data-bs-theme`. The recorder also disables canvas recording
 and font collection, skips inlined images and cross-origin iframe recording,
 omits nonvisual DOM metadata, throttles pointer, scroll, and media sampling,
@@ -321,6 +336,47 @@ can lose background images or other styling in replays. This also applies when
 only `transformUrl` is set, and not with `redactUrlPatterns: []` alone. Replay envelope `meta.urls` contains those same sanitized captured
 URLs. Error messages and stacks in replay error events are limited to 1,024 and
 8,192 characters.
+
+Replay checks error messages, stack messages, and console arguments for
+sensitive data before removing URLs so query labels can protect related values.
+It also checks console arguments together with format substitutions applied.
+Standalone replay uses Logfire's default sensitive-data patterns. Stack frames keep
+file paths and locations. The browser integration uses the browser SDK's
+configured scrubber, including `scrubbing: false`. Standalone callers can
+supply a `scrubber` that implements `scrubText(path, text)`. If that method is
+missing or throws, replay withholds the text. URL redaction and
+input masking work independently of scrubbing.
+
+Replay replaces sensitive text with `[Scrubbed]` and omits object fields whose
+names match sensitive patterns. When a JSON value matches, replay masks the
+whole argument because that value can label a sibling. A scrubbing callback decides
+what happens to a match in a single string or JSON value. Replay then checks the
+complete JSON text, and all arguments of a call together, without the callback
+and masks any match. A callback can therefore keep a match in JSON only if the
+pattern does not match the complete text, for example because it is anchored. Replay checks multiline
+messages together between stack frames. A message repeated in the stack
+uses the same sanitized text. Replay keeps recognized frame-only stacks and
+withholds ambiguous stacks for sensitive multiline messages. Relative URLs in
+error and console text resolve against the page origin to avoid adding private
+page paths. Replay applies its length limits after this step. It reads up to
+65,536 characters past a limit to complete the line, so a match later in a long
+line also counts. Very long lines that pack many URLs
+together without spaces can be withheld as a whole.
+
+Update the browser and replay packages together. Older browser SDKs do
+not forward scrubbing settings, so updated replay uses its own defaults.
+Older replay packages do not apply the browser's scrubber. If the browser
+passes an older scrubber without `scrubText`, replay withholds the text.
+
+Replay captures up to ten console arguments. When scrubbing or URL redaction
+is active, a sensitive, truncated, or omitted argument masks the entire
+multi-argument call. A label and its value can appear in separate arguments.
+Replay reads plain data properties without invoking getters or serialization
+hooks. For an `Error` logged to the console, replay uses a stored stack
+string. If the browser exposes the stack through a getter, replay uses
+the stored message or `[Omitted]`. Objects that contain unsupported values or cycles, exceed 32 levels
+of nesting, or serialize to more than 1,024 UTF-16 code units appear as
+`[Omitted]`.
 
 `maskAllImages` defaults to the value of `maskAllText`, so images are masked by
 default. Before upload, the recorder replaces the image sources of `img`
@@ -373,8 +429,8 @@ Not covered: `<video>`, `<audio>`, and `<source>` `src`, `<object>`, and
 Paths can also carry private values, such as reset tokens or email addresses.
 Use `transformUrl` to rewrite them. It runs after `redactUrlPatterns` on page
 metadata, navigation and network URLs, and DOM URL attributes, so it also
-applies to `meta.urls`. URLs inside error messages, stacks, and console
-arguments keep the built-in redaction only. When `transformUrl` throws, the
+applies to `meta.urls`. `transformUrl` does not run on URLs inside error messages, stacks, or console
+arguments. When `transformUrl` throws, the
 URL keeps the built-in redaction and `onError` receives the error.
 
 ```ts
@@ -391,7 +447,7 @@ arguments. An explicit `redactUrlPatterns: []` restores raw captured page,
 network, and navigation URLs. `captureNetwork` and `captureNavigation` can
 disable those capture classes completely.
 
-Attribute masking applies only with `maskAllText: true`; a selective
+Text attribute masking applies only with `maskAllText: true`; a selective
 `maskTextSelector` masks text nodes only. Masking does not scrub other DOM
 attributes, stylesheet content, or arbitrary custom-event payloads. Avoid
 placing secrets there, block affected subtrees, and sanitize custom events

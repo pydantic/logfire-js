@@ -1,3 +1,5 @@
+import type { BaseScrubber } from '../../logfire-api/src/AttributeScrubber'
+
 export interface RrwebEvent {
   type: number
   data: unknown
@@ -156,7 +158,7 @@ export interface SessionReplayConfig {
    * `placeholder`, and `data-*`. Defaults to true.
    */
   maskAllText?: boolean
-  /** Mask the values of all inputs, including hidden inputs. Defaults to true. */
+  /** Mask form values and omit checkbox and radio states and interactions. Defaults to true. */
   maskAllInputs?: boolean
   /**
    * Replace image sources with a gray placeholder before upload, so playback loads no recorded
@@ -200,6 +202,8 @@ export interface SessionReplayConfig {
    */
   captureGlobalErrors?: boolean
   ignoreUrlPatterns?: RegExp[]
+  /** Scrubber for error and console text. Defaults to Logfire's standard sensitive-data patterns. */
+  scrubber?: Required<Pick<BaseScrubber, 'scrubText'>>
   redactUrlPatterns?: RegExp[]
   /**
    * Rewrites each page, navigation, network, and DOM attribute URL after `redactUrlPatterns` has
@@ -241,6 +245,7 @@ export interface ResolvedSessionReplayConfig {
   captureNavigation: boolean
   captureGlobalErrors: boolean
   ignoreUrlPatterns: RegExp[]
+  scrubber?: SessionReplayConfig['scrubber']
   redactUrlPatterns: RegExp[]
   transformUrl: ((url: string) => string) | undefined
   onError: ((error: unknown) => void) | undefined
