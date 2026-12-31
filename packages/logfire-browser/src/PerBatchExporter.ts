@@ -20,14 +20,18 @@ export class PerBatchExporter<Batch, Exporter extends OtlpExporter<Batch>> imple
   private readonly createExporter: (headers: ResolveHeaders) => Exporter
   private readonly limit: number
   private readonly live = new Set<Promise<void>>()
-  private readonly resolveHeaders: ResolveHeaders
+  private readonly resolveHeaders: (batch?: Batch) => Promise<Record<string, string>>
   private closed = false
 
-  constructor(createExporter: (headers: ResolveHeaders) => Exporter, resolveHeaders: ResolveHeaders, concurrencyLimit: number) {
+  constructor(
+    createExporter: (headers: ResolveHeaders) => Exporter,
+    resolveHeaders: (batch?: Batch) => Promise<Record<string, string>>,
+    concurrencyLimit: number
+  ) {
     this.createExporter = createExporter
     this.resolveHeaders = resolveHeaders
     this.limit = concurrencyLimit
-    this.template = createExporter(resolveHeaders)
+    this.template = createExporter(async () => resolveHeaders())
   }
 
   get pendingExports(): number {
@@ -43,7 +47,7 @@ export class PerBatchExporter<Batch, Exporter extends OtlpExporter<Batch>> imple
     let resolved: Record<string, string> | undefined
     // Only a result is kept. A lookup that failed, such as a token request without a network, runs
     // again for a retry.
-    const headers = async () => (resolved ??= await this.resolveHeaders())
+    const headers = async () => (resolved ??= await this.resolveHeaders(batch))
     let finish!: () => void
     const done = new Promise<void>((resolve) => {
       finish = resolve

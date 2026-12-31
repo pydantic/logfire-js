@@ -227,6 +227,48 @@ function isChangedByPolicy(key: string, value: unknown): boolean {
   return typeof value === 'string' && urlPolicy(key, value)(value) !== value
 }
 
+function endsWithKey(path: string, keys: ReadonlySet<string>): boolean {
+  return [...keys].some((key) => path === key || path.endsWith(`.${key}`))
+}
+
+/** Whether the names that lead to a value inside an object spell a URL attribute, such as `url` and `full`. */
+function isUrlPath(path: string): boolean {
+  return isUrlAttribute(path) || endsWithKey(path, URL_ATTRIBUTE_KEYS) || endsWithKey(path, REMOVED_URL_KEYS)
+}
+
+/**
+ * Whether the policy would change the value that a field such as `{url.full}` reads from inside an
+ * object. The attribute holds the object as JSON text, in which `logfire` can have scrubbed the value
+ * that the message still contains.
+ */
+function isWalkedUrlChanged(name: string, recorded: unknown): boolean {
+  const steps = name.split('.')
+  const paths = steps.map((_, index) => steps.slice(0, index + 1).join('.')).slice(1)
+  if (!paths.some(isUrlPath)) {
+    return false
+  }
+  let value: unknown
+  try {
+    value = JSON.parse(String(recorded))
+  } catch {
+    return true
+  }
+  for (const step of steps.slice(1)) {
+    if (typeof value !== 'object' || value === null || !Object.hasOwn(value, step)) {
+      return true
+    }
+    value = (value as Record<string, unknown>)[step]
+  }
+  if (paths.some((path) => endsWithKey(path, REMOVED_URL_KEYS))) {
+    return value !== null && value !== ''
+  }
+  const isChanged = isUrlPath(name) ? hasRemovedPart : (text: string) => sanitizeTextUnderUrlName(text) !== text
+  const values: unknown[] = Array.isArray(value) ? value.flat(Number.POSITIVE_INFINITY) : [value]
+  return values.some((item) =>
+    typeof item === 'string' ? item.includes(MARKER_PREFIX) || isChanged(item) : typeof item === 'object' && item !== null
+  )
+}
+
 /**
  * The message repeats the value of each field in its template. The text around a value can make it
  * ambiguous where the value ends, so a message with a value that the policy changes becomes its template.
@@ -239,8 +281,12 @@ function sanitizeMessage(attributes: Attributes): void {
   // As in the formatter, `{{` is a literal brace.
   for (const [, field = ''] of template.matchAll(/\{\{|\{([^{}:]*)/gu)) {
     const name = field.replace(/=$/u, '')
-    const key = Object.hasOwn(attributes, name) ? name : (name.split('.', 1)[0] ?? '')
-    if (Object.hasOwn(attributes, key) && isChangedByPolicy(key, attributes[key])) {
+    const isKey = Object.hasOwn(attributes, name)
+    const key = isKey ? name : (name.split('.', 1)[0] ?? '')
+    if (
+      Object.hasOwn(attributes, key) &&
+      (isChangedByPolicy(key, attributes[key]) || (!isKey && isWalkedUrlChanged(name, attributes[key])))
+    ) {
       attributes['logfire.msg'] = template
       return
     }

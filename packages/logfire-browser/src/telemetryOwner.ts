@@ -8,6 +8,8 @@ export interface TelemetryOwner {
   destination: string
   /** Identifies where replay uploads go. Undefined without session replay. */
   replayDestination: string | undefined
+  /** The page had an earlier configuration, and whether it sent data to the same place is not known. */
+  replacesUnknown: boolean
   /** Page measurements from before this time, on the `performance.now()` timeline, belong to another owner. */
   since: number
   /** The same for measurements that go to metrics, which can have an account of their own. */
@@ -49,6 +51,7 @@ export function createTelemetryOwner(destination: TelemetryDestination, replayPa
   return {
     destination: fingerprint(destination.parts),
     metricsSince: Math.max(since, destination.metrics === undefined ? 0 : ownedSince(pageMetricsOwner, destination.metrics)),
+    replacesUnknown: pageOwner !== undefined && (pageOwner.opaque || destination.opaque),
     replayDestination: replayParts === undefined ? undefined : fingerprint(replayParts),
     since,
   }

@@ -92,6 +92,14 @@ function proxy(options: Partial<LogfireConfigOptions> = {}): LogfireConfigOption
   return { captureGlobalErrors: false, traceUrl: 'https://proxy.example/traces', ...options }
 }
 
+function headersFunction(token: string): Partial<LogfireConfigOptions> {
+  return { traceExporterConfig: { headers: async () => Promise.resolve({ Authorization: `Bearer pylf_v1_us_${token}` }) } }
+}
+
+function throwing(): never {
+  throw new Error('not signed in')
+}
+
 async function nextTask(): Promise<void> {
   await new Promise((resolve) => {
     setTimeout(resolve, 0)
@@ -185,6 +193,35 @@ it('keeps the session when only a header without a Logfire token changes', async
   expect(getBrowserSessionId()).toBe(session)
 })
 
+it.each<[string, Partial<LogfireConfigOptions>, Partial<LogfireConfigOptions>, boolean]>([
+  ['from a function in both', headersFunction('north'), headersFunction('south'), true],
+  ['from a function in the first', headersFunction('north'), {}, true],
+  ['from a function in the second', {}, headersFunction('south'), true],
+  ['from a callback that throws', {}, { traceExporterHeaders: throwing }, true],
+  ['that are the same objects', { traceExporterConfig: { headers: {} } }, { traceExporterConfig: { headers: {} } }, false],
+])('decides whether a configuration with headers %s continues the session', async (_, first, second, startsNew) => {
+  cleanup = configure(proxy({ rum: { session: { getSessionAttributes: () => ({ plan: 'north' }) } }, ...first }))
+  const session = getBrowserSessionId()
+  await cleanup()
+
+  cleanup = configure(proxy({ rum: { session: true }, ...second }))
+
+  expect(getBrowserSessionId() !== session).toBe(startsNew)
+  const stored = Array.from({ length: sessionStorage.length }, (_item, index) => sessionStorage.getItem(sessionStorage.key(index) ?? ''))
+  expect(stored.join('').includes('"plan":"north"')).toBe(!startsNew)
+})
+
+it('continues the session after a page load when the headers come from a function', async () => {
+  cleanup = configure(proxy({ rum: { session: true }, ...headersFunction('north') }))
+  const session = getBrowserSessionId()
+  await cleanup()
+  resetProviderLifecycleForTests()
+
+  cleanup = configure(proxy({ rum: { session: true }, ...headersFunction('north') }))
+
+  expect(getBrowserSessionId()).toBe(session)
+})
+
 it('applies the URL policy of configureFrontend() to every copy of a recorded URL', async () => {
   const url = 'https://user:pass@shop.example/callback?code=K7Q2#token=T9'
   cleanup = configureFrontend(frontend('pylf_v1_us_north'))
@@ -201,6 +238,46 @@ it('applies the URL policy of configureFrontend() to every copy of a recorded UR
     'nested',
   ])
   expect(JSON.stringify(exporters.sent)).not.toMatch(/K7Q2|T9|user:pass/u)
+})
+
+it.each([
+  ['{url.full}', { url: { full: 'https://shop.example/cb?access_token=K7Q2' } }],
+  ['{url.full}', { url: { full: 'https://shop.example/cb?page=K7Q2' } }],
+  ['{url.full=}', { url: { full: 'https://K7Q2:pass@shop.example/cb' } }],
+  ['{url.full}', { url: { full: new URL('https://shop.example/cb?page=K7Q2') } }],
+  ['{url.full}', { url: { full: ['https://shop.example/cb', 'https://shop.example/cb?page=K7Q2'] } }],
+  ['{url.query}', { url: { query: 'access_token=K7Q2' } }],
+  ['{url.fragment}', { url: { fragment: 'K7Q2' } }],
+  ['{url.query.code}', { url: { query: { code: 'K7Q2' } } }],
+  ['{http.url}', { http: { method: 'GET', url: '/cb?access_token=K7Q2' } }],
+  ['{http.target}', { http: { target: '/cb?page=K7Q2' } }],
+  ['{http.referrer}', { http: { referrer: 'https://shop.example/#K7Q2' } }],
+  ['{page.url}', { page: { url: 'https://shop.example/cb?page=K7Q2' } }],
+  ['{request.url.full}', { request: { url: { full: 'https://shop.example/cb?access_token=K7Q2' } } }],
+  ['{page.url.raw}', { page: { url: { raw: 'https://shop.example/cb?page=K7Q2' } } }],
+  ['{pages.0.url}', { pages: [{ url: 'https://shop.example/cb?page=K7Q2' }] }],
+])('replaces a message with %s that reaches a URL inside an object by its template', async (field, attributes) => {
+  cleanup = configureFrontend(frontend('pylf_v1_us_north'))
+  info(`opened ${field}`, attributes)
+  await cleanup()
+
+  expect(exporters.sent.map((span) => span.attributes['logfire.msg'])).toEqual([`opened ${field}`])
+})
+
+it.each([
+  ['{url.full}', { url: { full: 'https://shop.example/cb' } }, 'https://shop.example/cb'],
+  ['{http.method}', { http: { method: 'GET', url: '/cb?page=2' } }, 'GET'],
+  ['{http.url}', { http: { url: null } }, 'null'],
+  ['{page.url.title}', { page: { url: { title: 'What is new?' } } }, 'What is new?'],
+  ['{url.port}', { url: { full: 'https://shop.example/cb?page=2', port: 8443 } }, '8443'],
+  ['{page.url}', { page: { url: 'https://shop.example/a@b' } }, 'https://shop.example/a@b'],
+  ['{page.url}', { page: { url: ['/a', '/b'] } }, '/a,/b'],
+])('keeps a message with %s that reaches ordinary data inside an object', async (field, attributes, expected) => {
+  cleanup = configureFrontend(frontend('pylf_v1_us_north'))
+  info(`opened ${field}`, attributes)
+  await cleanup()
+
+  expect(exporters.sent.map((span) => span.attributes['logfire.msg'])).toEqual([`opened ${expected}`])
 })
 
 it('does not call a replay token callback before replay starts', () => {

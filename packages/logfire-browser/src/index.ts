@@ -6,7 +6,7 @@ import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http'
 import type { Instrumentation } from '@opentelemetry/instrumentation'
 import { registerInstrumentations } from '@opentelemetry/instrumentation'
 import { resourceFromAttributes } from '@opentelemetry/resources'
-import type { BatchSpanProcessorBrowserConfig, SpanProcessor } from '@opentelemetry/sdk-trace-web'
+import type { BatchSpanProcessorBrowserConfig, ReadableSpan, SpanProcessor } from '@opentelemetry/sdk-trace-web'
 import { BatchSpanProcessor, ParentBasedSampler, TraceIdRatioBasedSampler, WebTracerProvider } from '@opentelemetry/sdk-trace-web'
 import {
   ATTR_SERVICE_NAME,
@@ -93,6 +93,7 @@ import { PerBatchExporter } from './PerBatchExporter'
 import { claimPage, createTelemetryOwner } from './telemetryOwner'
 import type { TelemetryDestination } from './telemetryOwner'
 import { callHeaderCallback } from './headerCallbacks'
+import { TraceHeaderLookups } from './TraceHeaderLookups'
 import { assertBrowserReplayUrl, createTelemetryUrlPatterns, isBrowserReplayUrlValid, resolveEndpointUrl } from './telemetryUrls'
 import {
   collapseUserInteractionSpans,
@@ -706,6 +707,22 @@ function resolveAutoInstrumentationsConfig(
   }
 }
 
+const AUTO_INSTRUMENTATION_NAMES = [
+  DOCUMENT_LOAD_INSTRUMENTATION,
+  '@opentelemetry/instrumentation-fetch',
+  USER_INTERACTION_INSTRUMENTATION,
+  '@opentelemetry/instrumentation-xml-http-request',
+] as const
+
+/** The options of a configured instance decide what is recorded for its package, so it is the only one to run. */
+function withoutConfiguredInstances(
+  config: WebAutoInstrumentationConfigMap,
+  configuredNames: Set<string>
+): WebAutoInstrumentationConfigMap {
+  const replaced = AUTO_INSTRUMENTATION_NAMES.filter((name) => configuredNames.has(name))
+  return { ...config, ...Object.fromEntries(replaced.map((name) => [name, { enabled: false }])) }
+}
+
 function startBrowserInstrumentations(options: {
   autoInstrumentations: LogfireConfigOptions['autoInstrumentations']
   instrumentations: LogfireConfigOptions['instrumentations']
@@ -716,12 +733,16 @@ function startBrowserInstrumentations(options: {
   tracerProvider: TracerProvider
 }): () => void {
   const unregisterConfigured: (() => void)[] = []
+  const configuredNames = new Set<string>()
   const configuredInputs = options.instrumentations ?? []
   const inputs = configuredInputs.length === 0 ? ([[]] as BrowserInstrumentationInput[]) : configuredInputs
   for (const input of inputs) {
     let instrumentations: Instrumentation[] = []
     try {
       instrumentations = flattenInstrumentations(typeof input === 'function' ? input() : input)
+      for (const { instrumentationName } of instrumentations) {
+        configuredNames.add(instrumentationName)
+      }
       if (!options.reportsDocumentLoad) {
         const isDocumentLoad = ({ instrumentationName }: Instrumentation) => instrumentationName === DOCUMENT_LOAD_INSTRUMENTATION
         for (const instrumentation of instrumentations.filter(isDocumentLoad)) {
@@ -756,11 +777,13 @@ function startBrowserInstrumentations(options: {
     let instrumentations: Instrumentation[] = []
     try {
       instrumentations = getWebAutoInstrumentations({
-        ...autoInstrumentationsConfig,
+        ...withoutConfiguredInstances(autoInstrumentationsConfig, configuredNames),
         [USER_INTERACTION_INSTRUMENTATION]: { enabled: false },
         ...(options.reportsDocumentLoad ? {} : { [DOCUMENT_LOAD_INSTRUMENTATION]: { enabled: false } }),
       })
-      const interaction = createUserInteractionInstrumentation(autoInstrumentationsConfig[USER_INTERACTION_INSTRUMENTATION])
+      const interaction = configuredNames.has(USER_INTERACTION_INSTRUMENTATION)
+        ? undefined
+        : createUserInteractionInstrumentation(autoInstrumentationsConfig[USER_INTERACTION_INSTRUMENTATION])
       if (interaction !== undefined) {
         instrumentations.push(interaction)
       }
@@ -905,7 +928,8 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
   const exporterConfig = { ...options.traceExporterConfig, url: traceUrl }
   const configHeaders = typeof exporterConfig.headers === 'function' ? exporterConfig.headers : { ...exporterConfig.headers }
   const traceExporterHeaders = options.traceExporterHeaders ?? defaultTraceExporterHeaders
-  const resolveHeaders = async () => resolveTraceExporterHeaders(configHeaders, traceExporterHeaders)
+  const headerLookups = new TraceHeaderLookups(async () => resolveTraceExporterHeaders(configHeaders, traceExporterHeaders))
+  const resolveHeaders = async (spans?: ReadableSpan[]) => headerLookups.resolve(spans)
   const destination = telemetryDestination(options, traceUrl, browserMetricsOptions)
   const owner = createTelemetryOwner(destination, sessionReplayOptions === undefined ? undefined : replayDestination(sessionReplayOptions))
   const tracePersistence = resolveTracePersistence(options.tracePersistence)
@@ -958,6 +982,13 @@ export function configure(options: LogfireConfigOptions): BrowserConfigureHandle
     ),
     spanProcessor
   )
+  // The callbacks of `configureFrontend()` only return a token.
+  if (
+    typeof configHeaders === 'function' ||
+    (options.traceExporterHeaders !== undefined && !frontendHeaders.has(options.traceExporterHeaders))
+  ) {
+    spanProcessors.push(headerLookups)
+  }
 
   let tracerProvider: WebTracerProvider
   try {

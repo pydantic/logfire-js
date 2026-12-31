@@ -239,7 +239,10 @@ that has no path of its own, such as a `data:` page, reports only its scheme.
 The `rum.session` callbacks run at the start of every span. A span that starts
 while one of them runs, such as a log inside `getRouteName`, gets no values from
 the callbacks. Do not log from a promise or timer that a callback starts: each
-of those logs calls the callback again.
+of those logs calls the callback again. From a promise, one span then causes up
+to 1,000 logs, and the page does not respond until they are recorded. The SDK
+calls the callbacks at most about 1,000 times in one browser task and then uses
+the values from earlier in that task. From a timer, the logs do not stop.
 
 Use `getBrowserSessionId()` after `configure({ rum: { session: true } })` when
 another browser integration needs the SDK-owned session id before the first
@@ -1318,17 +1321,33 @@ sends data to the same place. When the URL, Logfire token, `rum.session.storageK
 `tracePersistence.key` differs, a new session starts, and what the browser
 measured before the switch, such as the document load, its Web Vitals, and
 buffered long frames, is not sent to the new destination. With `configure()`,
-the measurements are also left out when any trace header differs, when
-`traceExporterConfig.headers` is a function, or when `traceExporterHeaders`
-returns a promise or throws during `configure()`. The same rules apply to the
+the measurements are also left out when any trace header differs.
+
+`configure()` does not know the token when `traceExporterConfig.headers` is a
+function, or when `traceExporterHeaders` returns a promise or throws. If this is
+so for the new or the previous configuration, a new session starts and the
+earlier measurements are left out, also when the account is the same. After a
+page load the session continues. The rules for measurements also apply to the
 metrics URL and `metricExporterHeaders`, but only for Web Vitals metrics.
-Logfire cannot see that the account changed when a proxy sets the token or when
-you send credentials that are not Logfire tokens: give each account its own
+
+Logfire cannot see that the account changed when a proxy sets the token, when
+you send credentials that are not Logfire tokens, or when a function returns
+another token after a page load: give each account its own
 `rum.session.storageKey`.
 
 Trace headers from a callback are read once for each batch, and a retry sends
 the same headers. A callback that failed runs again for the retry. `configure()`
 also calls `traceExporterHeaders` and `metricExporterHeaders` once.
+
+A request that a header callback makes before its first `await` is not traced. A
+later one is traced, because browsers do not keep the context after an `await`,
+and its span needs headers of its own. When two batches in a row contain only
+spans that started while a header callback was running, the second one uses the
+latest headers, if they are less than a minute old, and does not call the
+callback. Work that goes on after the callback returned, or after its promise
+settled, is not recognized and can cause such requests without end. To leave
+these requests out, add the token URL to the `ignoreUrls` option of
+`@opentelemetry/instrumentation-fetch` in `autoInstrumentations`.
 
 To change the account behind a callback, await `cleanup()`, let the callback
 return the new account, and call `configure()` again. `forceFlush()` is not
