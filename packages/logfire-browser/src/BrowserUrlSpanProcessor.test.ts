@@ -38,6 +38,7 @@ describe('BrowserUrlSpanProcessor', () => {
     ['"https://user:password@example.com/reset?token=secret"', 'https://example.com/reset'],
     ['"https://user:password@example.com/reset?token=sec', '[REDACTED]'],
     ['["https://user:password@example.com/reset?token=secret"]', '[REDACTED]'],
+    ['[null,"https://user:password@example.com/reset"]', '[REDACTED]'],
     ['[REDACTED]', '[REDACTED]'],
     ['https://logfire.invalid/reset?secret', 'https://logfire.invalid/reset'],
   ])('sanitizes URL %s', (input, expected) => {
@@ -53,6 +54,7 @@ describe('BrowserUrlSpanProcessor', () => {
       cut: '{"url.full":"https://a.example/?code=K7',
       cutBeforeUrl: ' {"id":1,"name":"a',
       other: '{ "id": 1 }',
+      duplicate: '{"url.full":"/a?code=K7Q2","url.full":"/a"}',
       unchanged: '{ "id": 12345678901234567890, "url.full": "/a" }',
       'logfire.json_schema': '{"properties":{"url.full":{"type":"string"}}}',
     }
@@ -64,6 +66,7 @@ describe('BrowserUrlSpanProcessor', () => {
     expect(attributes.cut).toBe('[REDACTED]')
     expect(attributes.cutBeforeUrl).toBe(' {"id":1,"name":"a')
     expect(attributes.other).toBe('{ "id": 1 }')
+    expect(attributes.duplicate).toBe('{"url.full":"/a"}')
     expect(attributes.unchanged).toBe('{ "id": 12345678901234567890, "url.full": "/a" }')
     expect(attributes['logfire.json_schema']).toBe('{"properties":{"url.full":{"type":"string"}}}')
   })
@@ -71,6 +74,7 @@ describe('BrowserUrlSpanProcessor', () => {
   it.each([
     ['a URL with a query', 'to {url.full}', { 'url.full': '/a?code=K7Q2' }],
     ['any .url attribute', 'to {page.url}', { 'page.url': 'https://a.example/#top' }],
+    ['a URL with credentials in a short form', 'to {url.full}', { 'url.full': 'https:user:password@a.example/a' }],
     ['a URL object', 'to {url.full}', { 'url.full': '"myapp://callback?code=K7Q2"' }],
     ['a field that names itself', 'to {url.full=}', { 'url.full': '/a?x=1' }],
     ['a query', 'to {id} with {url.query}', { id: 1, 'url.query': 'e' }],
@@ -88,6 +92,7 @@ describe('BrowserUrlSpanProcessor', () => {
     ['a URL with nothing to remove', 'to {url.full}', { 'url.full': 'https://a.example/a' }],
     ['a URL without a path', 'to {url.full}', { 'url.full': 'https://a.example' }],
     ['a URL that the policy writes in another form', 'to {url.full}', { 'url.full': 'https://A.example:443/a café' }],
+    ['a path with an @', 'to {url.full}', { 'url.full': 'https://a.example/@scope/a b' }],
     ['a relative path', 'to {http.target}', { 'http.target': 'users/1' }],
     ['an object whose URL has no path', 'sent {request}', { request: '{ "url.full": "https://a.example" }' }],
     ['a URL object with nothing to remove', 'to {url.full}', { 'url.full': '"https://a.example/a"' }],

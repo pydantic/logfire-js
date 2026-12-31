@@ -120,50 +120,56 @@ function unquoteUrl(recorded: string): string | undefined {
 
 function sanitizeUrlAttribute(recorded: string): string {
   const value = unquoteUrl(recorded)
-  // A list or an object under a URL key is not a URL.
-  if (value === undefined || value === REDACTED || /^\s*[[{]\s*["[{]/u.test(value)) {
-    return REDACTED
-  }
   // The logfire API scrubs attributes before a span starts, and parsing its marker would encode it.
-  return value.startsWith(MARKER_PREFIX) ? sanitizeTextUrl(sanitizeText(value)) : sanitizeUrl(value)
+  if (value?.startsWith(MARKER_PREFIX) === true) {
+    return sanitizeTextUrl(sanitizeText(value))
+  }
+  // A list or an object under a URL key is not a URL.
+  return value === undefined || /^\s*[[{]/u.test(value) ? REDACTED : sanitizeUrl(value)
 }
 
 /** Whether a URL has a part that the policy removes. The policy also normalizes a URL, which hides nothing. */
 function hasRemovedPart(recorded: string): boolean {
   const value = unquoteUrl(recorded)
-  if (value === undefined || /[?#]/u.test(value) || (value !== REDACTED && sanitizeUrlAttribute(recorded) === REDACTED)) {
-    return true
+  const sanitized = sanitizeUrlAttribute(recorded)
+  if (value === undefined || value === sanitized) {
+    return value === undefined
   }
-  try {
-    const { password, username } = new URL(value, 'https://logfire.invalid')
-    return username !== '' || password !== ''
-  } catch {
-    return true
-  }
+  // The policy keeps an `@` in the path and removes the one after credentials.
+  return sanitized === REDACTED || /[?#]/u.test(value) || value.split('@').length !== sanitized.split('@').length
 }
 
 const REMOVED_URL_KEYS = new Set(['url.query', 'url.fragment'])
-const NESTED_URL_PATTERN = /"(?:http\.url|url\.full|http\.target|http\.referrer|url\.query|url\.fragment)"\s*:/u
+const NESTED_URL_PATTERN = /"(?:http\.url|url\.full|http\.target|http\.referrer|url\.query|url\.fragment)"\s*:/gu
 
 /**
  * `logfire` serializes objects before a span starts, so the policy reads the standard URL keys inside
  * JSON text. Where a URL ends in incomplete JSON is not certain, so the whole value is redacted.
  */
 function sanitizeNestedUrls(value: string): string {
-  if (!/^\s*[[{]/u.test(value) || !NESTED_URL_PATTERN.test(value)) {
+  if (!/^\s*[[{]/u.test(value) || value.search(NESTED_URL_PATTERN) === -1) {
     return value
   }
-  let changes = 0
+  // Parsing drops duplicate members, so a member that is not visited needs a rewrite too.
+  let unchanged = 0
   try {
     const parsed: unknown = JSON.parse(value, (key, item: unknown) => {
-      const isRemoved = REMOVED_URL_KEYS.has(key)
-      if (!isRemoved && (!URL_ATTRIBUTE_KEYS.has(key) || (typeof item === 'string' && !hasRemovedPart(item)))) {
+      if (REMOVED_URL_KEYS.has(key)) {
+        return undefined
+      }
+      if (!URL_ATTRIBUTE_KEYS.has(key)) {
         return item
       }
-      changes += 1
-      return isRemoved || typeof item !== 'string' ? undefined : sanitizeUrlAttribute(item)
+      if (typeof item !== 'string') {
+        return undefined
+      }
+      if (hasRemovedPart(item)) {
+        return sanitizeUrlAttribute(item)
+      }
+      unchanged += 1
+      return item
     })
-    return changes > 0 ? JSON.stringify(parsed) : value
+    return unchanged === value.match(NESTED_URL_PATTERN)?.length ? value : JSON.stringify(parsed)
   } catch {
     return REDACTED
   }
@@ -344,8 +350,11 @@ function sanitizeScrubbedValue(key: string, value: unknown): unknown {
       return sanitizeTextUrl(sanitizeText(value))
     }
     const policy = urlPolicy(key, value)
-    // A callback can turn JSON text into other text.
-    return key === STATUS_MESSAGE_KEY || (policy === sanitizeNestedUrls && !isJson(value)) ? sanitizeText(value) : policy(value)
+    if (key !== STATUS_MESSAGE_KEY && (policy !== sanitizeNestedUrls || isJson(value))) {
+      return policy(value)
+    }
+    // A callback can turn JSON text into other text, where a query has no URL around it.
+    return value.search(NESTED_URL_PATTERN) === -1 ? sanitizeText(value) : REDACTED
   }
   if (Array.isArray(value)) {
     // Attribute arrays hold primitives, so anything deeper is dropped instead of traversed.

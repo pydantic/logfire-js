@@ -394,12 +394,14 @@ it('scrubs JSON text as it was recorded before the URL policy changed it', async
   expect(request?.events[0]?.attributes['incomplete']).toBe(marker)
 })
 
-it('removes URL parts from text that a scrubbing callback makes of incomplete JSON', async () => {
-  start({ scrubbing: { callback: ({ value }) => `kept ${String(value)}` } })
+it('applies the URL policy to text that a scrubbing callback makes of incomplete JSON', async () => {
+  const results = ['see https://user:pass@example.test/a?code=K7Q2', '{"url.query":"code=K7Q2","body":"b"']
+  start({ scrubbing: { callback: () => results.shift() } })
   const span = trace.getTracer('instrumentation').startSpan('request')
-  span.setAttribute('incomplete', '{"http.url":"https://user:pass@example.test/a?password=x","body":"b"')
+  span.setAttribute('first', '{"http.url":"https://example.test/?password=x"')
+  span.setAttribute('second', '{"http.url":"https://example.test/?password=x"')
   span.end()
 
   const [request] = await finish()
-  expect(request?.attributes['incomplete']).toBe('kept {"http.url":"https://example.test/a","body":"b"')
+  expect(request?.attributes).toMatchObject({ first: 'see https://example.test/a', second: '[REDACTED]' })
 })
