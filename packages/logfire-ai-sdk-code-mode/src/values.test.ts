@@ -102,6 +102,17 @@ describe('boundedJson', () => {
   })
 })
 
+describe('boundedJson for a Map', () => {
+  test('does not count keys that JSON leaves out', () => {
+    expect(boundedJson(new Map([['long', undefined]]), 2)).toBe('{}')
+    const sameKey = new Map<unknown, unknown>([
+      [1, 'a'],
+      ['1', 'b'],
+    ])
+    expect(boundedJson(sameKey, 9)).toBe('{"1":"b"}')
+  })
+})
+
 describe('cutMiddle', () => {
   afterEach(() => {
     configureLogfireApi({ scrubbing: {} })

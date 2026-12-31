@@ -165,6 +165,11 @@ export function unsupportedInput(value: unknown): string | undefined {
   return undefined
 }
 
+/** Whether `JSON.stringify` leaves out a property with this value. */
+function isOmitted(value: unknown): boolean {
+  return value === undefined || typeof value === 'function' || typeof value === 'symbol'
+}
+
 /**
  * `JSON.stringify` for a value from the host, which throws `ValueTooLargeError` before it writes more than about
  * `maxBytes`, and `ValueTooDeepError` past `MAX_DEPTH`. Returns undefined for a value without JSON text.
@@ -187,7 +192,9 @@ export function boundedJson(value: unknown, maxBytes: number): string | undefine
       if (item instanceof Map) {
         // A budget of its own: the shared one pays for each key when the converted object is written.
         const keys = new Budget(maxBytes)
-        json = Object.fromEntries([...item].map(([key, element]) => [keyText(key, keys), element])) as object
+        json = Object.fromEntries(
+          [...item].map(([key, element]) => [keyText(key, isOmitted(element) ? omittedProperties : keys), element])
+        ) as object
       } else {
         json = [...item]
       }
@@ -208,8 +215,7 @@ export function boundedJson(value: unknown, maxBytes: number): string | undefine
       item = item.valueOf()
     }
     const inObject = parents.length > 0 && !Array.isArray(this)
-    const omitted = item === undefined || typeof item === 'function' || typeof item === 'symbol'
-    if (inObject && omitted) {
+    if (inObject && isOmitted(item)) {
       omittedProperties.spend(1)
       return undefined
     }

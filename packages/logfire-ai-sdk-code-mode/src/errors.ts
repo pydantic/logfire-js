@@ -11,6 +11,14 @@ const VALIDATION_MESSAGE_CHARS = 2000
 const LABEL_CHARS = 200
 const MAX_CAUSES = 5
 const MAX_MEMBERS = 20
+// An error can contain itself, or one that others contain too, so the limits for each error do not bound the work.
+const MAX_COPIES = 50
+const MAX_CHECKS = 100
+
+interface ErrorWork {
+  copies: number
+  checks: number
+}
 
 /** A copy that shares no memory with `text`: a V8 slice keeps the whole string that it was cut from. */
 function detached(text: string): string {
@@ -57,8 +65,12 @@ function cutCopy(value: unknown, room: { left: number }, depth = 0): unknown {
     if (room.left <= 0) {
       break
     }
-    const name = key.slice(0, room.left)
+    let name = key.slice(0, room.left)
     room.left -= name.length
+    // A cut key can equal one that is already in the copy.
+    while (name.length < key.length && Object.hasOwn(copy, name)) {
+      name += '\u2026'
+    }
     Object.defineProperty(copy, name, {
       value: cutCopy((value as Record<string, unknown>)[key], room, depth + 1),
       enumerable: true,
@@ -171,7 +183,11 @@ function traceText(text: string, maxBytes: number): string {
  * Whether every text that logfire records for `error` is within `maxBytes`. It records the properties of a cause, and
  * its fingerprint reads the members of an AggregateError.
  */
-function fits(error: unknown, maxBytes: number, isCause: boolean, causes: number): boolean {
+function fits(error: unknown, maxBytes: number, isCause: boolean, causes: number, work: ErrorWork): boolean {
+  work.checks -= 1
+  if (work.checks < 0) {
+    return false
+  }
   try {
     if (byteLength(errorText(error, maxBytes + 1)) > maxBytes) {
       return false
@@ -194,8 +210,8 @@ function fits(error: unknown, maxBytes: number, isCause: boolean, causes: number
       return false
     }
     return (
-      (cause === undefined || fits(cause, maxBytes, true, causes - 1)) &&
-      members.every((member) => fits(member, maxBytes, true, causes - 1))
+      (cause === undefined || fits(cause, maxBytes, true, causes - 1, work)) &&
+      members.every((member) => fits(member, maxBytes, true, causes - 1, work))
     )
   } catch {
     return false
@@ -204,8 +220,8 @@ function fits(error: unknown, maxBytes: number, isCause: boolean, causes: number
 
 function hasRoom(value: unknown, maxBytes: number): boolean {
   const room = { left: maxBytes }
-  cutCopy(value, room)
-  return room.left > 0
+  const json = JSON.stringify(cutCopy(value, room)) as string | undefined
+  return room.left > 0 && byteLength(json ?? '') <= maxBytes
 }
 
 /** The frame lines of a stack, without the message lines before them: the innermost ones that `maxBytes` holds. */
@@ -232,8 +248,16 @@ function stackFrames(stack: string, maxBytes: number): string {
  * What a span records of a thrown value. The value itself when it is within `maxBytes`: logfire groups errors by their
  * class and frames, and reads more of them than a copy has. Otherwise a copy, each text cut to about `maxBytes`.
  */
-export function traceError(error: unknown, maxBytes: number, isCause = false, causes: number = MAX_CAUSES): unknown {
-  if (fits(error, maxBytes, isCause, causes)) {
+export function traceError(error: unknown, maxBytes: number, isCause = false): unknown {
+  return traceCopy(error, maxBytes, isCause, MAX_CAUSES, { copies: MAX_COPIES, checks: MAX_CHECKS })
+}
+
+function traceCopy(error: unknown, maxBytes: number, isCause: boolean, causes: number, work: ErrorWork): unknown {
+  work.copies -= 1
+  if (work.copies < 0) {
+    return new Error('<more errors, not recorded>')
+  }
+  if (fits(error, maxBytes, isCause, causes, work)) {
     return error
   }
   const text = errorText(error, maxBytes + 1)
@@ -248,7 +272,7 @@ export function traceError(error: unknown, maxBytes: number, isCause = false, ca
     if (error instanceof AggregateError && causes > 0) {
       const members = error.errors.slice(0, MAX_MEMBERS) as unknown[]
       bounded = new AggregateError(
-        members.map((member) => traceError(member, maxBytes, true, causes - 1)),
+        members.map((member) => traceCopy(member, maxBytes, true, causes - 1, work)),
         message
       )
     }
@@ -263,7 +287,7 @@ export function traceError(error: unknown, maxBytes: number, isCause = false, ca
       Object.assign(bounded, { code: typeof code === 'string' ? detached(code.slice(0, LABEL_CHARS)) : code })
     }
     if (cause instanceof Error) {
-      bounded.cause = causes > 0 ? traceError(cause, maxBytes, true, causes - 1) : undefined
+      bounded.cause = causes > 0 ? traceCopy(cause, maxBytes, true, causes - 1, work) : undefined
     } else if (cause !== undefined) {
       bounded.cause = hasRoom(cause, maxBytes) ? cause : `<more than ${String(maxBytes)} bytes, not recorded>`
     }
