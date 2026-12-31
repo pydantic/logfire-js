@@ -180,7 +180,7 @@ const fetchConf = (request: Request): boolean => {
 }
 ```
 
-This option does not apply to calls through Durable Object stubs and service bindings, which always include the TraceContext. An mTLS certificate binding cannot be told apart from a service binding at runtime, so its requests include the TraceContext too.
+This option does not apply to calls through Durable Object stubs and service bindings, which always include the TraceContext. An mTLS certificate binding cannot be told apart from a service binding at runtime, so its requests include the TraceContext too. The server on the other side, which can belong to a third party, then receives the trace and span IDs. If you configure a propagator that also writes `baggage`, such as `W3CBaggagePropagator`, these calls send the baggage as well, so do not put values in it that such a service must not see.
 
 Request and response headers are not captured as span attributes by default.
 Capture the headers you need with `captureHeaders.request` and
@@ -287,7 +287,7 @@ const postProcessor = (spans: ReadableSpan[]): ReadableSpan[] => {
 }
 ```
 
-The span of a `fetch` handler is named after its `url.path` attribute, such as `fetchHandler GET /users`. The name follows a path that the PostProcessor, or a span processor that runs before the export, changes or removes. A name set with `updateName()` in the handler is kept.
+The span of a `fetch` handler is named after its `url.path` attribute, such as `fetchHandler GET /users`. For spans that go to the configured `exporter`, or through a `BatchTraceSpanProcessor`, the name follows a path that the PostProcessor or an earlier span processor changes or removes. Any other processor, such as a `SimpleSpanProcessor` in `additionalSpanProcessors` or `spanProcessors`, sees the name with the original path, also when a processor before it has changed `url.path`. To hide a path there, change `span.name` as well. A name set with `updateName()` in the handler is kept.
 
 Processors in `additionalSpanProcessors` receive each span before it is exported, so edits they make in `onEnd` are part of the export.
 
@@ -302,7 +302,14 @@ await context.with(suppressTracing(context.active()), () => processor.forceFlush
 
 ### Export requests
 
-Spans are sent when the trace they belong to completes, one request at a time for each destination. Traces that complete while a request is in flight, such as logs written in `ctx.waitUntil()` or by several calls of one Durable Object, are sent together in the next one. If more than 10,000 spans are waiting, new traces are dropped with a warning once per isolate.
+Spans are sent when the trace they belong to completes, one request at a time for each destination. Traces that complete while a request is in flight, such as logs written in `ctx.waitUntil()` or by several calls of one Durable Object, are sent together in the next one.
+
+To stay within the memory of the isolate, some spans are dropped when there are too many, with a warning once per isolate:
+
+- At most 10,000 spans, or about 32 MB of them, wait for a request in flight. In a Durable Object, that is about 5,000 calls with one span each. Then new traces are dropped. A trace with an error replaces traces without one.
+- One trace can have about 32 MB of finished spans. Each span counts for at least 2 kB, so that is about 16,000 small spans. Then further spans are dropped, except for its first span. A span with an error replaces spans without one.
+
+After the handler, an invocation of a Worker waits for `forceFlush()` of your span processors for up to 30 seconds. When a processor that several invocations share did not finish in that time, the later ones wait for up to 5 seconds, until it finishes again. Calls of a Durable Object do not have such a time limit, and share flushes when more than 10 of one processor are running.
 
 The exporter configured with a `url` splits large traces into requests of at most 512 spans and about 4 MB. It does not follow redirects, so configure the final URL of the endpoint.
 

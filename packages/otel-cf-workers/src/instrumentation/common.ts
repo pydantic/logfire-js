@@ -2,8 +2,8 @@ import type { Attributes } from '@opentelemetry/api'
 import { context as api_context } from '@opentelemetry/api'
 import { suppressTracing } from '@opentelemetry/core'
 import type { SpanProcessor } from '@opentelemetry/sdk-trace-base'
-import { SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
-import { settledInTime } from '../deadline.js'
+import { EXPORT_DEADLINE_MS, settledInTime } from '../deadline.js'
+import type { ExportQueue } from '../exportqueue.js'
 import { exportQueueFor } from '../exportqueue.js'
 import { BatchTraceSpanProcessor } from '../spanprocessor.js'
 import type { ResolvedTraceConfig } from '../types.js'
@@ -100,53 +100,113 @@ export function getHandlerMember(target: object, prop: string | symbol, receiver
   return prop === 'apply' || prop === 'call' ? Function.prototype[prop].bind(receiver as Function) : passthroughGet(target, prop)
 }
 
-interface SharedFlush {
-  next?: Promise<void>
-  running: Promise<void>
-}
+/** The wait for a processor whose last flush did not end in time. */
+const STUCK_PROCESSOR_DEADLINE_MS = 5000
+const stuckProcessors = new WeakSet<SpanProcessor>()
+let warnedStuckProcessor = false
 
-const sharedFlushes = new WeakMap<SpanProcessor, SharedFlush>()
+function markStuck(processor: SpanProcessor): void {
+  stuckProcessors.add(processor)
+  if (!warnedStuckProcessor) {
+    warnedStuckProcessor = true
+    console.warn(
+      `Logfire: forceFlush() of a span processor did not finish in ${String(EXPORT_DEADLINE_MS / 1000)} seconds. Until it finishes again, each invocation waits at most ${String(STUCK_PROCESSOR_DEADLINE_MS / 1000)} seconds for this processor.`
+    )
+  }
+}
 
 /**
- * `SimpleSpanProcessor.forceFlush()` waits on every export in flight, whichever invocation started
- * it. Overlapping invocations that share a processor share the flush too, because one flush each
- * would make the work grow with the square of their number.
+ * The `forceFlush()` of most processors waits on every export in flight, whichever invocation started it. An export
+ * of an invocation that was cancelled never settles, so after one timeout the later invocations wait for less time.
  */
-async function flushShared(processor: SpanProcessor, wait: WaitFn): Promise<void> {
-  const release = (flush: SharedFlush) => {
-    if (sharedFlushes.get(processor) === flush) {
-      sharedFlushes.delete(processor)
-    }
+async function waitInTime(flushed: Promise<void>, processor: SpanProcessor): Promise<void> {
+  if (await settledInTime(flushed, stuckProcessors.has(processor) ? STUCK_PROCESSOR_DEADLINE_MS : EXPORT_DEADLINE_MS)) {
+    stuckProcessors.delete(processor)
+  } else {
+    markStuck(processor)
   }
-  const current = sharedFlushes.get(processor)
-  if (current === undefined) {
-    const flush: SharedFlush = { running: processor.forceFlush() }
-    sharedFlushes.set(processor, flush)
-    await wait(flush.running)
-    release(flush)
-    return
-  }
-  // The running flush may have started before this invocation's last span ended.
-  current.next ??= wait(current.running).then(async () => {
-    release(current)
-    return flushShared(processor, wait)
-  })
-  await wait(current.next)
-  // The invocation that ran the flush may have been cancelled before it could release it.
-  release(current)
 }
 
-type WaitFn = (promise: Promise<unknown>) => Promise<unknown>
+interface Flush {
+  flushed: Promise<void>
+  startedAt: number
+}
 
-const waitUntilSettled: WaitFn = async (promise) => Promise.allSettled([promise])
+/** The time between two flushes of one processor while it is busy. */
+const FLUSH_INTERVAL_MS = 100
+const lastFlushes = new WeakMap<SpanProcessor, Flush>()
 
-async function flushProcessors(configs: ResolvedTraceConfig[], wait: WaitFn): Promise<void> {
-  const processors = new Set(configs.flatMap((config) => config.spanProcessors))
-  await Promise.allSettled(
-    [...processors]
-      .filter((processor) => !exportsThroughQueue(processor))
-      .map(async (processor) => (processor instanceof SimpleSpanProcessor ? flushShared(processor, wait) : wait(processor.forceFlush())))
-  )
+async function forceFlush(processor: SpanProcessor): Promise<void> {
+  await processor.forceFlush()
+}
+
+/**
+ * Overlapping invocations that share a processor share flushes too, because one flush each would make the work grow with
+ * the square of their number. None waits for a flush that started before its last span ended: that one may belong to
+ * an invocation that was cancelled, or wait for a slow export.
+ */
+async function flushShared(processor: SpanProcessor): Promise<void> {
+  const running = lastFlushes.get(processor)
+  if (running !== undefined && Date.now() - running.startedAt < FLUSH_INTERVAL_MS) {
+    await settledInTime(running.flushed, FLUSH_INTERVAL_MS)
+    const later = lastFlushes.get(processor)
+    if (later !== undefined && later !== running) {
+      await waitInTime(later.flushed, processor)
+      return
+    }
+  }
+  const flush: Flush = { flushed: forceFlush(processor), startedAt: Date.now() }
+  lastFlushes.set(processor, flush)
+  const release = () => {
+    if (lastFlushes.get(processor) === flush) {
+      lastFlushes.delete(processor)
+    }
+  }
+  flush.flushed.then(release, release)
+  await waitInTime(flush.flushed, processor)
+}
+
+/** Flushes of one processor that calls of Durable Objects run at the same time. */
+const MAX_OBJECT_FLUSHES = 10
+
+interface ObjectFlushes {
+  next?: Promise<void> | undefined
+  running: Flush[]
+}
+
+const objectFlushes = new WeakMap<SpanProcessor, ObjectFlushes>()
+
+/** Like `flushShared`, but without timers, see `ExportQueue`. Returns the same promise to calls that share a flush. */
+function flushObject(processor: SpanProcessor): Promise<void> {
+  let flushes = objectFlushes.get(processor)
+  if (flushes === undefined) {
+    flushes = { running: [] }
+    objectFlushes.set(processor, flushes)
+  }
+  const state = flushes
+  const now = Date.now()
+  state.running = state.running.filter(({ startedAt }) => now - startedAt < EXPORT_DEADLINE_MS)
+  if (state.running.length < MAX_OBJECT_FLUSHES) {
+    // This flush also covers the calls that wait for the next one.
+    state.next = undefined
+    const flush: Flush = { flushed: forceFlush(processor), startedAt: now }
+    state.running.push(flush)
+    const release = () => {
+      state.running = state.running.filter((other) => other !== flush)
+    }
+    flush.flushed.then(release, release)
+    return flush.flushed
+  }
+  state.next ??= Promise.race(state.running.map(({ flushed }) => flushed.then(noop, noop))).then(async () => flushObject(processor))
+  return state.next
+}
+
+function noop(): void {
+  return undefined
+}
+
+function processorsToFlush(config: ResolvedTraceConfig): SpanProcessor[] {
+  return config.spanProcessors.filter((processor) => !exportsThroughQueue(processor))
 }
 
 // These export through the queue of the invocation, which is flushed by itself. Their own
@@ -169,7 +229,7 @@ export async function exportSpans(config: ResolvedTraceConfig, tracker: PromiseT
   await tracker.wait()
   const queue = exportQueueFor(config)
   await api_context.with(suppressTracing(api_context.active()), async () => {
-    const flushed = flushProcessors([config], settledInTime)
+    const flushed = Promise.allSettled([...new Set(processorsToFlush(config))].map(async (processor) => flushShared(processor)))
     while (queue.busy) {
       // eslint-disable-next-line no-await-in-loop -- spans may end while earlier ones are sent
       await queue.flush()
@@ -178,16 +238,67 @@ export async function exportSpans(config: ResolvedTraceConfig, tracker: PromiseT
   })
 }
 
+/** Processors to keep for a later flush. Each call can bring its own. */
+const MAX_OBJECT_PROCESSORS = 1000
+
 /**
- * Like `exportSpans`, for calls of a Durable Object. It uses no timers, see `ExportQueue`, and needs
- * no deadline: exports of one object share its I/O context, so no other request can cancel them.
+ * Exports the spans of one Durable Object. Its calls share an I/O context, so one `waitUntil()` can cover the spans of
+ * many of them. One for each call would use up the memory when calls arrive faster than their spans can be sent. It
+ * uses no timers, see `ExportQueue`.
  */
-export async function exportObjectSpans(configs: ResolvedTraceConfig[], tracker: PromiseTracker): Promise<void> {
-  await tracker.wait()
-  const queues = new Set(configs.map(exportQueueFor))
-  await api_context.with(suppressTracing(api_context.active()), async () =>
-    Promise.all([flushProcessors(configs, waitUntilSettled), ...[...queues].map(async (queue) => queue.flush())])
-  )
+export class ObjectExports {
+  /** Flushes that an earlier call waits for. */
+  private readonly watched = new WeakSet<Promise<void>>()
+  private processors = new Set<SpanProcessor>()
+  private readonly queue: ExportQueue
+  private scheduled = false
+  private readonly tracker: PromiseTracker
+  private readonly waitUntil: WaitUntilFn
+
+  constructor(queue: ExportQueue, tracker: PromiseTracker, waitUntil: WaitUntilFn) {
+    this.queue = queue
+    this.tracker = tracker
+    this.waitUntil = waitUntil
+  }
+
+  /** Call it when a call has ended, with the configurations that its spans use. */
+  flush(configs: ResolvedTraceConfig[]): void {
+    for (const processor of configs.flatMap(processorsToFlush)) {
+      this.processors.add(processor)
+    }
+    if (!this.scheduled) {
+      this.scheduled = true
+      this.waitUntil(this.flushWhenIdle())
+    } else if (this.processors.size > MAX_OBJECT_PROCESSORS) {
+      // The application can keep a promise pending for as long as the object lives.
+      this.waitUntil(this.flushNow())
+    }
+  }
+
+  private async flushWhenIdle(): Promise<void> {
+    do {
+      // eslint-disable-next-line no-await-in-loop -- a call can add a promise right after the wait ended
+      await this.tracker.wait()
+    } while (this.tracker.outstandingPromiseCount > 0)
+    this.scheduled = false
+    await this.flushNow()
+  }
+
+  private async flushNow(): Promise<void> {
+    const processors = [...this.processors]
+    this.processors = new Set()
+    await api_context.with(suppressTracing(api_context.active()), async () =>
+      Promise.allSettled([this.queue.flushUnwatched(), ...processors.map(async (processor) => this.flushProcessor(processor))])
+    )
+  }
+
+  private async flushProcessor(processor: SpanProcessor): Promise<void> {
+    const flushed = flushObject(processor)
+    if (!this.watched.has(flushed)) {
+      this.watched.add(flushed)
+      await flushed
+    }
+  }
 }
 
 /**
