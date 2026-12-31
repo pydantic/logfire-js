@@ -1,7 +1,11 @@
 ---
 'logfire': patch
 '@pydantic/logfire-browser': patch
-'@pydantic/logfire-session-replay': patch
+'@pydantic/logfire-session-replay': minor
 ---
 
-Scrub replay error messages, stack messages, and opt-in console arguments without including sensitive matches in replacement text. Replay scrubs multiline messages together, omits sensitive object fields, and masks the entire console argument list when it detects sensitive data across a call. Standalone custom scrubbers must implement `scrubText`. Update both browser and replay packages to apply the browser SDK's scrubbing settings. Browser tracing and replay also redact more relative URLs and queries containing quotes or angle brackets.
+Apply the browser SDK's `scrubbing` settings to replay error messages, stack messages, and opt-in console arguments. Replay checks multiline messages together, omits object fields whose names match, and masks the entire console argument list when a match spans a call. Replacement text does not quote the match. Update the browser and replay packages together.
+
+Standalone replay uses Logfire's default patterns and accepts a new `scrubber` option, an object with a `scrubText(path, text)` method. Logfire's own scrubbers now have this method. It is optional on `BaseScrubber`, so existing custom scrubbers still compile, but replay replaces error and console text with `[Scrubbed]` when the browser SDK's scrubber does not have it.
+
+Browser tracing and replay also remove queries that contain quotes or angle brackets, and queries on more relative URLs and WebSocket URLs, from error text.

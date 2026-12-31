@@ -1,4 +1,4 @@
-import { isReplayStackFrame } from '../../logfire-api/src/AttributeScrubber'
+import { isReplayStackFrame } from '../../logfire-api/src/stackFrames'
 import { MAX_ARG_LENGTH, OMITTED } from './consoleArgument'
 import { cutText, redactUrl, redactUrlsInText, truncationSuffix } from './privacy'
 import { CustomTag } from './types'

@@ -388,11 +388,26 @@ it('separates adjacent URL arguments from parenthesized path keys', () => {
   expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe("fetch('https://public.test/a(','https://private.dev/path')")
 })
 
-it('processes long lists of independent quoted URLs within the scan budget', () => {
-  const text = Array<string>(10000).fill("'/items?q=1'").join(',')
+it('processes long lists of quoted URLs within the scan budget', () => {
   const start = performance.now()
-  expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe(Array<string>(10000).fill("'https://app.example.test/items'").join(','))
+  const spaced = Array<string>(10000).fill("'/items?q=1'").join(', ')
+  expect(redactUrlsInText(spaced, [/.+/u], baseUrl)).toBe(Array<string>(10000).fill("'https://app.example.test/items'").join(', '))
+  // Without a space, the next item could also be part of a quoted list in the first query.
+  const packed = Array<string>(10000).fill("'/items?q=1'").join(',')
+  expect(redactUrlsInText(packed, [/.+/u], baseUrl)).toBe("'https://app.example.test/items'")
   expect(performance.now() - start).toBeLessThan(1000)
+})
+
+it('keeps the scheme of WebSocket URLs', () => {
+  expect(redactUrlsInText("WebSocket connection to 'wss://api.example.test/live?ticket=fixture' failed", [/.+/u], baseUrl)).toBe(
+    "WebSocket connection to 'wss://api.example.test/live' failed"
+  )
+})
+
+it('removes every item of a quoted list inside a query', () => {
+  expect(redactUrlsInText("GET '/items?ids='a','b','fixture'' failed", [/.+/u], baseUrl)).toBe(
+    "GET 'https://app.example.test/items' failed"
+  )
 })
 
 it('keeps path punctuation after an apostrophe while removing the query', () => {

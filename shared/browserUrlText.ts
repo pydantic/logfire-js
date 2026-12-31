@@ -1,7 +1,8 @@
 // Recognize a start without consuming another candidate in the path. Bare
 // words need query syntax to distinguish them from JS expressions and prose.
+// data?.item in an expression reads the same as page.html?.item, so both lose their tail.
 const URL_START =
-  /\bdata:[^\s,:]*,|https?:\/\/|(^|[[\s("'@=:<`,])(?:[\w.+%~-]*\/|[\w.+%~-]+(?=[?#][[\]\w.%+~-]+=|#\/)|[\w.-]+\.[\w-]+(?=[?#](?!\.)|[?#]\.[^\s?#]*[&=])|(?=[?#][[\]\w.-]+=|#\/))/iu
+  /\bdata:[^\s,:]*,|(?:https?|wss?):\/\/|(^|[[\s("'@=:<`,])(?:[\w.+%~-]*\/|[\w.+%~-]+(?=[?#][^\s?#"'<>`=]+=|#\/)|[\w.-]+\.[\w-]+(?=[?#])|(?=[?#][^\s?#"'<>`=]+=|#\/))/iu
 const EMBEDDED_URL_BOUNDARY = /(?=https?:\/\/)/iu
 const LOCATION_SUFFIX_PATTERN = /:\d+:\d+\)?$/u
 // Firefox and Safari put @ immediately before the frame URL. V8 starts the line with at.
@@ -52,11 +53,11 @@ function listContinuation(line: string, start: number, wrapper: string): number 
   return undefined
 }
 
-// A quote followed by path or query data belongs to the URL. Only stop
-// at a wrapper boundary, another argument or a source location.
+// A quote followed by path or query data belongs to the URL, including one that
+// could start another list item. Only stop at a wrapper boundary or a source location.
 function endsSingleQuotedUrl(line: string, end: number): boolean {
   const suffix = line.slice(end + 1)
-  return /^[)\]}.!,;:]*(?:$|[\s"<>`])/u.test(suffix) || /^[,;]['"{[]/u.test(suffix) || /^:\d+:\d+\)?(?:$|\s)/u.test(suffix)
+  return /^[)\]}.!,;:]*(?:$|[\s"<>`])/u.test(suffix) || /^:\d+:\d+\)?(?:$|\s)/u.test(suffix)
 }
 
 // Keep quoted parameters and lists together, even across spaces. Only a delimiter
@@ -124,7 +125,7 @@ function redactPath(url: string, redact: (url: string) => string): string {
   // protocol-relative authorities. Punctuation plus a single slash is path data.
   const parts: string[] = []
   let offset = 0
-  for (const match of path.matchAll(/https?:\/\/|[,=(](?=\/\/)/giu)) {
+  for (const match of path.matchAll(/https?:\/\/|[,=('](?=\/\/)/giu)) {
     const next = match.index + (match[0].length === 1 ? 1 : 0)
     if (next > offset) {
       parts.push(path.slice(offset, next))

@@ -106,13 +106,9 @@ it('recognizes adjacent URLs independently of their enclosing syntax', () => {
 
 it('preserves syntax and prose', () => {
   fc.assert(
-    fc.property(
-      fc.constantFrom('obj?.foo', 'obj.data?.foo', 'x?: string', 'issue#123', 'a?b:c', 'obj?.data?.records[0]'),
-      fc.boolean(),
-      (expr, stack) => {
-        expect(replaceUrlsInText(expr, () => '[removed]', stack)).toBe(expr)
-      }
-    )
+    fc.property(fc.constantFrom('obj?.foo', 'x?: string', 'issue#123', 'a?b:c'), fc.boolean(), (expr, stack) => {
+      expect(replaceUrlsInText(expr, () => '[removed]', stack)).toBe(expr)
+    })
   )
 })
 
@@ -204,4 +200,60 @@ it('matches complete absolute and relative URLs across path separators and quote
     ),
     { numRuns: 300 }
   )
+})
+
+// The coarse rule from earlier releases. It splits quoted queries, but it never treats a
+// dot, a bracket or a second separator after ? or # as the end of a URL.
+const COARSE_URL = /(^|[\s("'@])((?:[\w.-]*\/|[\w.-]+\.[\w-]+(?=[?#]))[^\s"<>`]*)|https?:\/\/[^\s"<>`]*/giu
+
+function coarseRedact(text: string, policy: RegExp | undefined): string {
+  return text.replace(COARSE_URL, (match: string, prefix: string | undefined, relative: string | undefined) => {
+    const url = relative ?? match
+    return policy === undefined || policy.test(url) ? (prefix ?? '') + (url.split(/[?#]/u, 1)[0] ?? '') : match
+  })
+}
+
+const queryText = fc
+  .array(fc.constantFrom(...Array.from('!$&()*+,;=:@-._~%/?#\'"`<>[]{}|^'), 'a', 'b1', '&code='), { maxLength: 5 })
+  .map((parts) => parts.join('') + 'fixture')
+
+it.each([
+  ['every URL', undefined, false],
+  ['every URL in a stack', undefined, true],
+  ['a policy anchored to the start of the URL', /^(?:https:\/\/api\.example\.test|\/\/api\.example\.test|\.\.)?\/?(?:x|page)/u, false],
+])('removes at least the query text that the coarse rule removes for %s', (_name, policy, stackTrace) => {
+  fc.assert(
+    fc.property(
+      fc.constantFrom('https://api.example.test/x', '//api.example.test/x', '/x', '../x', 'page.html'),
+      fc.constantFrom(['', ''], ['"', '"'], ["'", "'"], ['`', '`'], ['<', '>'], ['(', ')'], ["fetch('", "')"]),
+      fc.constantFrom('?', '#'),
+      queryText,
+      (base, [left, right], separator, tail) => {
+        const text = `GET ${left}${base}${separator}${tail}${right} failed`
+        fc.pre(!coarseRedact(text, policy).includes('fixture'))
+        const output = replaceUrlsInText(
+          text,
+          (url) => url.split(/[?#]/u, 1)[0] ?? '',
+          stackTrace,
+          policy === undefined ? undefined : (url) => policy.test(url)
+        )
+        expect(output).not.toContain('fixture')
+      }
+    ),
+    { numRuns: 5000 }
+  )
+})
+
+it('removes queries that start with a dot from file names', () => {
+  for (const tail of ['?.flag&code=fixture', '?.fixture', '?.flag#code=fixture', '#.fixture']) {
+    expect(replaceUrlsInText(`GET callback.html${tail} failed`, (url) => url.split(/[?#]/u, 1)[0] ?? '', false)).toBe(
+      'GET callback.html failed'
+    )
+  }
+})
+
+it('recognizes a query on a bare word wherever its first parameter value starts', () => {
+  for (const tail of ['?code=fixture', '?flag&code=fixture', '#step,2&code=fixture', '?$filter=fixture']) {
+    expect(replaceUrlsInText(`GET items${tail} failed`, (url) => url.split(/[?#]/u, 1)[0] ?? '', false)).toBe('GET items failed')
+  }
 })

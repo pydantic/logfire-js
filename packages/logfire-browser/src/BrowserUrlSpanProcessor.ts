@@ -17,7 +17,7 @@ function sanitizeUrl(value: string): string {
       absolute = false
       url = new URL(value, base)
     }
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    if (!/^(?:https?|wss?):$/u.test(url.protocol)) {
       return '[REDACTED]'
     }
     const origin = absolute || url.origin !== base ? url.origin : ''
