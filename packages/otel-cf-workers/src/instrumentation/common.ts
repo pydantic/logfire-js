@@ -7,10 +7,16 @@ import { settledInTime } from '../deadline.js'
 import { exportQueueFor } from '../exportqueue.js'
 import { BatchTraceSpanProcessor } from '../spanprocessor.js'
 import type { ResolvedTraceConfig } from '../types.js'
-import { passthroughGet, wrap } from '../wrap.js'
+import { markWrapped, originalOf, passthroughGet, wrap } from '../wrap.js'
 
-type ContextAndTracker = { ctx: ExecutionContext; tracker: PromiseTracker }
 type WaitUntilFn = ExecutionContext['waitUntil']
+
+interface ProxiedContext {
+  ctx: ExecutionContext
+  tracker: PromiseTracker
+  /** The runtime's own method, for the export. The tracked one on `ctx` is for the promises of the application. */
+  waitUntil: WaitUntilFn
+}
 
 export class PromiseTracker {
   private readonly outstandingPromises = new Set<Promise<unknown>>()
@@ -56,7 +62,7 @@ function createWaitUntil(fn: WaitUntilFn, context: ExecutionContext, tracker: Pr
   return wrap(fn, handler)
 }
 
-export function proxyExecutionContext(context: ExecutionContext): ContextAndTracker {
+export function proxyExecutionContext(context: ExecutionContext): ProxiedContext {
   const tracker = new PromiseTracker()
   const ctx = new Proxy(context, {
     get(target, prop) {
@@ -68,7 +74,30 @@ export function proxyExecutionContext(context: ExecutionContext): ContextAndTrac
       }
     },
   })
-  return { ctx, tracker }
+  return { ctx, tracker, waitUntil: context.waitUntil.bind(context) }
+}
+
+/** The application's handler with the receiver of the call, which can be a class instance with private fields. */
+export function handlerWithReceiver<F>(handler: F, thisArg: unknown): F {
+  return Function.prototype.bind.call(handler as Function, originalOf(thisArg)) as F
+}
+
+/** `original` is the function behind the wrapped `handler`, bound in the same way so that `unwrap()` keeps the receiver. */
+function bindHandler(handler: Function, original: Function, thisArg: unknown, args: unknown[]): Function {
+  const bound = Function.prototype.bind.call(handler, thisArg, ...args) as Function
+  const boundOriginal = Function.prototype.bind.call(original, originalOf(thisArg), ...args) as Function
+  Object.defineProperty(bound, 'bind', {
+    value: (nextThis: unknown, ...nextArgs: unknown[]) => bindHandler(bound, boundOriginal, nextThis, nextArgs),
+  })
+  return markWrapped(bound, boundOriginal)
+}
+
+/** Lets `handler.fetch.bind(handler)` and `handler.fetch.call(handler, ...)` keep both the receiver and the instrumentation. */
+export function getHandlerMember(target: object, prop: string | symbol, receiver: unknown): unknown {
+  if (prop === 'bind') {
+    return (thisArg: unknown, ...args: unknown[]) => bindHandler(receiver as Function, target as Function, thisArg, args)
+  }
+  return prop === 'apply' || prop === 'call' ? Function.prototype[prop].bind(receiver as Function) : passthroughGet(target, prop)
 }
 
 interface SharedFlush {
@@ -171,6 +200,24 @@ export function collectAttributes(collect: () => Attributes): Attributes {
   } catch {
     return {}
   }
+}
+
+/**
+ * The text of a storage key as the runtime reads it, where an array stands for several keys. Values nested in an
+ * array are not keys, and converting them can take long.
+ */
+export function keyText(key: unknown): string {
+  if (!Array.isArray(key)) {
+    return String(key)
+  }
+  return key
+    .map((item: unknown) => {
+      if (typeof item === 'object' && item !== null) {
+        return Array.isArray(item) ? '[array]' : '[object]'
+      }
+      return String(item ?? '')
+    })
+    .join(',')
 }
 
 /** Overloads extracts up to 4 overloads for the given function. */

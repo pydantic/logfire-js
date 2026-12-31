@@ -6,7 +6,7 @@ import { getActiveConfig, setConfig } from '../config.js'
 import { nameAfterPath } from '../pathname.js'
 import { wrap } from '../wrap.js'
 import { instrumentEnv } from './env.js'
-import { exportSpans, proxyExecutionContext } from './common.js'
+import { exportSpans, getHandlerMember, handlerWithReceiver, proxyExecutionContext } from './common.js'
 import type { ResolvedTraceConfig } from '../types.js'
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base'
 import { ATTR_FAAS_COLDSTART, ATTR_FAAS_INVOCATION_ID, ATTR_FAAS_TRIGGER } from '../semconv.js'
@@ -280,18 +280,19 @@ export async function executeFetchHandler(fetchFn: FetchHandler, [request, env, 
 
 export function createFetchHandler(fetchFn: FetchHandler, initialiser: Initialiser): FetchHandler {
   const fetchHandler: ProxyHandler<FetchHandler> = {
-    apply: async (target, _thisArg, argArray: Parameters<FetchHandler>): Promise<Response> => {
+    get: getHandlerMember,
+    apply: async (target, thisArg, argArray: Parameters<FetchHandler>): Promise<Response> => {
       const [request, orig_env, orig_ctx] = argArray
       const config = initialiser(orig_env as Record<string, unknown>, request)
       const env = instrumentEnv(orig_env as Record<string, unknown>)
-      const { ctx, tracker } = proxyExecutionContext(orig_ctx)
+      const { ctx, tracker, waitUntil } = proxyExecutionContext(orig_ctx)
       const context = setConfig(config)
 
       try {
         const args: FetchHandlerArgs = [request, env, ctx]
-        return await api_context.with(context, executeFetchHandler, undefined, target, args)
+        return await api_context.with(context, executeFetchHandler, undefined, handlerWithReceiver(target, thisArg), args)
       } finally {
-        orig_ctx.waitUntil(exportSpans(config, tracker))
+        waitUntil(exportSpans(config, tracker))
       }
     },
   }

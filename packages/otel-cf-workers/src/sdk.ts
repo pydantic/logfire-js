@@ -5,7 +5,7 @@ import { parseConfig } from './config.js'
 import { WorkerTracerProvider } from './provider.js'
 import { ActiveConfigPropagator } from './propagator.js'
 import type { Trigger, TraceConfig, ResolvedTraceConfig } from './types.js'
-import { isWrapped, unwrap } from './wrap.js'
+import { isWrapped, overlay, unwrap } from './wrap.js'
 import { createFetchHandler, instrumentGlobalFetch } from './instrumentation/fetch.js'
 import { instrumentGlobalCache } from './instrumentation/cache.js'
 import { createQueueHandler } from './instrumentation/queue.js'
@@ -68,24 +68,6 @@ function createInitialiser<Env>(config: ConfigurationOption<Env>): Initialiser {
       return conf
     }
   }
-}
-
-// Methods run against the original object, because a copy would not have its private fields.
-function overlay<T extends object>(target: T): T {
-  const replaced = new Map<string | symbol, unknown>()
-  return new Proxy(target, {
-    get(_target, prop) {
-      if (replaced.has(prop)) {
-        return replaced.get(prop)
-      }
-      const value: unknown = Reflect.get(target, prop)
-      return typeof value === 'function' && prop !== 'constructor' ? (value.bind(target) as unknown) : value
-    },
-    set(_target, prop, value) {
-      replaced.set(prop, value)
-      return true
-    },
-  })
 }
 
 export function instrument<E, Q, C>(handler: ExportedHandler<E, Q, C>, config: ConfigurationOption<E>): ExportedHandler<E, Q, C> {

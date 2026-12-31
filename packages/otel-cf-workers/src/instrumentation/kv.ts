@@ -2,7 +2,7 @@ import type { Attributes, Exception, SpanOptions } from '@opentelemetry/api'
 import { SpanKind, SpanStatusCode, trace } from '@opentelemetry/api'
 import { ATTR_DB_NAMESPACE, ATTR_DB_OPERATION_NAME, ATTR_DB_QUERY_TEXT, ATTR_DB_SYSTEM_NAME } from '@opentelemetry/semantic-conventions'
 import { wrap } from '../wrap.js'
-import { collectAttributes } from './common.js'
+import { collectAttributes, keyText } from './common.js'
 
 type ExtraAttributeFn = (argArray: any[], result: any) => Attributes
 
@@ -95,7 +95,7 @@ function instrumentKVFn(fn: Function, name: string, operation: string) {
             span.setAttribute(ATTR_DB_QUERY_TEXT, `${operation} ${prefix || undefined}`)
           } else {
             span.setAttributes(
-              collectAttributes(() => ({ [ATTR_DB_QUERY_TEXT]: `${operation} ${argArray[0]}`, 'db.cf.kv.key': argArray[0] }))
+              collectAttributes(() => ({ [ATTR_DB_QUERY_TEXT]: `${operation} ${keyText(argArray[0])}`, 'db.cf.kv.key': argArray[0] }))
             )
           }
           if (operation === 'getWithMetadata') {

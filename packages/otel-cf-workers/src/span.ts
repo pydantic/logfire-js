@@ -1,5 +1,5 @@
 import type { Attributes, AttributeValue, Exception, HrTime, Link, Span, SpanContext, SpanStatus, TimeInput } from '@opentelemetry/api'
-import { SpanKind, SpanStatusCode } from '@opentelemetry/api'
+import { diag, SpanKind, SpanStatusCode } from '@opentelemetry/api'
 import type { InstrumentationScope } from '@opentelemetry/core'
 import { hrTimeDuration, isAttributeValue, isTimeInput, sanitizeAttributes } from '@opentelemetry/core'
 import type { Resource } from '@opentelemetry/resources'
@@ -39,7 +39,19 @@ function transformExceptionAttributes(exception: Exception): Attributes {
       attributes[ATTR_EXCEPTION_STACKTRACE] = exception.stack
     }
   }
+  for (const key of [ATTR_EXCEPTION_MESSAGE, ATTR_EXCEPTION_STACKTRACE]) {
+    const text = attributes[key]
+    if (typeof text === 'string') {
+      attributes[key] = withoutUrlCredentials(text)
+    }
+  }
   return attributes
+}
+
+// Error messages can contain complete URLs, and `url.full` leaves the credentials out too. Double quotes and angle
+// brackets end the match, so that it does not run from a URL in JSON or markup to a later email address.
+function withoutUrlCredentials(text: string): string {
+  return text.replace(/:\/\/[^\s/?#"<>]*@/gu, '://')
 }
 
 function millisToHr(millis: number): HrTime {
@@ -86,6 +98,7 @@ export class SpanImpl implements Span, ReadableSpan {
   readonly resource: Resource
   readonly instrumentationScope: InstrumentationScope
   private _ended: boolean = false
+  private _final: boolean = false
   private readonly _droppedAttributesCount: number = 0
   private readonly _droppedEventsCount: number = 0
   private readonly _droppedLinksCount: number = 0
@@ -109,11 +122,12 @@ export class SpanImpl implements Span, ReadableSpan {
   }
 
   addLink(link: Link): this {
-    this.links.push(link)
-    return this
+    return this.addLinks([link])
   }
   addLinks(links: Link[]): this {
-    this.links.push(...links)
+    if (this.isWritable()) {
+      this.links.push(...links)
+    }
     return this
   }
 
@@ -122,7 +136,7 @@ export class SpanImpl implements Span, ReadableSpan {
   }
 
   setAttribute(key: string, value?: AttributeValue): this {
-    if (isAttributeKey(key) && isAttributeValue(value)) {
+    if (this.isWritable() && isAttributeKey(key) && isAttributeValue(value)) {
       // Defined as an own property: a plain write to a `__proto__` key runs the inherited setter,
       // which drops a primitive value and replaces the record's prototype for an array value.
       Object.defineProperty(this.attributes, key, { configurable: true, enumerable: true, value, writable: true })
@@ -138,6 +152,9 @@ export class SpanImpl implements Span, ReadableSpan {
   }
 
   addEvent(name: string, attributesOrStartTime?: Attributes | TimeInput, startTime?: TimeInput): this {
+    if (!this.isWritable()) {
+      return this
+    }
     if (isTimeInput(attributesOrStartTime)) {
       startTime = attributesOrStartTime
       attributesOrStartTime = undefined
@@ -150,12 +167,16 @@ export class SpanImpl implements Span, ReadableSpan {
   }
 
   setStatus(status: SpanStatus): this {
-    this.status = status
+    if (this.isWritable()) {
+      this.status = typeof status.message === 'string' ? { ...status, message: withoutUrlCredentials(status.message) } : status
+    }
     return this
   }
 
   updateName(name: string): this {
-    this.name = name
+    if (this.isWritable()) {
+      this.name = name
+    }
     return this
   }
 
@@ -166,7 +187,20 @@ export class SpanImpl implements Span, ReadableSpan {
     this._ended = true
     this.endTime = getHrTime(endTime)
     this._duration = hrTimeDuration(this.startTime, this.endTime)
-    this.onEnd(this)
+    try {
+      this.onEnd(this)
+    } finally {
+      this._final = true
+    }
+  }
+
+  // Span processors may still change a span in `onEnd`. After them the span is final, so that the export
+  // does not depend on when it starts.
+  private isWritable(): boolean {
+    if (this._final) {
+      diag.warn('A change to a span was ignored because the span has ended.')
+    }
+    return !this._final
   }
 
   isRecording(): boolean {
