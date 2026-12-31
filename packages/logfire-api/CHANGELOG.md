@@ -1,5 +1,11 @@
 # @pydantic/logfire-api
 
+## 0.30.1
+
+### Patch Changes
+
+- 19e0c81: Run the traced function also when a scrubbing callback throws. Spans, logs, `instrument()`, and `withOnlineEvaluation()` record `[Scrubbing failed]` in place of the value that the callback received, keep the other attributes, and report the failure to the OpenTelemetry diagnostic logger. The report does not contain the error, because its message can quote the value.
+
 ## 0.30.0
 
 ### Minor Changes

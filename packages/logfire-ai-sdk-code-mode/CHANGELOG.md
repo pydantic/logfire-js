@@ -1,5 +1,15 @@
 # @pydantic/logfire-ai-sdk-code-mode
 
+## 0.4.4
+
+### Patch Changes
+
+- 0f33556: Code mode starts a new sandbox session when Monty ends the worker at its memory limit, for example because a tool result does not fit in the sandbox's memory. The error tells the model that the session was reset and lists the tool calls that already started, so the agent run can continue.
+- Updated dependencies [3be524d]
+- Updated dependencies [19e0c81]
+  - @pydantic/logfire-agent-sandboxes@0.3.0
+  - logfire@0.30.1
+
 ## 0.4.3
 
 ### Patch Changes

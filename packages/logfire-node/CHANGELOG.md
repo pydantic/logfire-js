@@ -1,5 +1,34 @@
 # logfire
 
+## 0.28.0
+
+### Minor Changes
+
+- 3be524d: Give each `configure()` call its own lifetime, and end processes cleanly:
+  
+  - A new `configure()` ends recording for the tracers, loggers, and open spans of the earlier configuration, and its built-in metric reader reports what the application's own instruments measured up to that point. Readers from `metrics.additionalReaders` report until they have shut down.
+  - What the earlier configuration has queued is sent to its own destination with the credentials it already used, and its token provider is not called again. Data queued before the provider first returned a token is dropped, so call `await shutdown()` before `configure()` to send everything. The requests that `configure()` starts for this are not traced.
+  - `shutdown()` disables the instrumentations, keeps context in place until its flush is done, and records nothing after that. A `configure()` call made in the meantime keeps its managed variables settings and the span processors and instrumentations it reuses.
+  - `distributedTracing: false` applies to a propagator that the application registered before `configure()` too: it writes outgoing headers, does not read incoming ones, and is put back on `shutdown()`.
+  - `SIGTERM` ends the process after the last data is sent, also when a dependency uses the `signal-exit` package. With an application `SIGTERM` handler, managed variables keep their last values and stop their update stream, so that the process can end.
+  - An unhandled rejection caused by the exports that the process hooks start is logged as a diagnostic.
+- 3be524d: Prepare span values in one order for processors, the console, and export:
+  
+  - `additionalSpanProcessors` receive scrubbed spans at span end with every sampling configuration, tail sampling included.
+  - `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` and `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` apply to span values after scrubbing.
+  - Console output shows the IDs of parent and linked spans without their trace state, and prints one array entry per line.
+  - SDK diagnostics show the name, status, and scrubbed message of an error.
+- 3be524d: Follow the configuration that the application wrote:
+  
+  - An instrumentation instance passed through `instrumentations` replaces the automatic one for the same package, together with its `nodeAutoInstrumentations` configuration. A passed mysql2 instance gets `maskStatement: true` unless it sets that option.
+  - For a project linked to a self-hosted Logfire through its credentials file, managed variables use that host, as telemetry does. Set `variables.baseUrl` to use another one.
+  - A blank `advanced.baseUrl` or `variables.baseUrl` counts as unset, and `variables: { config: undefined }` selects remote variables.
+
+### Patch Changes
+
+- Updated dependencies [19e0c81]
+  - logfire@0.30.1
+
 ## 0.27.11
 
 ### Patch Changes

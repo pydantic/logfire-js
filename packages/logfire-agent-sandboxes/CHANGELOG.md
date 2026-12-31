@@ -1,5 +1,16 @@
 # @pydantic/logfire-agent-sandboxes
 
+## 0.3.0
+
+### Minor Changes
+
+- 3be524d: Send the trace context with each checkout, without OpenTelemetry baggage. Pass values of your own through `metadata`. A checkout goes ahead without propagated values that gRPC cannot carry.
+
+### Patch Changes
+
+- Updated dependencies [19e0c81]
+  - logfire@0.30.1
+
 ## 0.2.18
 
 ### Patch Changes
