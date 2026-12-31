@@ -442,3 +442,22 @@ it('redacts JSON text that a custom processor edits when the recorded text would
   })
   expect(request?.attributes).not.toHaveProperty(['logfire.scrubbed'])
 })
+
+it('scrubs an edited database command like the recorded one', async () => {
+  start({
+    spanProcessors: [
+      onEndProcessor((span) => {
+        span.attributes['db.query.text'] = `${String(span.attributes['db.query.text'])} edited`
+      }),
+    ],
+  })
+  const span = trace.getTracer('instrumentation').startSpan('command')
+  span.setAttributes({
+    'db.query.text': JSON.stringify({ body: 'correct horse', 'http.url': 'https://example.test/?password=x' }),
+    'db.system': 'redis',
+  })
+  span.end()
+
+  const [command] = await finish()
+  expect(command?.attributes['db.query.text']).toBe('[REDACTED]')
+})

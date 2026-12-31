@@ -84,6 +84,8 @@ describe('BrowserUrlSpanProcessor', () => {
       cut: '{"page.url":"/a?code=K7',
       request: JSON.stringify({ 'page.url': 'https://a.example/a?code=K7Q2', nested: [{ 'image.url': '/b#top' }], url: '/c?d=1' }),
       unchanged: '{ "page.url": "/a" }',
+      withoutUrl: '{"avatar.url":null,"retry.url":3,"has.url":false,"url.full":null}',
+      withList: '{"page.url":["/a?code=K7Q2"],"id":1}',
     }
     const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
     new BrowserUrlSpanProcessor().onEnd(span)
@@ -91,6 +93,8 @@ describe('BrowserUrlSpanProcessor', () => {
       cut: '[REDACTED]',
       request: JSON.stringify({ 'page.url': 'https://a.example/a', nested: [{ 'image.url': '/b' }], url: '/c?d=1' }),
       unchanged: '{ "page.url": "/a" }',
+      withoutUrl: '{"avatar.url":null,"retry.url":3,"has.url":false,"url.full":null}',
+      withList: '{"id":1}',
     })
   })
 

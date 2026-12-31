@@ -161,10 +161,10 @@ function sanitizeNestedUrls(value: string): string {
       if (!isUrlAttribute(key)) {
         return item
       }
-      if (typeof item !== 'string') {
+      if (typeof item === 'object' && item !== null) {
         return undefined
       }
-      if (hasRemovedPart(item)) {
+      if (typeof item === 'string' && hasRemovedPart(item)) {
         return sanitizeUrlAttribute(item)
       }
       unchanged += 1
@@ -249,8 +249,13 @@ interface RestoredValue extends Rewrite {
 
 type Scrub = (span: ReadableSpan) => void
 
-function isScrubbed(key: string, original: string, scrub: Scrub): boolean {
-  const attributes: Attributes = { [key]: original }
+function isScrubbed(record: Record<string, unknown>, key: string, original: string, scrub: Scrub): boolean {
+  // The database decides whether a command is scrubbed.
+  const attributes: Record<string, unknown> = {
+    'db.system': record['db.system'],
+    'db.system.name': record['db.system.name'],
+    [key]: original,
+  }
   scrub({ attributes, events: [], links: [], status: {} } as unknown as ReadableSpan)
   return attributes[key] !== original
 }
@@ -273,7 +278,7 @@ function restoreOriginals(target: object | undefined, path: readonly unknown[], 
       !isStatus &&
       record[key] !== undefined &&
       urlPolicy(key, original) === sanitizeNestedUrls &&
-      isScrubbed(key, original, scrub)
+      isScrubbed(record, key, original, scrub)
     ) {
       // The edited JSON text no longer has the query that marked its other members as sensitive.
       record[key] = REDACTED

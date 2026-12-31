@@ -81,10 +81,9 @@ detect a query value that the callback copies out on its own. If a custom span
 processor edits one of these values, scrubbing checks the edited text instead.
 
 The policy also covers these attributes, and names that end in `.url`, inside a
-recorded object.
-Incomplete JSON text that contains one is redacted as a whole, and so is JSON
-text that a custom span processor edits when scrubbing would change the recorded
-text. When the policy removes part of the value of a template field, the message
+recorded object. Incomplete JSON text that contains one is redacted as a whole.
+If a custom span processor edits JSON text after the policy changed it, the whole
+value is redacted when scrubbing would change the recorded text. When the policy removes part of the value of a template field, the message
 is replaced by its template, such as `opened {url.full}`; the sanitized URL stays
 in the attribute. A URL that the application writes into the message text itself
 is not changed.
