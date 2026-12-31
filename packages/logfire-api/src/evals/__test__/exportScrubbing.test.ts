@@ -202,6 +202,22 @@ describe('values exported away from the key that names them', () => {
     expect(metadata.averages.labels).toEqual({ topic: { "[Scrubbed due to 'password']": 0.5, fine: 0.5 } })
     expect(JSON.stringify(experiment?.attributes)).not.toContain('hunter2')
   })
+
+  it('keeps label shares apart when a scrubbing callback replaces them with objects', async () => {
+    configureLogfireApi({ scrubbing: { callback: ({ value }) => ({ length: String(value).length }) } })
+    const dataset = new Dataset<string, string>({
+      cases: ['password a', 'password bb'].map((inputs) => new Case({ inputs })),
+      evaluators: [new Returns((ctx) => ctx.inputs as string, 'topic')],
+      name: 'd',
+    })
+
+    const { spans } = await withExportScrubbing(async () => dataset.evaluate(() => 'x'))
+
+    const experiment = spans.find((span) => span.name === 'evaluate {name}')
+    expect(JSON.parse(experiment?.attributes['logfire.experiment.metadata'] as string)).toMatchObject({
+      averages: { labels: { topic: { '{"length":10}': 0.5, '{"length":11}': 0.5 } } },
+    })
+  })
 })
 
 describe('Contains reasons that are cut', () => {
@@ -263,6 +279,33 @@ describe('telemetry destinations', () => {
     } finally {
       LogsAPI.disable()
     }
+  })
+
+  it('stops exporting when the logger provider changes while an error handler runs', async () => {
+    class Unserializable extends Returns {
+      override toJSON(): Record<string, unknown> {
+        return { size: 1n }
+      }
+    }
+    const next = new InMemoryLogRecordExporter()
+    let delivered = 0
+    const run = withOnlineEvaluation(async () => Promise.resolve('out'), {
+      evaluators: [new Unserializable(() => true), new Returns(() => true)],
+      onError: async () => {
+        await Promise.resolve()
+        LogsAPI.disable()
+        LogsAPI.setGlobalLoggerProvider(new LoggerProvider({ processors: [new SimpleLogRecordProcessor(next)] }))
+      },
+      sink: ({ results }) => {
+        delivered += results.length
+      },
+      target: 'task',
+    })
+
+    await withExportScrubbing(run)
+
+    expect(next.getFinishedLogRecords()).toEqual([])
+    expect(delivered).toBe(2)
   })
 
   it('scrubs a recorded return value before any span processor sees it', async () => {

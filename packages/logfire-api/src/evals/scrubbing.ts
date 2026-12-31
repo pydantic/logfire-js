@@ -63,7 +63,7 @@ export function scrubLabelShares(
     Object.entries(labels).map(([name, shares]) => {
       const scrubbed = new Map<string, number>()
       for (const [label, share] of Object.entries(shares)) {
-        const text = String(scrubOrFail([attribute, 'averages', 'labels', name], label, []))
+        const text = valueText(scrubOrFail([attribute, 'averages', 'labels', name], label, []))
         scrubbed.set(text, (scrubbed.get(text) ?? 0) + share)
       }
       return [name, Object.fromEntries(scrubbed)]

@@ -472,6 +472,10 @@ async function dispatchEvaluators(args: DispatchArgs): Promise<void> {
     // sinks would never see the evaluators that did succeed. A failure is reported under the
     // `sink` location, which is the one that means "delivering results downstream went wrong".
     for (const { ev, failures, results } of runs) {
+      // An error handler below can take long enough for the provider to change.
+      if (!canEmit()) {
+        break
+      }
       const emitOptions = { baggageAttrs, parentSpanRef: args.callSpanRef, target: args.target }
       try {
         for (const r of results) {
