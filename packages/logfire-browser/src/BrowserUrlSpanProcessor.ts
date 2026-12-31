@@ -89,6 +89,7 @@ interface Rewrite {
 // sanitized URLs while the export pass can still scrub the text as it was recorded.
 const rewrites = new WeakMap<object, Map<string, Rewrite>>()
 const STATUS_MESSAGE_KEY = 'message'
+const STATUS_MESSAGE_PATH = ['otel_status_message']
 
 function rewrite(target: object, key: string, original: string, sanitize: (value: string) => string): string {
   const known = rewrites.get(target)
@@ -204,7 +205,8 @@ function sanitizeMessage(attributes: Attributes): void {
   if (typeof attributes['logfire.msg'] !== 'string' || typeof template !== 'string') {
     return
   }
-  for (const [, field = ''] of template.matchAll(/\{([^{}:]*)/gu)) {
+  // As in the formatter, `{{` is a literal brace.
+  for (const [, field = ''] of template.matchAll(/\{\{|\{([^{}:]*)/gu)) {
     const name = field.replace(/=$/u, '')
     const key = Object.hasOwn(attributes, name) ? name : (name.split('.', 1)[0] ?? '')
     if (Object.hasOwn(attributes, key) && isChangedByPolicy(key, attributes[key])) {
@@ -212,6 +214,11 @@ function sanitizeMessage(attributes: Attributes): void {
       return
     }
   }
+}
+
+// `sanitizeMessage` covers the message, and a schema names URL attributes without holding a URL.
+function isExemptFromPolicy(key: string, value: string): boolean {
+  return key === 'logfire.msg' || key === 'logfire.msg_template' || (key === 'logfire.json_schema' && !containsExceptionJson(key, value))
 }
 
 function sanitizeAttributes(attributes: Attributes): void {
@@ -225,7 +232,7 @@ function sanitizeAttributes(attributes: Attributes): void {
     } else if (URL_ATTRIBUTE_KEYS.has(key)) {
       // The URL policy alone governs the standard keys, so a query never redacts their path.
       attributes[key] = sanitizeUrlAttribute(value)
-    } else if (!key.startsWith('logfire.msg') && (key !== 'logfire.json_schema' || containsExceptionJson(key, value))) {
+    } else if (!isExemptFromPolicy(key, value)) {
       attributes[key] = rewrite(attributes, key, value, urlPolicy(key, value))
     }
   }
@@ -344,13 +351,16 @@ function isJson(text: string): boolean {
 }
 
 // A scrubbing callback receives the original value and can return anything built from it.
-function sanitizeScrubbedValue(key: string, value: unknown): unknown {
+function sanitizeScrubbedValue(key: string, value: unknown, isStatus: boolean): unknown {
   if (typeof value === 'string') {
+    if (isStatus) {
+      return sanitizeText(value)
+    }
     if (isUrlAttribute(key)) {
       return sanitizeTextUrl(sanitizeText(value))
     }
     const policy = urlPolicy(key, value)
-    if (key !== STATUS_MESSAGE_KEY && (policy !== sanitizeNestedUrls || isJson(value))) {
+    if (policy !== sanitizeNestedUrls || isJson(value)) {
       return policy(value)
     }
     // A callback can turn JSON text into other text, where a query has no URL around it.
@@ -358,19 +368,19 @@ function sanitizeScrubbedValue(key: string, value: unknown): unknown {
   }
   if (Array.isArray(value)) {
     // Attribute arrays hold primitives, so anything deeper is dropped instead of traversed.
-    return value.map((item: unknown) => (Array.isArray(item) ? REDACTED : sanitizeScrubbedValue(key, item)))
+    return value.map((item: unknown) => (Array.isArray(item) ? REDACTED : sanitizeScrubbedValue(key, item, isStatus)))
   }
   return typeof value === 'object' && value !== null ? REDACTED : value
 }
 
-function reapplyUrlPolicy({ key, original, sanitized, target }: RestoredValue): void {
+function reapplyUrlPolicy({ key, original, path, sanitized, target }: RestoredValue): void {
   const value = target[key]
   if (value === original) {
     target[key] = sanitized
   } else if (isUrlAttribute(key) && typeof value !== 'string') {
     Reflect.deleteProperty(target, key)
   } else {
-    target[key] = sanitizeScrubbedValue(key, value)
+    target[key] = sanitizeScrubbedValue(key, value, path === STATUS_MESSAGE_PATH)
   }
 }
 
@@ -381,7 +391,7 @@ function reapplyUrlPolicy({ key, original, sanitized, target }: RestoredValue): 
 export function scrubOriginalValues(span: ReadableSpan, scrub: () => void): void {
   const restored = [
     ...restoreOriginals(span.attributes, ['attributes']),
-    ...restoreOriginals(span.status, ['otel_status_message'], true),
+    ...restoreOriginals(span.status, STATUS_MESSAGE_PATH, true),
     ...span.events.flatMap(({ attributes }, index) => restoreOriginals(attributes, ['otel_events', index, 'attributes'])),
     ...span.links.flatMap(({ attributes }, index) => restoreOriginals(attributes, ['links', index, 'attributes'])),
   ]

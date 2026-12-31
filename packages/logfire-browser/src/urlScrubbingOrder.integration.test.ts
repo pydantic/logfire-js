@@ -405,3 +405,17 @@ it('applies the URL policy to text that a scrubbing callback makes of incomplete
   const [request] = await finish()
   expect(request?.attributes).toMatchObject({ first: 'see https://example.test/a', second: '[REDACTED]' })
 })
+
+it('scrubs only the matching members of JSON text in a message attribute or a status', async () => {
+  start()
+  const text = JSON.stringify({ body: 'kept', 'http.url': 'https://example.test/?password=x' })
+  const span = trace.getTracer('instrumentation').startSpan('request')
+  span.setAttribute('message', text)
+  span.setStatus({ code: SpanStatusCode.ERROR, message: text })
+  span.end()
+
+  const [request] = await finish()
+  const scrubbed = JSON.stringify({ body: 'kept', 'http.url': "[Scrubbed due to 'password']" })
+  expect(request?.attributes['message']).toBe(scrubbed)
+  expect(request?.status.message).toBe(scrubbed)
+})

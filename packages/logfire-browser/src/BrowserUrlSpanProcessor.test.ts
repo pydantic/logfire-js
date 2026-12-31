@@ -47,6 +47,14 @@ describe('BrowserUrlSpanProcessor', () => {
     expect(span.attributes).toEqual({ 'http.url': expected })
   })
 
+  it('applies the policy to .url attributes whose names start like the message', () => {
+    const url = 'https://a.example/a?code=K7Q2'
+    const attributes = { 'logfire.msg.url': url, 'logfire.msg_template.url': url }
+    const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(attributes).toEqual({ 'logfire.msg.url': 'https://a.example/a', 'logfire.msg_template.url': 'https://a.example/a' })
+  })
+
   it('applies the policy to URL attributes inside serialized objects', () => {
     const request = { headers: [{ 'http.referrer': 'https://a.example/?q=1' }], link: 'https://a.example/?q=1', 'url.full': '/a?code=K7Q2' }
     const attributes = {
@@ -77,6 +85,7 @@ describe('BrowserUrlSpanProcessor', () => {
     ['a URL with credentials in a short form', 'to {url.full}', { 'url.full': 'https:user:password@a.example/a' }],
     ['a URL object', 'to {url.full}', { 'url.full': '"myapp://callback?code=K7Q2"' }],
     ['a field that names itself', 'to {url.full=}', { 'url.full': '/a?x=1' }],
+    ['a URL between literal braces', 'to {{{url.full}}}', { 'url.full': '/a?code=K7Q2' }],
     ['a query', 'to {id} with {url.query}', { id: 1, 'url.query': 'e' }],
     ['a list under a URL key', 'to {url.full}', { 'url.full': ['/a?code=K7Q2'] }],
     ['an object with a URL', 'sent {request}', { request: '{"url.full":"/a?code=K7Q2"}' }],
@@ -93,6 +102,7 @@ describe('BrowserUrlSpanProcessor', () => {
     ['a URL without a path', 'to {url.full}', { 'url.full': 'https://a.example' }],
     ['a URL that the policy writes in another form', 'to {url.full}', { 'url.full': 'https://A.example:443/a café' }],
     ['a path with an @', 'to {url.full}', { 'url.full': 'https://a.example/@scope/a b' }],
+    ['a field name between literal braces', 'to {{url.full}} {id}', { id: 1, 'url.full': '/a?x=1' }],
     ['a relative path', 'to {http.target}', { 'http.target': 'users/1' }],
     ['an object whose URL has no path', 'sent {request}', { request: '{ "url.full": "https://a.example" }' }],
     ['a URL object with nothing to remove', 'to {url.full}', { 'url.full': '"https://a.example/a"' }],
