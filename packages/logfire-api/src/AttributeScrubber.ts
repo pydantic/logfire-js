@@ -355,10 +355,10 @@ export class LogfireAttributeScrubber implements BaseScrubber {
     try {
       const replacement = this.callback?.({ path, patternMatch: match.patternMatch, value })
       return replacement === null ? undefined : replacement
-    } catch (error) {
+    } catch {
       // Attributes are scrubbed before the traced function runs, which must not depend on the callback.
       if (state?.callbackFailed !== true) {
-        diag.error('logfire: scrubbing callback failed', error)
+        diag.error('logfire: the scrubbing callback threw an error, which can quote the value and is not logged')
       }
       if (state !== undefined) {
         state.callbackFailed = true

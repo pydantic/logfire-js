@@ -310,9 +310,9 @@ export function scrubOrFail(path: JsonPath, value: unknown, notes: ScrubbedNote[
     const [scrubbed, valueNotes] = logfireApiConfig.scrubber.scrubValue(path, value)
     notes.push(...valueNotes)
     return scrubbed
-  } catch (error) {
-    // A throwing scrubbing callback must not end the span or export the value it was asked about.
-    diag.error('logfire: scrubbing failed before export', error)
+  } catch {
+    // A failing scrubber must not end the span or export the value it was asked about.
+    diag.error('logfire: scrubbing failed before export with an error, which can quote the value and is not logged')
     return SCRUBBING_FAILED_VALUE
   }
 }

@@ -1,3 +1,4 @@
+import { diag } from '@opentelemetry/api'
 import type { ReadableSpan, SpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { beforeEach, describe, expect, test, vi } from 'vite-plus/test'
@@ -322,6 +323,28 @@ describe('scrubSpanForExport', () => {
       scrubSpanForExport(span)
     }).not.toThrow()
     expect(span.attributes).toEqual({ 'app.password': '[Scrubbing failed]', 'http.method': 'GET' })
+  })
+
+  test('replaces a value when a custom scrubber throws, and does not log the error', () => {
+    const report = vi.spyOn(diag, 'error').mockImplementation(() => undefined)
+    const { scrubber } = logfireApiConfig
+    try {
+      logfireApiConfig.scrubber = {
+        SAFE_KEYS: [],
+        scrubValue: (_path, value) => {
+          throw new Error(JSON.stringify(value))
+        },
+      }
+      const span = fakeSpan({ attributes: { 'app.password': 'hunter2' } })
+      scrubSpanForExport(span)
+
+      expect(JSON.stringify(span.attributes)).not.toContain('hunter2')
+      expect(report).toHaveBeenCalled()
+      expect(report.mock.calls.every((call) => call.length === 1 && !call[0].includes('hunter2'))).toBe(true)
+    } finally {
+      logfireApiConfig.scrubber = scrubber
+      report.mockRestore()
+    }
   })
 
   test('returns a scrubbed copy that keeps the span methods and leaves the span unchanged', () => {

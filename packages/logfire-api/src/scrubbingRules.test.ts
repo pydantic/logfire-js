@@ -10,6 +10,7 @@ import { logfireFormatWithExtras } from './formatter'
 import { serializeAttributes } from './serializeAttributes'
 
 const scrub = (value: unknown, scrubber = new LogfireAttributeScrubber()) => scrubber.scrubValue(['attributes'], { value })[0].value
+const SCRUBBING_CALLBACK_FAILED = 'logfire: the scrubbing callback threw an error, which can quote the value and is not logged'
 const PASSWORD = "[Scrubbed due to 'password']"
 
 describe('a name and its value in separate members', () => {
@@ -469,15 +470,15 @@ test('replaces only the value whose callback throws', () => {
   expect(scrubber.scrubText(['password'], 'my password is abc')).toBe('[Scrubbed]')
 })
 
-test('reports a failing callback once per scrubbed record', () => {
+test('reports a failing callback once per scrubbed record, without its error', () => {
   const report = vi.spyOn(diag, 'error').mockImplementation(() => undefined)
   try {
-    const scrubber = new LogfireAttributeScrubber([], () => {
-      throw new Error('callback failed')
-    })
+    const scrubber = new LogfireAttributeScrubber([], ({ value }) => JSON.parse(String(value)) as unknown)
     const rows = Array.from({ length: 100 }, () => ({ password: 'abc' }))
     expect(JSON.stringify(scrubber.scrubValue([], { rows })[0])).not.toContain('abc')
-    expect(report).toHaveBeenCalledTimes(1)
+    scrubber.scrubText([], 'password is abc')
+    // The error quotes the value that the callback received.
+    expect(report.mock.calls).toEqual(Array.from({ length: 2 }, () => [SCRUBBING_CALLBACK_FAILED]))
   } finally {
     report.mockRestore()
   }
