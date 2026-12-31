@@ -1,3 +1,4 @@
+import { NoopScrubber } from 'logfire'
 import { diag } from '@opentelemetry/api'
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 
@@ -68,6 +69,31 @@ afterEach(() => {
 })
 
 describe('startBrowserSessionReplay', () => {
+  it.each([
+    {
+      name: 'legacy attribute-only scrubber',
+      scrubber: { SAFE_KEYS: [], scrubValue: NoopScrubber.scrubValue.bind(NoopScrubber) },
+      disabled: false,
+      expected: '[Scrubbed]',
+    },
+    { name: 'explicit opt-out', scrubber: NoopScrubber, disabled: true, expected: 'fixture' },
+  ])('forwards the replay text policy for $name', async ({ scrubber, disabled, expected }) => {
+    const startSessionReplay = vi.fn<BrowserSessionReplayModule['startSessionReplay']>(() => createReplayRuntime())
+    const replay = await startBrowserSessionReplay(
+      { load: () => ({ startSessionReplay }), replayUrl: '/logfire/replay' },
+      createManager(),
+      new BrowserSessionReplayState(),
+      { traceUrl: '/v1/traces', scrubber }
+    )
+    try {
+      const adapter = startSessionReplay.mock.calls[0]?.[0].scrubber
+      expect(adapter?.scrubText(['message'], 'fixture')).toBe(expected)
+      expect(adapter).toHaveProperty('textScrubbingDisabled', disabled)
+    } finally {
+      await replay?.stop()
+    }
+  })
+
   it('contains a failing recording-id getter without breaking span correlation', async () => {
     const failure = new Error('recording id unavailable')
     const onError = vi.fn<(error: unknown) => void>()

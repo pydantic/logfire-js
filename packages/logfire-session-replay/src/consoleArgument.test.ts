@@ -41,3 +41,13 @@ it('bounds recursion, permits repeated references and never returns partial JSON
   expect(stringifyArg(() => 42)).toBe('[Function]')
   expect(stringifyArg(Symbol('fixture'))).toBe('[Symbol]')
 })
+
+it('uses a stored console error stack and falls back to the message for stack getters', () => {
+  const error = new Error('fixture')
+  const read = vi.fn<() => string>(() => 'unexpected')
+  Object.defineProperty(error, 'stack', { get: read, configurable: true })
+  expect(stringifyArg(error)).toBe('fixture')
+  expect(read).not.toHaveBeenCalled()
+  Object.defineProperty(error, 'stack', { value: 'Error: fixture\n    at render (app.js:1:2)' })
+  expect(stringifyArg(error)).toBe('Error: fixture\n    at render (app.js:1:2)')
+})

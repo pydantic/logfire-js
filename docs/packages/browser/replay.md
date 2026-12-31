@@ -86,11 +86,18 @@ withholds ambiguous stacks for sensitive multiline messages. Relative URLs in
 error and console text resolve against the page origin to avoid adding private
 page paths. Malformed, deeply nested URLs can cause a whole line to be withheld.
 
+Update the browser and replay packages together. Older browser SDKs do
+not forward scrubbing settings, so updated replay uses its own defaults.
+Older replay packages do not apply the browser's scrubber. If the browser
+passes an older scrubber without `scrubText`, replay withholds the text.
+
 Replay captures up to ten console arguments. When scrubbing or URL redaction
 is active, a sensitive, truncated, or omitted argument masks the entire
 multi-argument call. A label and its value can appear in separate arguments.
 Replay reads plain data properties without invoking getters or serialization
-hooks. Objects that contain unsupported values or cycles, exceed 32 levels
+hooks. For an `Error` logged to the console, replay uses a stored stack
+string. If the browser exposes the stack through a getter, replay uses
+the stored message or `[Omitted]`. Objects that contain unsupported values or cycles, exceed 32 levels
 of nesting, or serialize to more than 1,024 UTF-16 code units appear as
 `[Omitted]`.
 
