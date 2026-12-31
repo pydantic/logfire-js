@@ -1,6 +1,7 @@
 import { IncomingMessage } from 'node:http'
 import { Socket } from 'node:net'
 
+import { diag } from '@opentelemetry/api'
 import { describe, expect, test, vi } from 'vite-plus/test'
 
 import { LogfireAttributeScrubber } from './AttributeScrubber'
@@ -9,6 +10,7 @@ import { logfireFormatWithExtras } from './formatter'
 import { serializeAttributes } from './serializeAttributes'
 
 const scrub = (value: unknown, scrubber = new LogfireAttributeScrubber()) => scrubber.scrubValue(['attributes'], { value })[0].value
+const SCRUBBING_CALLBACK_FAILED = 'logfire: the scrubbing callback threw an error, which can quote the value and is not logged'
 const PASSWORD = "[Scrubbed due to 'password']"
 
 describe('a name and its value in separate members', () => {
@@ -451,4 +453,33 @@ describe('limits', () => {
     expect(typeof result).toBe('string')
     expect((result as string).length).toBeLessThan(100_000_000)
   })
+})
+
+test('replaces only the value whose callback throws', () => {
+  const scrubber = new LogfireAttributeScrubber([], ({ path }) => {
+    if (path[0] === 'password') {
+      throw new Error('callback failed')
+    }
+    return undefined
+  })
+  expect(scrubber.scrubValue([], { id: 'a', password: 'abc', secret: 'abc' })[0]).toEqual({
+    id: 'a',
+    password: '[Scrubbing failed]',
+    secret: "[Scrubbed due to 'secret']",
+  })
+  expect(scrubber.scrubText(['password'], 'my password is abc')).toBe('[Scrubbed]')
+})
+
+test('reports a failing callback once per scrubbed record, without its error', () => {
+  const report = vi.spyOn(diag, 'error').mockImplementation(() => undefined)
+  try {
+    const scrubber = new LogfireAttributeScrubber([], ({ value }) => JSON.parse(String(value)) as unknown)
+    const rows = Array.from({ length: 100 }, () => ({ password: 'abc' }))
+    expect(JSON.stringify(scrubber.scrubValue([], { rows })[0])).not.toContain('abc')
+    scrubber.scrubText([], 'password is abc')
+    // The error quotes the value that the callback received.
+    expect(report.mock.calls).toEqual(Array.from({ length: 2 }, () => [SCRUBBING_CALLBACK_FAILED]))
+  } finally {
+    report.mockRestore()
+  }
 })
