@@ -662,3 +662,28 @@ it.each([true, false])('uses text masking for button labels in snapshots and typ
     expect(body.includes('Update' + type)).toBe(!maskAllText)
   }
 })
+
+it('removes query tails after quoted path keys, lists and numeric substitutions', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  try {
+    const { events, body } = await recordUpload(
+      (replay) => {
+        replay.captureError("GET '/items('123')?code=fixture'")
+        replay.captureError("GET 'https://a.com/x?filters=a','b','c'&code=fixture'")
+        console.warn('GET /items?code=%d0', 12345)
+        console.warn('GET /items?code=%fa', 12345)
+        console.warn('GET /items?code=%cd')
+      },
+      { captureConsole: true }
+    )
+    expect(body).not.toContain('fixture')
+    expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual([
+      { tag: CustomTag.Error, payload: { message: "GET 'http://localhost:3000/items('123')'" } },
+      { tag: CustomTag.Error, payload: { message: "GET 'https://a.com/x'" } },
+      ...Array.from({ length: 2 }, () => ({ tag: CustomTag.Console, payload: { level: 'warn', args: ['[Scrubbed]', '[Scrubbed]'] } })),
+      { tag: CustomTag.Console, payload: { level: 'warn', args: ['GET http://localhost:3000/items'] } },
+    ])
+  } finally {
+    warn.mockRestore()
+  }
+})

@@ -203,3 +203,13 @@ describe('BrowserUrlSpanProcessor', () => {
     expect(span.attributes).toEqual({ 'url.full': '[REDACTED]' })
   })
 })
+
+it('removes queries following quoted path keys and list items', () => {
+  const span = {
+    attributes: { 'exception.message': "GET '/items('123')?code=fixture' and 'https://a.com/x?filters=a','b','c'&code=fixture'" },
+    events: [],
+    links: [],
+  } as unknown as ReadableSpan
+  new BrowserUrlSpanProcessor().onEnd(span)
+  expect(span.attributes['exception.message']).toBe("GET '/items('123')' and 'https://a.com/x'")
+})

@@ -111,3 +111,33 @@ it('preserves syntax and prose', () => {
     })
   )
 })
+
+it('retains the query boundary across any number of quoted values and parenthesized keys', () => {
+  fc.assert(
+    fc.property(
+      fc.array(fc.constantFrom('a', '1', 'b', 'x y', "O'Reilly"), { minLength: 1, maxLength: 20 }),
+      fc.constantFrom(',', ', '),
+      (values, separator) => {
+        const tail = "a'," + values.map((word) => "'" + word + "'").join(separator) + '&code=fixture'
+        for (const url of [
+          "/items('123')?code=fixture",
+          "/items(ID='123')?code=fixture",
+          "/items(category='foo',id='123')?code=fixture",
+          "/items('O''Reilly')?code=fixture",
+          '/items?filters=' + tail,
+        ]) {
+          const input = "GET '" + url + "'"
+          expect(
+            replaceUrlsInText(
+              input,
+              () => '/items',
+              false,
+              (candidate) => candidate === url
+            )
+          ).toBe("GET '/items'")
+        }
+      }
+    ),
+    { numRuns: 500 }
+  )
+})

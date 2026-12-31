@@ -33,7 +33,7 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
     }
     return typeof result === 'string' ? result : SCRUBBED
   }
-  const clean = (key: string, text: string): string => {
+  const clean = (key: string, text: string, format = false): string => {
     try {
       if (disabled) {
         return text
@@ -44,7 +44,9 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
         const redacted = redactUrlsInText(value, patterns, baseUrl, {
           stackTrace,
           onRedact(url) {
-            if (key === 'console.args' && /[=?:#]$|%(?![\da-fA-F]{2})[scdifOo]/u.test(url)) {
+            // In a format argument %d0 is a substitution followed by a
+            // literal zero. Inspect the URL before its query disappears.
+            if (key === 'console.args' && (/[=?:#]$/u.test(url) || (format && /%[scdifOo]/u.test(url)))) {
               context.incomplete = true
             }
           },
@@ -118,7 +120,7 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
       return event
     }
     const original: unknown[] = fields['args']
-    const args = original.map((arg) => {
+    const args = original.map((arg, index) => {
       if (typeof arg !== 'string') {
         call.sensitive = true
         return SCRUBBED
@@ -126,7 +128,7 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
       if (arg.length > MAX_ARG_LENGTH || arg === OMITTED) {
         call.sensitive = true
       }
-      return clean('console.args', arg)
+      return clean('console.args', arg, index === 0 && original.length > 1)
     })
     // Inspect the rendered context without recording it or coercing application objects again.
     if (!call.sensitive && args.length > 1 && original.every((arg): arg is string => typeof arg === 'string')) {

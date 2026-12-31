@@ -7,6 +7,51 @@ const LOCATION_SUFFIX_PATTERN = /:\d+:\d+\)?$/u
 // Firefox and Safari put @ immediately before the frame URL. V8 starts the line with at.
 const V8_FRAME_LINE_PATTERN = /^\s*at\s/u
 
+// Doubled quotes in entity keys and apostrophes inside words are data.
+function quotedEnd(line: string, open: number, wrapper: string): number {
+  for (let i = open + 1; i < line.length; i++) {
+    if (line[i] === '\\') {
+      i++
+    } else if (line[i] === wrapper) {
+      if (line[i + 1] === wrapper) {
+        i++
+      } else if (wrapper !== "'" || !/\w/u.test(line.charAt(i - 1)) || !/\w/u.test(line.charAt(i + 1))) {
+        return i
+      }
+    }
+  }
+  return -1
+}
+
+// A sequence such as a','b','c' is part of the current query only when
+// the list continues into another parameter, rather than a separate argument.
+function listContinuation(line: string, start: number, wrapper: string): number | undefined {
+  let cursor = start
+  while (line[cursor] === ',') {
+    cursor++
+    while (/\s/u.test(line.charAt(cursor))) {
+      cursor++
+    }
+    if (line[cursor] !== wrapper) {
+      return undefined
+    }
+    const close = quotedEnd(line, cursor, wrapper)
+    if (close === -1) {
+      return undefined
+    }
+    // A separate query starts another URL. Stop here so an array of
+    // adjacent URLs does not rescan all remaining elements for every item.
+    if (/[?#]/u.test(line.slice(cursor + 1, close))) {
+      return undefined
+    }
+    cursor = close + 1
+    if (/[&#]/u.test(line.charAt(cursor))) {
+      return close
+    }
+  }
+  return undefined
+}
+
 // Keep quoted parameters and lists together, even across spaces. Only a delimiter
 // that opened outside the URL can close it. Unbalanced values consume the rest of the line.
 function queryEnd(line: string, start: number, position: number): number {
@@ -33,18 +78,12 @@ function queryEnd(line: string, start: number, position: number): number {
       const next = line.charAt(i + 1)
       // A quoted list may continue outside an apparent closing quote.
       if (next === ',') {
-        let item = i + 2
-        while (/\s/u.test(line.charAt(item))) {
-          item++
+        const continuation = listContinuation(line, i + 1, char)
+        if (continuation !== undefined) {
+          i = continuation
+          continue
         }
-        if (line[item] === wrapper) {
-          const close = line.indexOf(wrapper, item + 1)
-          if (close >= 0 && /[&#]/u.test(line.charAt(close + 1))) {
-            i = close
-            continue
-          }
-        }
-        if (item !== i + 2 || !/\w/u.test(line.charAt(item)) || wrapper !== "'") {
+        if (!/\w/u.test(line.charAt(i + 2)) || wrapper !== "'") {
           return i
         }
       } else if (next === '' || /[\s)}\]>:;]/u.test(next) || (/[.!?]/u.test(next) && !/\w/u.test(line.charAt(i + 2)))) {
@@ -104,8 +143,19 @@ function recognize(line: string, start: number, cursor: number, frame: boolean):
       if (/[\s"<>\x60?#]/u.test(char)) {
         break
       }
-      if (char === "'" && line[start - 1] === "'" && !/\w/u.test(line.charAt(end + 1))) {
-        break
+      if (char === "'" && line[start - 1] === "'") {
+        // Parenthesized entity keys can contain paired apostrophes, including
+        // a closing quote immediately before the key's closing parenthesis.
+        if (line[end - 1] === '(' || line[end - 1] === '=') {
+          const close = quotedEnd(line, end, char)
+          if (close !== -1 && (line[close + 1] === ')' || line[close + 1] === ',')) {
+            end = close + 1
+            continue
+          }
+        }
+        if (!/\w/u.test(line.charAt(end + 1))) {
+          break
+        }
       }
       if ((char === ',' || char === '=' || char === '(') && line[end + 1] === '/') {
         break

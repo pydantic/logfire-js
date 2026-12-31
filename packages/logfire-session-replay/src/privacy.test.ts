@@ -382,3 +382,15 @@ it.each([
 ])('withholds the entire list in %s', (text) => {
   expect(redactUrlsInText(text, [/.+/u], baseUrl)).not.toContain('fixture')
 })
+
+it('separates adjacent URL arguments from parenthesized path keys', () => {
+  const text = "fetch('https://public.test/a(','//user:fixture@private.dev/path')"
+  expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe("fetch('https://public.test/a(','https://private.dev/path')")
+})
+
+it('processes long lists of independent quoted URLs within the scan budget', () => {
+  const text = Array<string>(10000).fill("'/items?q=1'").join(',')
+  const start = performance.now()
+  expect(redactUrlsInText(text, [/.+/u], baseUrl)).toBe(Array<string>(10000).fill("'https://app.example.test/items'").join(','))
+  expect(performance.now() - start).toBeLessThan(1000)
+})
