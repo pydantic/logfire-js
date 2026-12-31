@@ -10,6 +10,12 @@ export function isProxyable(item: unknown): boolean {
   return (item !== null && typeof item === 'object') || typeof item === 'function'
 }
 
+// Wrapping these would make string conversion of the object asynchronous. workerd also compares them
+// with the built-in functions to tell them apart from the RPC methods of a class.
+function isObjectPrototypeMethod(value: unknown, prop: string | symbol): boolean {
+  return typeof value === 'function' && prop in Object.prototype && value === Reflect.get(Object.prototype, prop)
+}
+
 export function wrap<T extends object>(item: T, handler: ProxyHandler<T>, autoPassthrough: boolean = true): T {
   if (isWrapped(item) || !isProxyable(item)) {
     return item
@@ -18,7 +24,14 @@ export function wrap<T extends object>(item: T, handler: ProxyHandler<T>, autoPa
   proxyHandler.get = (target, prop, receiver) => {
     if (prop === unwrapSymbol) {
       return item
-    } else if (handler.get !== undefined) {
+    }
+    if (prop in Object.prototype) {
+      const value: unknown = Reflect.get(target, prop)
+      if (isObjectPrototypeMethod(value, prop)) {
+        return value
+      }
+    }
+    if (handler.get !== undefined) {
       return handler.get(target, prop, receiver)
     } else if (prop === 'bind') {
       return () => receiver

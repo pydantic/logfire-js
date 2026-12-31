@@ -7,6 +7,9 @@ import type { Action, State } from './vendor/ts-checked-fsm/StateMachine.js'
 import { stateMachine } from './vendor/ts-checked-fsm/StateMachine.js'
 
 import { getConfig } from './config.js'
+import type { ExportQueue } from './exportqueue.js'
+import { exportQueueFor } from './exportqueue.js'
+import { postProcess } from './pathname.js'
 import type { TailSampleFn } from './sampling.js'
 import type { PostProcessorFn } from './types.js'
 
@@ -30,6 +33,7 @@ type StartExportArguments = {
   exporter: SpanExporter
   tailSampler: TailSampleFn
   postProcessor: PostProcessorFn
+  queue: ExportQueue
 }
 
 type StartSpanAction = Action<'startSpan', { span: Span }>
@@ -70,14 +74,11 @@ function endSpan(currentState: InProgressTraceState, { span }: EndSpanAction): I
 }
 
 function startExport(currentState: TraceCompleteState, { args }: StartExportAction): ExportingState | DoneState {
-  const { exporter, tailSampler, postProcessor } = args
+  const { exporter, tailSampler, postProcessor, queue } = args
   const { traceId, localRootSpan, completedSpans: spans } = currentState
   const shouldExport = tailSampler({ traceId, localRootSpan, spans })
   if (shouldExport) {
-    const exportSpans = postProcessor(spans)
-    const promise = new Promise<ExportResult>((resolve) => {
-      exporter.export(exportSpans, resolve)
-    })
+    const promise = queue.add(exporter, spans.length, () => postProcess(spans, postProcessor))
     return { stateName: 'exporting', promise }
   } else {
     return { stateName: 'done' }
@@ -117,7 +118,7 @@ export class BatchTraceSpanProcessor implements SpanProcessor {
   private readonly localRootSpanLookup = new Map<string, string>()
   private readonly inprogressExports = new Map<string, Promise<ExportResult>>()
   // Recorded when a trace starts, so a trace that ends while another request's config is
-  // active still uses its own tail sampler and post-processor.
+  // active still uses its own tail sampler, post-processor and export queue.
   private readonly traceExportSettings = new Map<string, Omit<StartExportArguments, 'exporter'>>()
   private readonly exporter: SpanExporter
 
@@ -176,6 +177,7 @@ export class BatchTraceSpanProcessor implements SpanProcessor {
       if (config) {
         this.traceExportSettings.set(localRootSpanId, {
           postProcessor: config.postProcessor,
+          queue: exportQueueFor(config),
           tailSampler: config.sampling.tailSampler,
         })
       }

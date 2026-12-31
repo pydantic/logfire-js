@@ -3,6 +3,7 @@ import { SpanKind, SpanStatusCode, trace } from '@opentelemetry/api'
 import { ATTR_DB_OPERATION_NAME, ATTR_DB_QUERY_TEXT, ATTR_DB_SYSTEM_NAME } from '@opentelemetry/semantic-conventions'
 import { wrap } from '../wrap.js'
 import type { Overloads } from './common.js'
+import { collectAttributes } from './common.js'
 
 type ExtraAttributeFn = (argArray: any[], result: any) => Attributes
 
@@ -10,7 +11,11 @@ const dbSystem = 'Cloudflare DO'
 
 type DurableObjectCommonOptions = Pick<DurableObjectPutOptions, 'allowConcurrency' | 'allowUnconfirmed' | 'noCache'>
 function isDurableObjectCommonOptions(options: any): options is DurableObjectCommonOptions {
-  return typeof options === 'object' && ('allowConcurrency' in options || 'allowUnconfirmed' in options || 'noCache' in options)
+  return (
+    typeof options === 'object' &&
+    options !== null &&
+    ('allowConcurrency' in options || 'allowUnconfirmed' in options || 'noCache' in options)
+  )
 }
 
 /** Applies attributes for common Durable Objects options:
@@ -111,8 +116,9 @@ const StorageAttributes: Record<string | symbol, ExtraAttributeFn> = {
   put(argArray) {
     const args = argArray as Parameters<Overloads<DurableObjectStorage['put']>>
     const attrs: Attributes = {}
-    if (typeof args[0] === 'string') {
-      attrs['db.cf.do.key'] = args[0]
+    // The runtime converts any other key, such as null or an array, to a string.
+    if (typeof args[0] !== 'object' || args[0] === null || Array.isArray(args[0])) {
+      attrs['db.cf.do.key'] = String(args[0])
       if (args[2]) {
         applyOptionsAttributes(attrs, args[2])
       }
@@ -165,7 +171,7 @@ function instrumentStorageFn(fn: Function, operation: string) {
       const attributes = {
         [ATTR_DB_SYSTEM_NAME]: dbSystem,
         [ATTR_DB_OPERATION_NAME]: operation,
-        [ATTR_DB_QUERY_TEXT]: `${operation} ${argArray[0]}`,
+        ...collectAttributes(() => ({ [ATTR_DB_QUERY_TEXT]: `${operation} ${argArray[0]}` })),
       }
       const options: SpanOptions = {
         kind: SpanKind.CLIENT,
@@ -177,7 +183,7 @@ function instrumentStorageFn(fn: Function, operation: string) {
       return tracer.startActiveSpan(`Durable Object Storage ${operation}`, options, (span) => {
         const onResult = (result: unknown) => {
           const extraAttrsFn = StorageAttributes[operation]
-          const extraAttrs = extraAttrsFn ? extraAttrsFn(argArray, result) : {}
+          const extraAttrs = extraAttrsFn ? collectAttributes(() => extraAttrsFn(argArray, result)) : {}
           span.setAttributes(extraAttrs)
           span.setAttribute('db.cf.do.has_result', !!result)
           span.end()

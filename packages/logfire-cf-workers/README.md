@@ -96,8 +96,9 @@ Both entrypoints use this repository's Cloudflare Worker OpenTelemetry
 instrumentation internally. The instrumentation proxies the Worker execution
 context, tracks promises passed to `ctx.waitUntil()` inside the user handler,
 then schedules span export on the original context with `ctx.waitUntil()`.
-Export waits for a scheduler tick and the tracked promises before force-flushing
-the configured span processors.
+Each trace is sent when it completes. In a Worker handler, the scheduled export
+waits for a scheduler tick, then for the tracked promises and the spans that are
+still being sent, and flushes any other span processors you configured.
 
 Because export is tied to each Worker event, there is no long-lived Logfire
 runtime to shut down after deployment. Use `ctx.waitUntil()` for any asynchronous
