@@ -141,3 +141,19 @@ it('retains the query boundary across any number of quoted values and parenthesi
     { numRuns: 500 }
   )
 })
+
+it('keeps apostrophes in URL credentials inside the candidate passed to the policy', () => {
+  fc.assert(
+    fc.property(
+      fc.constantFrom('https://', 'http://', '//'),
+      fc.array(fc.constantFrom("'", '!', ':', ',', '=', 'a', '-'), { maxLength: 20 }),
+      (prefix, suffix) => {
+        const url = prefix + "alice:fixture'" + suffix.join('') + '@api.example.test/x'
+        expect(replaceUrlsInText("GET '" + url + "' failed", (candidate) => (candidate === url ? '[removed]' : candidate), false)).toBe(
+          "GET '[removed]' failed"
+        )
+      }
+    ),
+    { numRuns: 300 }
+  )
+})

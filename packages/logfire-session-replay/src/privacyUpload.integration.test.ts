@@ -724,3 +724,16 @@ it('preserves select changes when input masking is disabled', async () => {
   expect(body).toContain('"value":"initialChoice"')
   expect(events.map((event) => event.data)).toContainEqual(expect.objectContaining({ source: IncrementalSource.Input, text: 'nextChoice' }))
 })
+
+it('removes credentials with apostrophes from automatic errors and their stacks', async () => {
+  const { body, events } = await recordUpload(() => {
+    const error = new Error("GET 'https://alice:fixture'@api.example.test/x' failed")
+    error.stack = `Error: ${error.message}\n    at load (/app.js:3:4)`
+    window.dispatchEvent(new ErrorEvent('error', { error, message: error.message }))
+  })
+  expect(body).not.toContain('fixture')
+  const message = "GET 'https://api.example.test/x' failed"
+  expect(events.filter((event) => event.type === EventType.Custom).map((event) => event.data)).toEqual([
+    { tag: CustomTag.Error, payload: { message, stack: `Error: ${message}\n    at load (/app.js:3:4)` } },
+  ])
+})

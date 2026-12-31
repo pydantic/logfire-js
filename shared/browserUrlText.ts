@@ -138,12 +138,26 @@ function recognize(line: string, start: number, cursor: number, frame: boolean):
   const data = line.slice(start, start + 5).toLowerCase() === 'data:'
   let end = data ? line.length : cursor
   if (!data) {
+    let authority = line.slice(cursor - 2, cursor) === '//'
     while (end < line.length) {
       const char = line.charAt(end)
+      if (char === '/') {
+        authority = line[end - 1] === '/'
+      }
       if (/[\s"<>\x60?#]/u.test(char)) {
         break
       }
       if (char === "'" && line[start - 1] === "'") {
+        // A single quote is valid in URL userinfo. Splitting before @ would
+        // pass an incomplete authority to the redactor and expose credentials.
+        if (authority) {
+          authority = false
+          const userinfo = /^[^\s"/<>\x60?#]*@/u.exec(line.slice(end))
+          if (userinfo !== null) {
+            end += userinfo[0].length
+            continue
+          }
+        }
         // Parenthesized entity keys can contain paired apostrophes, including
         // a closing quote immediately before the key's closing parenthesis.
         if (line[end - 1] === '(' || line[end - 1] === '=') {
