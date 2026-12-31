@@ -147,8 +147,11 @@ export class CodeModeAgent<
         const prepared = await prepareCall(args)
         // Code mode reads this object at each nested call, and none runs before prepareCall returns.
         Object.assign(telemetry, this.#telemetry(prepared))
-        // A prepareCall that returns its own tools must not drop or replace this call's run_code.
-        return prepared.tools === undefined ? prepared : { ...prepared, tools: { ...prepared.tools, ...code.tools } }
+        // A prepareCall can limit the tools of one call, so run_code stays out when it is not returned. A returned one can
+        // be the inert one that `agent.tools` lists.
+        return prepared.tools !== undefined && Object.hasOwn(prepared.tools, RUN_CODE_TOOL_NAME)
+          ? { ...prepared, tools: { ...prepared.tools, ...code.tools } }
+          : prepared
       }
     }
     return new ToolLoopAgent(settings)
@@ -168,6 +171,7 @@ export class CodeModeAgent<
  * state lasts for one call. A run that pauses for a tool approval resumes in a new call, with a fresh session.
  * For per-call tool context, such as the current user, return `toolsContext: { run_code: { toolName: context } }`
  * from the agent's `prepareCall`.
+ * A `prepareCall` that returns `tools` without `run_code` turns code mode off for that call.
  * Nested calls follow the agent's `telemetry` setting, also one from `prepareCall`, unless `codeModeOptions.telemetry`
  * sets the same key.
  * Without `codeModeOptions.sandboxes`, the agent creates one `agentSandboxes()` pool on first use and shares it

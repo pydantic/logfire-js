@@ -192,21 +192,46 @@ describe('withCodeMode', () => {
     })
   })
 
-  test('adds run_code to tools a prepareCall returns', async () => {
-    const sandboxes = new TrackingSandboxes()
+  test.each(['the tools it was given', 'the tools of the agent'])('runs code when prepareCall returns run_code from %s', async (source) => {
+    const listed: { tools?: unknown } = {}
     const agent = withCodeMode(
       {
         model: oneSnippetModel('40 + 2'),
         stopWhen: stepCountIs(3),
         tools: { note },
-        prepareCall: (args) => ({ ...args, tools: { note } }),
+        prepareCall: (args) => {
+          const given = args.tools as NonNullable<typeof args.tools>
+          return { ...args, tools: source === 'the tools of the agent' ? (listed.tools as typeof given) : { ...given, note } }
+        },
       },
-      { tools: {}, sandboxes }
+      { tools: {}, sandboxes: new TrackingSandboxes() }
     )
+    listed.tools = agent.tools
 
     const { text } = await agent.generate({ prompt: 'go' })
 
     expect(parsed(text)).toEqual({ type: 'json', value: 42 })
+  })
+
+  test.each([{ note }, {}])('has no run_code in a call whose prepareCall leaves it out', async (allowed) => {
+    const sandboxes = new TrackingSandboxes()
+    const execute = vi.fn<() => { sum: number }>(() => ({ sum: 3 }))
+    const model = oneSnippetModel('await add(a=1, b=2)')
+    const agent = withCodeMode(
+      {
+        model,
+        stopWhen: stepCountIs(3),
+        tools: { note },
+        prepareCall: (args) => ({ ...args, tools: allowed as unknown as NonNullable<typeof args.tools> }),
+      },
+      { tools: { add: { ...add, execute } }, sandboxes }
+    )
+
+    await agent.generate({ prompt: 'go' })
+
+    expect(model.doGenerateCalls[0]?.tools?.map(({ name }) => name) ?? []).toEqual(Object.keys(allowed))
+    expect(execute).not.toHaveBeenCalled()
+    expect(sandboxes.checkouts).toBe(0)
   })
 
   test('lists run_code in agent.tools, so restored history goes through its model output hook', async () => {

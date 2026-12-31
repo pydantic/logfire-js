@@ -225,6 +225,9 @@ history reach the model the same way as with `codeMode()`. Without `sandboxes`, 
 `agentSandboxes()` pool on first use and shares it across calls; close it with `await agent.close()` when your
 application shuts down.
 
+`prepareCall` can limit the tools of one call. If it returns `tools` without `run_code`, that call has no code mode, so
+spread the tools it receives to keep it: `tools: { ...settings.tools, extra }`.
+
 Calls that sandbox code makes follow the agent's `telemetry` setting, also one that `prepareCall` returns. Set
 `telemetry` in the `codeMode()` options to override it.
 
