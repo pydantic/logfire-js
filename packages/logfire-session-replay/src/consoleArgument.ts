@@ -73,7 +73,7 @@ function encodeObject(root: object): string {
   return encode(root) ? output : OMITTED
 }
 
-// Text keeps its full length here. It is limited after scrubbing, which needs whole words.
+// Text keeps its full length here. It is limited after scrubbing, which needs complete lines.
 export function stringifyArg(value: unknown): string {
   try {
     if (typeof value === 'string') {

@@ -292,7 +292,8 @@ input labels follow `maskAllText`, which also defaults to true.
 
 Custom elements such as `<text-field>` follow the same setting: replay masks
 their `value` and `current-value` attributes. This also applies to components
-that use `value` for something else, such as a progress bar.
+that use `value` for something else, such as a progress bar. A custom element
+with `type` set to `button`, `submit`, or `reset` follows `maskAllText`.
 
 Input masking hides checked states and direct interactions with radio
 buttons, checkboxes, select controls, their labels, ARIA options, switches,
@@ -356,8 +357,9 @@ messages together between stack frames. A message repeated in the stack
 uses the same sanitized text. Replay keeps recognized frame-only stacks and
 withholds ambiguous stacks for sensitive multiline messages. Relative URLs in
 error and console text resolve against the page origin to avoid adding private
-page paths. Replay applies its length limits after this step and leaves out a
-word of more than 65,536 characters at the limit. Very long lines that pack many URLs
+page paths. Replay applies its length limits after this step. It reads up to
+65,536 characters past a limit to complete the line, so a match later in a long
+line also counts. Very long lines that pack many URLs
 together without spaces can be withheld as a whole.
 
 Update the browser and replay packages together. Older browser SDKs do

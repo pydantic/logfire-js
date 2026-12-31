@@ -814,7 +814,6 @@ it.each([2, 8, 9, 30, 49, 51, 60])('reads the whole URL when a length limit fall
     [stack, 8192],
     [argument, 1024],
   ] as const) {
-    expect(text).toMatch(/\.\.\.\(\+\d+ chars\)$/u)
     expect(text?.replace(/\.\.\.\(\+\d+ chars\)$/u, '').length).toBeLessThanOrEqual(limit)
   }
 })
@@ -843,4 +842,41 @@ it('does not split a character at the console length limit', async () => {
   expect(events.find((event) => event.type === EventType.Custom)?.data).toMatchObject({
     payload: { args: ['x'.repeat(1023) + '...(+52 chars)'] },
   })
+})
+
+it.each<[string, Partial<SessionReplayConfig>]>([
+  ['https://user:fixture@h.test/s?filter={"id":7}&token=abc', { redactUrlPatterns: [/token=/u], scrubber: NoopScrubber }],
+  ['https://user:fixture@h.test/s?name="fixture Doe"&token=abc', { redactUrlPatterns: [/token=/u], scrubber: NoopScrubber }],
+  ['fixture 1111 2222', { redactUrlPatterns: [], scrubber: new LogfireAttributeScrubber(['fixture \\d{4} \\d{4}']) }],
+])('gives custom patterns the complete line when a length limit falls inside %s', async (value, options) => {
+  const room = value.startsWith('https') ? 34 : 13
+  const { body } = await recordUpload(
+    (replay) => {
+      const error = new Error('x'.repeat(1024 - room) + ' ' + value)
+      error.stack = 'Error: other\n' + 'x'.repeat(8192 - 13 - room) + ' ' + value + '\n    at run (/app.js:1:2)'
+      replay.captureError(error)
+      console.warn('x'.repeat(1024 - room) + ' ' + value)
+    },
+    { ...options, captureConsole: true }
+  )
+  expect(body).not.toContain('fixture')
+})
+
+it('masks custom elements whose names rrweb does not keep', async () => {
+  document.body.innerHTML = '<text-field.v2 value="sampleA"></text-field.v2><div value="kept"></div>'
+  const { body } = await recordUpload(() => {
+    document.body.insertAdjacentHTML('beforeend', '<text-féld value="sampleB"></text-féld>')
+  })
+  expect(body).not.toContain('sample')
+  expect(body).toContain('"value":"kept"')
+})
+
+it('limits a stack whose prefix grows when its URL is encoded', async () => {
+  const { events } = await recordUpload((replay) => {
+    const error = new Error('boom')
+    error.stack = '/' + '\u6f22'.repeat(990) + '?a=b boom\n    at run (/app.js:1:2)'
+    replay.captureError(error)
+  })
+  const data = events.find((event) => event.type === EventType.Custom)?.data as { payload: { stack: string } }
+  expect(data.payload.stack.replace(/\.\.\.\(\+\d+ chars\)$/u, '').length).toBeLessThanOrEqual(8192)
 })

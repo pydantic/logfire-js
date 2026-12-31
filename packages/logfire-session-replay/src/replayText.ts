@@ -6,8 +6,8 @@ import type { RrwebEvent, SessionReplayConfig } from './types'
 
 const MAX_ERROR_MESSAGE_LENGTH = 1024
 const MAX_ERROR_STACK_LENGTH = 8192
-// A longer word at a length limit, such as inline data, is left out instead of cleaned.
-const MAX_WORD_LENGTH = 65_536
+// How far to read past a length limit to complete the line. This bounds the work on oversized text.
+const MAX_EXTRA_LENGTH = 65_536
 const SCRUBBED = '[Scrubbed]'
 
 interface TextOptions {
@@ -100,7 +100,7 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
         (end === stack.length || stack[end] === '\n' || stack.slice(end, end + 2) === '\r\n')
       ) {
         const prefix = call.sensitive ? '' : cleanStack(stack.slice(0, start))
-        const header = prefix + String(sanitized['message'])
+        const [header] = cutText(prefix + String(sanitized['message']), MAX_ERROR_STACK_LENGTH)
         sanitized['stack'] = header + boundText(stack.slice(end), Math.max(0, MAX_ERROR_STACK_LENGTH - header.length), cleanStack)
       } else {
         sanitized['stack'] = boundText(stack, MAX_ERROR_STACK_LENGTH, (text) => {
@@ -239,26 +239,26 @@ function cleanJson(
   return output
 }
 
-// Limit the work on oversized text, but clean whole words. Half a URL can end inside its
-// credentials, where the host is not known yet. The marker is added last, so it never joins a URL.
+// Clean complete lines before limiting them. A URL or a sensitive label can extend past the
+// limit, and half of it may not match. The marker is added last, so it never joins a URL.
 function boundText(text: string, maxLength: number, clean: (text: string) => string): string {
-  const end = text.length <= maxLength ? text.length : wordEnd(text, maxLength)
+  const end = text.length <= maxLength ? text.length : readEnd(text, maxLength)
   const [kept, dropped] = cutText(clean(text.slice(0, end)), maxLength)
   return `${kept}${truncationSuffix(text.length - end + dropped)}`
 }
 
-function wordEnd(text: string, position: number): number {
-  const boundary = /[\s"<>\x60]/u
-  const limit = position + MAX_WORD_LENGTH
-  let end = position
-  while (end < text.length && end < limit && !boundary.test(text.charAt(end))) {
-    end++
+function readEnd(text: string, maxLength: number): number {
+  const limit = maxLength + MAX_EXTRA_LENGTH
+  const newline = text.slice(maxLength, limit).indexOf('\n')
+  if (newline !== -1) {
+    return maxLength + newline
   }
-  if (end < limit) {
-    return end
+  if (text.length <= limit) {
+    return text.length
   }
-  end = position
-  while (end > 0 && !boundary.test(text.charAt(end - 1))) {
+  // Leave out the word at the end, which can be half a URL.
+  let end = limit
+  while (end > 0 && !/[\s"<>\x60]/u.test(text.charAt(end - 1))) {
     end--
   }
   return end

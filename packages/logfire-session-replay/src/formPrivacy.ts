@@ -40,7 +40,9 @@ export function maskFormValue(element: FormElement, maskInputs: boolean, maskTex
     return maskText
   }
   // Component libraries copy what the user types to the host element.
-  return maskInputs && (tagName === 'input' || isField || tagName.includes('-'))
+  // rrweb records names with a dot or a non-ASCII letter as div.
+  const name = tagName === 'div' ? (element.findNode()?.localName ?? tagName) : tagName
+  return maskInputs && (tagName === 'input' || isField || name.includes('-'))
 }
 
 export function omitChoiceState(name: string, value: unknown, element: FormElement, parents?: WeakMap<Element, boolean>): boolean {
