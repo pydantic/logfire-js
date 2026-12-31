@@ -164,27 +164,42 @@ With `streamText`, the function returns before the stream is read, so a block-sc
 early. Call `code.closeWhenDone(result)` instead, which closes once the stream finishes, fails or is aborted. A session
 also ends after `idleTimeout` milliseconds without a call (default 300,000, five minutes).
 
-Calling a tool from the sandbox skips the AI SDK's own approval and context handling, so `codeMode()` takes them as
-options:
+Calling a tool from the sandbox skips the AI SDK's own call handling. These parts of it do not apply to calls that
+sandbox code makes:
 
-- `context`: each tool's context, keyed by tool name, as `toolsContext`.
+- `experimental_refineToolInput`, tool-call repair, per-tool timeouts, and hooks such as `onToolExecutionStart`. Put a
+  check that must run for every call in the tool's `execute` or in `approval`.
+- The AI SDK's telemetry settings. Set `codeMode()`'s own `telemetry` option too.
+
+`codeMode()` takes approval, context and telemetry as options:
+
+- `context`: each tool's context, keyed by tool name, as `toolsContext`. An invalid one fails the call, and the details
+  go to the trace only.
 - `approval`: the same shape as `toolApproval`, without the `'user-approval'` status, because nothing in the sandbox
   can wait for a person. An async function can ask one itself and return `'approved'` or `'denied'`, within
-  `limits.timeout`. Tools with `needsApproval` are rejected.
+  `limits.timeout`. Tools with `needsApproval` are rejected. A function that throws denies the call, and its error goes
+  to the trace only. Its `messages` do not contain the calls that sandbox code already made.
+- `telemetry`: what is recorded of each call that sandbox code makes. By default, that is a Logfire span with the call's
+  arguments. `{ recordInputs: false }` leaves the arguments out, but an error message can still repeat them.
+  `{ isEnabled: false }` records nothing, including the errors of `approval` functions and invalid contexts.
 - Sandbox code gets what `execute` returns, so a tool with `toModelOutput` is rejected rather than having its
   filtering bypassed.
 - `limits`: a wall-clock `timeout` per snippet that includes time spent waiting on tools (in milliseconds, default 30,000), and caps
-  on nested calls, concurrent calls, and the sizes of code, results and tool input and output.
+  on nested calls, concurrent calls, and the sizes of code, results and tool input and output, for each call and
+  for all calls of a snippet together (`toolBytes`, default 100 MB). Two limits are fixed: values
+  can be nested 200 levels deep, and 100 sleeps can wait at the same time.
 - `osPolicy`: Monty's clock, time zone, sleep and randomness settings. By default, as in pydantic-ai, code has no
   clock or randomness (`datetime.now()` and `random` raise an error), and sleeps wait on your server within the
   snippet's `timeout`. Set `datetime` and `randomStart` to `'system'` to give code the sandbox's clock and random
   seeding, or set `datetime` to a `Date` to freeze the clock. The `run_code` description tells the model whether it
-  has a clock. With `sleep: 'system'`, the sandbox waits instead: each sleep is cut short at `sleepSystemMax` (10
-  seconds by default), and a snippet whose sleeps add up to more than `timeout` gets a `TimeoutError`.
-- `onToolError`: replaces a tool's error message before the sandbox, the model or a span sees it. Messages pass through
-  unchanged by default. A result that has no JSON form, such as a bigint or a cycle, is not a tool error, so it does not
-  go through `onToolError`.
-- A tool result is sent to the sandbox as JSON. A `Map` becomes a dict and a `Set` becomes a list.
+  has a clock. With `sleep: 'system'`, Monty's client waits on your server instead, where an abort and the limit
+  on waiting sleeps do not reach: each sleep is cut short at `sleepSystemMax` (10 seconds by default), and a snippet
+  whose sleeps add up to more than `timeout` gets a `TimeoutError`.
+- `onToolError`: replaces a tool's error message before the sandbox, the model or a span sees it. By default
+  messages pass through, cut to `limits.outputBytes`. A result that has no JSON form, such as a bigint or a
+  cycle, is not a tool error, so it does not go through `onToolError`.
+- A tool result is sent to the sandbox as JSON. A `Map` becomes a dict and a `Set` becomes a list. Arguments that JSON
+  cannot carry to a tool are refused: `nan`, and the keys `__proto__` and `constructor.prototype`.
 
 If you pass your own `sandboxes`, set its `requestTimeout`, which Monty takes in seconds, above `limits.timeout`, so that a long snippet gets the
 time-limit message instead of a dropped connection. `codeMode()` does this for the pool it creates.

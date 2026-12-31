@@ -323,7 +323,7 @@ describe('size and concurrency caps', () => {
       /^ValueError: The arguments to big\(\) are more than 50 bytes of JSON, over the limit for one call\.$/u
     )
     expect(await runCode(code, { code: caught('big(text="z" * 10)') })).toMatch(
-      /^ValueError: big\(\) returned \d+ bytes of JSON, over the 500-byte limit for one call\. The call ran, so do not repeat it/u
+      /^ValueError: big\(\) returned more than 500 bytes of JSON, over the limit for one call\. The call ran, so do not repeat it/u
     )
     expect(counted.sessions).toHaveLength(1)
   })
@@ -379,7 +379,7 @@ describe('size and concurrency caps', () => {
     })
     await using code = codeMode({ tools: { rows }, sandboxes: pool, typeCheck: 'off' })
     const message = await runCode(code, { code: caught('rows(rows=[{} for _ in range(500)])') })
-    expect(message).toMatch(/^ValueError: Invalid arguments for rows\(\): [\s\S]{2000} \.\.\. \(\d+ chars total\)$/u)
+    expect(message).toMatch(/^ValueError: Invalid arguments for rows\(\): [\s\S]{2000} \.\.\. \(cut at 2000 characters\)$/u)
   })
 
   test('replace the session after the memory limit', async () => {
@@ -410,25 +410,9 @@ describe('size and concurrency caps', () => {
     const message = await runCodeError(code, {
       code: 'for i in range(3):\n    try:\n        await big()\n    except ValueError:\n        pass',
     })
-    expect(message).toContain('- big({}) returned <5011 bytes, over the limit>\n- big({}) returned <5011 bytes, over the limit>')
-  })
-
-  test('keep a __proto__ key as data', async () => {
-    const seen: unknown[] = []
-    const take = tool({
-      inputSchema: z.object({ value: z.unknown() }),
-      outputSchema: z.object({}),
-      execute: ({ value }) => {
-        seen.push(value)
-        return {}
-      },
-    })
-    await using code = codeMode({ tools: { take }, sandboxes: pool, typeCheck: 'off' })
-    await runCode(code, { code: 'await take(value={"__proto__": {"admin": True}})' })
-    const [value] = seen as Record<string, unknown>[]
-    expect(Object.getPrototypeOf(value)).toBe(Object.prototype)
-    expect(value?.['admin']).toBeUndefined()
-    expect(JSON.stringify(value)).toBe('{"__proto__":{"admin":true}}')
+    expect(message).toContain(
+      '- big({}) returned <more than 100 bytes, over the limit>\n- big({}) returned <more than 100 bytes, over the limit>'
+    )
   })
 
   test('run at most concurrentToolCalls host calls at once', async () => {
