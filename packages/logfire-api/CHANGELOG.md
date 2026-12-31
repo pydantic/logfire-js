@@ -1,5 +1,78 @@
 # @pydantic/logfire-api
 
+## 0.30.0
+
+### Minor Changes
+
+- 88bcc92: Record errors and attributes in the same way in every setup.
+  
+  - `reportError()`, `span()`, and `instrument()` scrub the exception event and the span status themselves. This works with or without a runtime package such as `@pydantic/logfire-node`.
+  - Attributes passed to `reportError()` no longer replace `exception.message`, `exception.stacktrace`, or `exception.cause`.
+  - Text passed in place of an attributes object is recorded as `logfire.invalid_attributes`. More than 1,000 attributes with numeric names are collected there too.
+  - Attributes named `logfire.scrubbed`, `logfire.json_schema`, `logfire.null_args`, and `logfire.pending_parent_id` are ignored, because the SDK writes them.
+  - At most ten causes of an error are recorded, and exception text is cut to 65,536 characters, also in the message and the stack trace of each cause. Other properties of a cause are not cut. Of a text longer than 262,144 characters, only the start and the last stack frames are read and recorded, and a scrubbing callback gets only that part. When it returns a changed text that is longer than 1,000 characters, or that still contains the end of that part, `[Scrubbed]` is recorded.
+  - Baggage values are scrubbed before they are cut to 1,000 characters.
+  - A scrubbing callback that returns an object without a text form no longer makes the call throw. `[Scrubbing failed]` is recorded instead.
+  - An error whose stack trace is longer than 10,000,000 characters is recorded without its stack trace and its fingerprint, because reading them needs a second copy of the text in memory. A cause with such a stack trace loses only its own. The safe key `exception.stacktrace` turns this off for the stack trace.
+- 88bcc92: Record errors and argument names in evals in the same way as `span()` and `instrument()`.
+  
+  - A span of a failing case, task, evaluator, or online call has an error status, the error level, and `exception.cause`. At most ten causes are recorded, and exception text, also of each cause, is scrubbed and then cut to 65,536 characters. These spans have no error fingerprint, so a failing case does not open an issue.
+  - The exported error text of evaluator and report evaluator failures has the same limit. The local report keeps the full text.
+  - An error thrown by `teardown` after the case failed is recorded as an event. The status and the cause of the span stay those of the first error.
+  - `logfire.json_schema` of a passing case and of an experiment describes all attributes of the span. Before, the attributes set at the end replaced the schema of the inputs.
+  - A thrown value that cannot be read or converted to text is reported as `Unknown error`. Before, it could end the run or lose the other evaluators' results.
+  
+  **Behavior changes** in `withOnlineEvaluation()`:
+  
+  - The wrapped function keeps the `length` of the original.
+  - With `extractArgs: ['user_id']`, the span no longer records the arguments after the listed names. With `extractArgs: true`, it leaves out arguments whose parameter cannot be read, such as those after a default value with a regular expression, and destructured arrays. Evaluators still receive all arguments, those without a name as `arg1`, `arg2`, and so on.
+  - `context.inputs` uses parameter names for more functions: methods, arrow functions without parentheses such as `async text => ...`, and functions with default values or a rest parameter. An evaluator that received the bare value from such a function now receives an object. Pass `extractArgs: false` to keep positional values.
+- 88bcc92: Record only named arguments in `instrument()`, and keep the `length` of the function.
+  
+  **Behavior change:** with `extractArgs: ['user_id']`, arguments after the listed names are no longer recorded as `arg1`, `arg2`, and so on. List a name for every argument to record. With `extractArgs: true`, methods, default values, rest parameters, and arrow functions such as `id => ...` are now recognized, and arguments without a parameter are left out. A destructured object such as `({ id }) => ...` is recorded by position, for example as `arg0`, and scrubbed by its own keys. It is left out when the pattern contains a sensitive name and scrubbing by the keys of the object may not cover the value: in a renamed or nested pattern such as `({ p: password }) => ...`, for an object that is not a plain one, and for a number or boolean. Destructured arrays are left out. When a default value cannot be read from the source of the function, such as a regular expression, the arguments after that parameter are left out. When no parameter can be read, no arguments are recorded.
+- 88bcc92: Scrub values that are described by something next to them, and keep the size of scrubbed output bounded.
+  
+  **Behavior changes:** more values are redacted, and a few are now kept.
+  
+  - In an object that keeps a sensitive name and its value in separate members, such as `{ loc: ['body', 'password'], input }` or `{ name: 'password', value }`, the value is redacted and the other members are kept. The members that count as values are `actual`, `data`, `input`, `received`, `rejectedValue`, `value`, and `values`. A sensitive `name` or `label` redacts text in the `data`, `input`, or `values` next to it, also in a list. An object there, also as JSON text, is scrubbed by its own names and text, so the input of a tool call such as `{ name: 'create_session', input: { user: 'ann' } }` is kept. Also redacted are the value of a `[name, value]` entry in a list, the argument after a flag such as `--password`, and the matching values in `rawHeaders`. The name in such a list stays readable when it has no digits and matches no custom pattern; otherwise it is scrubbed like other text.
+  - A `{field}` in a message template is redacted by the name of the field, as the attribute is. Numbers and booleans are kept.
+  - `db.query.text` and `db.statement` are scrubbed for Redis, Valkey, Memcached, DynamoDB, Cloudflare KV, and Durable Objects. SQL text is still exempt.
+  - Attribute names that are exempt from scrubbing, such as `http.url`, are exempt only as attributes, not inside a nested value.
+  - `String` objects and byte arrays are checked as text. `pass_word` and `pass-word` count as `password`.
+  - Requests, sockets, and other event emitters are recorded without their `_` fields, and nested emitters as their class name, such as `[Socket]`.
+  - Text that matches an `extraPatterns` entry with regular expression syntax is replaced with `[Scrubbed due to 'custom pattern']`, without quoting the match. A value that consists only of the match is no longer exempt.
+  - `logfire.scrubbed` lists at most 100 redactions. Values with more than 1,000,000 members are replaced, sparse arrays are recorded as an object of their members, and a message template prints arrays nested more than 20 levels deep as `[array]`.
+  - In a message, a sensitive name next to JSON text redacts the whole text, as it does in the attributes.
+  - An `extraPatterns` entry with regular expression syntax that also matches a default word, such as `.*word` and `password`, no longer hides that word in a name.
+
+### Patch Changes
+
+- 88bcc92: Make requests of the hosted datasets and managed variables clients stricter:
+  
+  - Redirects of requests to the datasets API, and of requests that fetch the variables, are not followed. Set `baseUrl` or `LOGFIRE_BASE_URL` to the final URL of the API.
+  - An empty dataset, case, or variable id, `.`, and `..` are rejected before a request is sent, because they resolve to another endpoint.
+  - An API key with characters that an HTTP header cannot hold is reported with a message that does not repeat the key.
+  - `serializeValue` receives a shortened `context.path` when the path of the parent value is longer than 500 characters.
+- 88bcc92: Compute error fingerprints only from the stack frames. Lines of a message that resemble a frame, and the query and fragment of a page URL, no longer change the fingerprint. At most ten causes and fifty errors count.
+  
+  Fingerprints change for the errors that this affects, so Logfire can open a new issue for them. Other fingerprints stay the same.
+- 88bcc92: Make evals results export and print as intended when their text is long, wrapped in an object, or named by a sensitive key.
+  
+  - An evaluator that returns a `String`, `Number` or `Boolean` object, such as the result of Hono's `html` helper, now gives one result. Before, a `String` object gave one label per character.
+  - Scrubbing now also covers evals text that is moved away from its key or cut. This applies to `ConfusionMatrixEvaluator` classes read from a sensitive label or metadata key, online labels and reasons with a sensitive result name, as on case spans, label text in the experiment averages, and `Contains` reasons that show only part of the output. The class labels are also scrubbed in the local report. Matrix rows and counts do not change. A shortened `Contains` reason now names the matched word, as in `(includes 'password')`, or gives only the length of the text.
+  - With `recordReturn`, the return value is scrubbed when it is recorded, before span processors see it.
+  - A baggage entry with several scrubbing matches is replaced as a whole on online evaluation records, so records stay small when a call has many results. Matches that a scrubbing callback replaces are not counted.
+  - Online evaluation results are exported only while the logger provider that was registered when the call started is still in place. Call `waitForEvaluations()` before `shutdown()` or another `configure()` to export all of them. Sinks still receive every result.
+  - `renderReport()` pads columns to at most 200 characters, so one very long cell no longer widens every row. The report and `progress: true` print control characters as escapes, and mark the continuation lines of an error message with `|`.
+  - Syntax errors in a dataset file no longer quote the source when the file has text that scrubbing would redact. A YAML error still gives the reason, the line and the column. A JSON error gives a position when the engine reports one.
+- 88bcc92: Export the pending copy of a span after the task that starts the span, so it includes attributes that request hooks and later span processors change. A span that ends in the same task has no pending copy. `forceFlush()` exports waiting copies first.
+- 88bcc92: Use the configured scrubbing options in every copy of the package in a process, for example when an instrumentation file loads the ES module build and the application loads the CommonJS build. A copy that is configured itself keeps its own options.
+- 88bcc92: Scrub each error message in `exception.stacktrace` as one value. A message of several lines that contains a sensitive word is replaced as a whole. Lines that only resemble a stack frame, such as `at password reset 12:30:45`, count as part of the message.
+- 88bcc92: Keep tail sampling stable when the application's own code fails or logs:
+  
+  - A `sampling.tail` callback no longer runs again for a log, or for a span that starts or ends, while it is running. These are exported when their trace is kept.
+  - A span processor that throws on one buffered span no longer stops the other buffered spans, or the span that made the decision.
+
 ## 0.29.1
 
 ### Patch Changes
