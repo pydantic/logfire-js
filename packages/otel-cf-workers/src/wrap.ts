@@ -49,6 +49,11 @@ export function wrap<T extends object>(item: T, handler: ProxyHandler<T>, autoPa
   return new Proxy(item, proxyHandler)
 }
 
+/** Lets `unwrap()` find `original` behind a function that was derived from a wrapped one. */
+export function markWrapped<T extends object>(item: T, original: T): T {
+  return Object.defineProperty(item, unwrapSymbol, { value: original })
+}
+
 export function unwrap<T extends object>(item: T): T {
   if (item && isWrapped(item)) {
     return item[unwrapSymbol]
@@ -69,4 +74,35 @@ export function passthroughGet(target: object, prop: string | symbol, thisArg?: 
   } else {
     return value
   }
+}
+
+const originals = new WeakMap<object, object>()
+
+/**
+ * A view of `target` that keeps writes to itself. Methods run against the original object, because a copy would not
+ * have its private fields.
+ */
+export function overlay<T extends object>(target: T): T {
+  const replaced = new Map<string | symbol, unknown>()
+  const view = new Proxy(target, {
+    get(_target, prop) {
+      if (replaced.has(prop)) {
+        return replaced.get(prop)
+      }
+      const value: unknown = Reflect.get(target, prop)
+      // A wrapped handler gets its receiver from the call, and `instrument()` must still recognize it.
+      return typeof value === 'function' && prop !== 'constructor' && !isWrapped(value) ? (value.bind(target) as unknown) : value
+    },
+    set(_target, prop, value) {
+      replaced.set(prop, value)
+      return true
+    },
+  })
+  originals.set(view, originalOf(target))
+  return view
+}
+
+/** The object behind an overlay, or the value itself. */
+export function originalOf<T>(value: T): T {
+  return (originals.get(value as object) as T | undefined) ?? value
 }

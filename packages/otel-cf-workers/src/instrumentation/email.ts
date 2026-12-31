@@ -4,7 +4,7 @@ import type { Initialiser } from '../config'
 import { getActiveConfig, setConfig } from '../config'
 import { ATTR_FAAS_TRIGGER, ATTR_MESSAGING_DESTINATION_NAME, ATTR_RPC_MESSAGE_ID } from '../semconv.js'
 import { wrap } from '../wrap'
-import { exportSpans, proxyExecutionContext } from './common'
+import { exportSpans, getHandlerMember, handlerWithReceiver, proxyExecutionContext } from './common'
 import { instrumentEnv } from './env'
 import type { HeaderCaptureSelector } from './fetch'
 import { shouldCaptureHeader } from './fetch'
@@ -24,18 +24,19 @@ export interface EmailHandlerConfig {
 
 export function createEmailHandler(emailFn: EmailHandler, initialiser: Initialiser): EmailHandler {
   const emailHandler: ProxyHandler<EmailHandler> = {
-    async apply(target, _thisArg, argArray: Parameters<EmailHandler>): Promise<void> {
+    get: getHandlerMember,
+    async apply(target, thisArg, argArray: Parameters<EmailHandler>): Promise<void> {
       const [message, orig_env, orig_ctx] = argArray
       const config = initialiser(orig_env as Record<string, unknown>, message)
       const env = instrumentEnv(orig_env as Record<string, unknown>)
-      const { ctx, tracker } = proxyExecutionContext(orig_ctx)
+      const { ctx, tracker, waitUntil } = proxyExecutionContext(orig_ctx)
       const context = setConfig(config)
 
       try {
         const args: EmailHandlerArgs = [message, env, ctx]
-        await api_context.with(context, executeEmailHandler, undefined, target, args)
+        await api_context.with(context, executeEmailHandler, undefined, handlerWithReceiver(target, thisArg), args)
       } finally {
-        orig_ctx.waitUntil(exportSpans(config, tracker))
+        waitUntil(exportSpans(config, tracker))
       }
     },
   }

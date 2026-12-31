@@ -312,12 +312,16 @@ describe('flushing at the end of an invocation', () => {
   })
 
   it('covers a span that ends right after the handler returned', async () => {
+    const ended = deferred<undefined>()
+    // The real wait is one millisecond, which can pass before a busy machine runs the callback below.
+    vi.stubGlobal('scheduler', { wait: async () => ended.promise })
     const handler = instrument(
       {
         fetch: () => {
           const span = trace.getTracer('app').startSpan('not awaited')
           runLater(() => {
             span.end()
+            ended.resolve(undefined)
           })
           return new Response('ok')
         },

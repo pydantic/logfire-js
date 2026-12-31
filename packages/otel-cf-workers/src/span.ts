@@ -1,10 +1,12 @@
 import type { Attributes, AttributeValue, Exception, HrTime, Link, Span, SpanContext, SpanStatus, TimeInput } from '@opentelemetry/api'
-import { SpanKind, SpanStatusCode } from '@opentelemetry/api'
+import { context, SpanKind, SpanStatusCode } from '@opentelemetry/api'
 import type { InstrumentationScope } from '@opentelemetry/core'
-import { hrTimeDuration, isAttributeValue, isTimeInput, sanitizeAttributes } from '@opentelemetry/core'
+import { hrTimeDuration, isAttributeValue, isTimeInput, isTracingSuppressed, sanitizeAttributes } from '@opentelemetry/core'
 import type { Resource } from '@opentelemetry/resources'
 import type { ReadableSpan, TimedEvent } from '@opentelemetry/sdk-trace-base'
 import { ATTR_EXCEPTION_MESSAGE, ATTR_EXCEPTION_STACKTRACE, ATTR_EXCEPTION_TYPE } from '@opentelemetry/semantic-conventions'
+
+import { getActiveConfig } from './config.js'
 
 type OnSpanEnd = (span: Span) => void
 
@@ -21,6 +23,8 @@ interface SpanInit {
   spanKind?: SpanKind
   startTime?: TimeInput
 }
+
+let warnedIgnoredChange = false
 
 function transformExceptionAttributes(exception: Exception): Attributes {
   const attributes: Attributes = {}
@@ -39,7 +43,30 @@ function transformExceptionAttributes(exception: Exception): Attributes {
       attributes[ATTR_EXCEPTION_STACKTRACE] = exception.stack
     }
   }
+  for (const key of [ATTR_EXCEPTION_MESSAGE, ATTR_EXCEPTION_STACKTRACE]) {
+    const text = attributes[key]
+    if (typeof text === 'string') {
+      attributes[key] = withoutUrlCredentials(text)
+    }
+  }
   return attributes
+}
+
+// Where one quoted value ends and another starts. A quote or bracket alone can be part of a password.
+const VALUE_END = /(["'])[\\,:;[\]{}()]+\1|>[,;]?</u
+
+// Error messages can contain complete URLs, and `url.full` leaves the credentials out too. The search ends with the
+// quoted value, so that it does not run from a URL in JSON to a later email address. It is not part of the first
+// pattern, because a repeated group overflows the stack on a very long text.
+function withoutUrlCredentials(text: string): string {
+  // eslint-disable-next-line require-unicode-regexp -- with the flag, very long text outside the BMP overflows the stack
+  return text.replace(/(?<=:\/\/)[^\s/?#]+/g, (authority) => {
+    const end = authority.search(VALUE_END)
+    if (end === 0) {
+      return authority
+    }
+    return authority.slice(authority.lastIndexOf('@', end === -1 ? authority.length : end - 1) + 1)
+  })
 }
 
 function millisToHr(millis: number): HrTime {
@@ -86,6 +113,7 @@ export class SpanImpl implements Span, ReadableSpan {
   readonly resource: Resource
   readonly instrumentationScope: InstrumentationScope
   private _ended: boolean = false
+  private _final: boolean = false
   private readonly _droppedAttributesCount: number = 0
   private readonly _droppedEventsCount: number = 0
   private readonly _droppedLinksCount: number = 0
@@ -109,11 +137,12 @@ export class SpanImpl implements Span, ReadableSpan {
   }
 
   addLink(link: Link): this {
-    this.links.push(link)
-    return this
+    return this.addLinks([link])
   }
   addLinks(links: Link[]): this {
-    this.links.push(...links)
+    if (this.isWritable()) {
+      this.links.push(...links)
+    }
     return this
   }
 
@@ -122,7 +151,7 @@ export class SpanImpl implements Span, ReadableSpan {
   }
 
   setAttribute(key: string, value?: AttributeValue): this {
-    if (isAttributeKey(key) && isAttributeValue(value)) {
+    if (this.isWritable() && isAttributeKey(key) && isAttributeValue(value)) {
       // Defined as an own property: a plain write to a `__proto__` key runs the inherited setter,
       // which drops a primitive value and replaces the record's prototype for an array value.
       Object.defineProperty(this.attributes, key, { configurable: true, enumerable: true, value, writable: true })
@@ -138,6 +167,9 @@ export class SpanImpl implements Span, ReadableSpan {
   }
 
   addEvent(name: string, attributesOrStartTime?: Attributes | TimeInput, startTime?: TimeInput): this {
+    if (!this.isWritable()) {
+      return this
+    }
     if (isTimeInput(attributesOrStartTime)) {
       startTime = attributesOrStartTime
       attributesOrStartTime = undefined
@@ -150,12 +182,16 @@ export class SpanImpl implements Span, ReadableSpan {
   }
 
   setStatus(status: SpanStatus): this {
-    this.status = status
+    if (this.isWritable()) {
+      this.status = typeof status.message === 'string' ? { ...status, message: withoutUrlCredentials(status.message) } : status
+    }
     return this
   }
 
   updateName(name: string): this {
-    this.name = name
+    if (this.isWritable()) {
+      this.name = name
+    }
     return this
   }
 
@@ -166,7 +202,27 @@ export class SpanImpl implements Span, ReadableSpan {
     this._ended = true
     this.endTime = getHrTime(endTime)
     this._duration = hrTimeDuration(this.startTime, this.endTime)
-    this.onEnd(this)
+    try {
+      this.onEnd(this)
+    } finally {
+      this._final = true
+    }
+  }
+
+  // Changes by the code of a request are ignored once a span has ended, so that the export does not depend on when it
+  // starts. Code that processes or exports spans may still change them. It runs with tracing suppressed, or outside
+  // any request, and dropping a change there could undo a redaction.
+  private isWritable(): boolean {
+    if (!this._final || isTracingSuppressed(context.active()) || getActiveConfig() === undefined) {
+      return true
+    }
+    if (!warnedIgnoredChange) {
+      warnedIgnoredChange = true
+      console.warn(
+        'Logfire: a change to a span was ignored because the span has ended. A span processor that the application flushes itself must run with tracing suppressed to change ended spans. Later changes are ignored without a warning.'
+      )
+    }
+    return false
   }
 
   isRecording(): boolean {

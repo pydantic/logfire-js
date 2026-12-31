@@ -32,6 +32,22 @@ describe('KV attributes', () => {
     )
   })
 
+  it('records the keys of a bulk read without converting nested values', async () => {
+    const span = createSpan()
+    const getTracer = vitest.spyOn(trace, 'getTracer').mockReturnValue(mockTracer(span as unknown as Span))
+    const kv = { get: vitest.fn<() => Promise<unknown>>(async () => Promise.resolve(new Map())) } as unknown as KVNamespace
+    const toString = vitest.fn<() => string>(() => 'costly')
+
+    try {
+      await instrumentKV(kv, 'CACHE').get(['a', [{ toString }]] as unknown as string[])
+
+      expect(span.setAttributes).toHaveBeenCalledWith(expect.objectContaining({ 'db.query.text': 'get a,[array]' }))
+      expect(toString).not.toHaveBeenCalled()
+    } finally {
+      getTracer.mockRestore()
+    }
+  })
+
   it('records errors and ends spans when KV operations reject', async () => {
     const error = new Error('kv failed')
     const span = createSpan()

@@ -3,6 +3,7 @@
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { beforeEach, describe, expect, test, vitest } from 'vitest'
 import { AsyncLocalStorageContextManager } from '../../src/context'
+import { instrumentState } from '../../src/instrumentation/do'
 import { instrumentStorage } from '../../src/instrumentation/do-storage'
 import { context, SpanStatusCode, trace } from '@opentelemetry/api'
 
@@ -573,4 +574,52 @@ test('records and rethrows an asynchronous storage rejection', async () => {
   expect(spans).toHaveLength(1)
   expect(spans[0]?.status.code).toBe(SpanStatusCode.ERROR)
   expect(spans[0]?.events.map((event) => event.attributes?.['exception.message'])).toEqual(['storage failed'])
+})
+
+describe('identity', () => {
+  test('returns the same objects and functions on every read, as the runtime does', () => {
+    const state = instrumentState({ storage } as unknown as DurableObjectState)
+
+    expect(state.storage).toBe(state.storage)
+    expect(state.storage.get).toBe(state.storage.get)
+    expect(state.storage.sql).toBe(state.storage.sql)
+  })
+
+  test('follows a method that is replaced', () => {
+    const replaced = { ...storage }
+    const instrumented = instrumentStorage(replaced)
+    const before = instrumented.get
+    replaced.get = vitest.fn().mockResolvedValue('new')
+
+    expect(instrumented.get).not.toBe(before)
+  })
+})
+
+describe('keys that are arrays', () => {
+  test('are recorded without converting nested values', async () => {
+    let conversions = 0
+    const costly = {
+      toString: () => {
+        conversions += 1
+        return 'costly'
+      },
+    }
+    const instrumented = instrumentStorage(storage)
+    storage.get.mockResolvedValue(new Map())
+    storage.delete.mockResolvedValue(0)
+
+    await instrumented.get(['a', 'b'])
+    await instrumented.get(['a', [costly, [costly]], costly] as unknown as string[])
+    await instrumented.delete([[costly]] as unknown as string[])
+    await instrumented.put([[costly], 'b'] as unknown as string, 1)
+
+    expect(conversions).toBe(0)
+    expect(exporter.getFinishedSpans().map((span) => span.attributes['db.query.text'])).toEqual([
+      'get a,b',
+      'get a,[array],[object]',
+      'delete [array]',
+      'put [array],b',
+    ])
+    expect(exporter.getFinishedSpans()[3]?.attributes['db.cf.do.key']).toBe('[array],b')
+  })
 })

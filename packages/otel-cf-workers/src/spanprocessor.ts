@@ -1,4 +1,4 @@
-import type { Context, Span } from '@opentelemetry/api'
+import type { Context, Span, SpanContext } from '@opentelemetry/api'
 import { trace } from '@opentelemetry/api'
 import type { ReadableSpan, SpanExporter, SpanProcessor } from '@opentelemetry/sdk-trace-base'
 import type { ExportResult } from '@opentelemetry/core'
@@ -6,12 +6,14 @@ import { ExportResultCode } from '@opentelemetry/core'
 import type { Action, State } from './vendor/ts-checked-fsm/StateMachine.js'
 import { stateMachine } from './vendor/ts-checked-fsm/StateMachine.js'
 
-import { getConfig } from './config.js'
+import { getActiveConfig, getConfig } from './config.js'
+import { EXPORT_DEADLINE_MS } from './deadline.js'
 import type { ExportQueue } from './exportqueue.js'
 import { exportQueueFor } from './exportqueue.js'
+import { reportFailure } from './failure.js'
 import { postProcess } from './pathname.js'
 import type { TailSampleFn } from './sampling.js'
-import type { PostProcessorFn } from './types.js'
+import type { PostProcessorFn, ResolvedTraceConfig } from './types.js'
 
 type CompletedTrace = {
   traceId: string
@@ -76,7 +78,12 @@ function endSpan(currentState: InProgressTraceState, { span }: EndSpanAction): I
 function startExport(currentState: TraceCompleteState, { args }: StartExportAction): ExportingState | DoneState {
   const { exporter, tailSampler, postProcessor, queue } = args
   const { traceId, localRootSpan, completedSpans: spans } = currentState
-  const shouldExport = tailSampler({ traceId, localRootSpan, spans })
+  let shouldExport = false
+  try {
+    shouldExport = tailSampler({ traceId, localRootSpan, spans })
+  } catch (error) {
+    reportFailure('the tail sampler failed, so the trace is not exported', error)
+  }
   if (shouldExport) {
     const promise = queue.add(exporter, spans.length, () => postProcess(spans, postProcessor))
     return { stateName: 'exporting', promise }
@@ -111,97 +118,119 @@ const { nextState } = stateMachine()
   .done()
 
 type AnyTraceState = Parameters<typeof nextState>[0]
-type AnyTraceAction = Parameters<typeof nextState>[1]
 
-export class BatchTraceSpanProcessor implements SpanProcessor {
-  private readonly traceLookup = new Map<string, AnyTraceState>()
-  private readonly localRootSpanLookup = new Map<string, string>()
-  private readonly inprogressExports = new Map<string, Promise<ExportResult>>()
+interface LocalTrace {
   // Recorded when a trace starts, so a trace that ends while another request's config is
   // active still uses its own tail sampler, post-processor and export queue.
-  private readonly traceExportSettings = new Map<string, Omit<StartExportArguments, 'exporter'>>()
+  settings: Omit<StartExportArguments, 'exporter'>
+  /** Traces of the same invocation by the ID of each of their spans, for finding the trace of a new span. */
+  siblings: Map<string, LocalTrace>
+  state: AnyTraceState
+}
+
+export class BatchTraceSpanProcessor implements SpanProcessor {
+  // Both maps are weak because the runtime can stop an invocation before its spans end. A processor
+  // that invocations share then releases those spans.
+  private readonly tracesByConfig = new WeakMap<ResolvedTraceConfig, Map<string, LocalTrace>>()
+  private readonly traceBySpan = new WeakMap<SpanContext, LocalTrace>()
+  private readonly inprogressExports = new Map<Promise<ExportResult>, number>()
   private readonly exporter: SpanExporter
 
   constructor(exporter: SpanExporter) {
     this.exporter = exporter
   }
 
-  private action(localRootSpanId: string, action: AnyTraceAction): AnyTraceState {
-    const state = this.traceLookup.get(localRootSpanId) ?? { stateName: 'not_started' }
-    const newState = nextState(state, action)
-    if (newState.stateName === 'done') {
-      this.traceLookup.delete(localRootSpanId)
-    } else {
-      this.traceLookup.set(localRootSpanId, newState)
+  private export(trace: LocalTrace) {
+    trace.state = nextState(trace.state, { actionName: 'startExport', args: { exporter: this.exporter, ...trace.settings } })
+    if (trace.state.stateName !== 'exporting') {
+      return
     }
-    return newState
+    const { promise } = trace.state
+    this.forgetAbandonedExports()
+    this.inprogressExports.set(promise, Date.now())
+    const finish = () => {
+      trace.state = nextState(trace.state, { actionName: 'exportDone' })
+      this.inprogressExports.delete(promise)
+    }
+    promise.then(
+      (result) => {
+        if (result.code === ExportResultCode.FAILED) {
+          console.log('Error sending spans to exporter:', result.error)
+        }
+        finish()
+      },
+      (error: unknown) => {
+        console.log('Error sending spans to exporter:', error)
+        finish()
+      }
+    )
   }
 
-  private export(localRootSpanId: string) {
-    const settings = this.traceExportSettings.get(localRootSpanId)
-    this.traceExportSettings.delete(localRootSpanId)
-    if (!settings) {
-      throw new Error('Config is undefined. This is a bug in the instrumentation logic')
+  // An export that an invocation started never settles once the runtime has stopped that invocation.
+  private forgetAbandonedExports(): void {
+    const now = Date.now()
+    for (const [promise, startedAt] of this.inprogressExports) {
+      if (now - startedAt >= EXPORT_DEADLINE_MS) {
+        this.inprogressExports.delete(promise)
+      }
     }
+  }
 
-    const exportArgs = { exporter: this.exporter, ...settings }
-    const newState = this.action(localRootSpanId, { actionName: 'startExport', args: exportArgs })
-    if (newState.stateName === 'exporting') {
-      const promise = newState.promise
-      this.inprogressExports.set(localRootSpanId, promise)
-      promise.then(
-        (result) => {
-          if (result.code === ExportResultCode.FAILED) {
-            console.log('Error sending spans to exporter:', result.error)
-          }
-          this.action(localRootSpanId, { actionName: 'exportDone' })
-          this.inprogressExports.delete(localRootSpanId)
-        },
-        (error: unknown) => {
-          console.log('Error sending spans to exporter:', error)
-          this.action(localRootSpanId, { actionName: 'exportDone' })
-          this.inprogressExports.delete(localRootSpanId)
-        }
-      )
+  private tracesOf(config: ResolvedTraceConfig): Map<string, LocalTrace> {
+    let traces = this.tracesByConfig.get(config)
+    if (traces === undefined) {
+      traces = new Map()
+      this.tracesByConfig.set(config, traces)
     }
+    return traces
   }
 
   onStart(span: Span, parentContext: Context): void {
-    const spanId = span.spanContext().spanId
-    const parentSpanId = trace.getSpan(parentContext)?.spanContext().spanId
-    const parentRootSpanId = parentSpanId !== undefined ? this.localRootSpanLookup.get(parentSpanId) : undefined
-    const localRootSpanId = parentRootSpanId ?? spanId
-    this.localRootSpanLookup.set(spanId, localRootSpanId)
-    if (localRootSpanId === spanId) {
-      const config = getConfig(parentContext)
-      if (config) {
-        this.traceExportSettings.set(localRootSpanId, {
-          postProcessor: config.postProcessor,
-          queue: exportQueueFor(config),
-          tailSampler: config.sampling.tailSampler,
-        })
-      }
+    const config = getConfig(parentContext)
+    if (!config) {
+      throw new Error('Config is undefined. This is a bug in the instrumentation logic')
     }
+    // A parent from another invocation is not found here. The span starts a local trace of its own,
+    // because only the invocation that runs it waits for its export.
+    const siblings = this.tracesOf(config)
+    const parentSpanId = trace.getSpan(parentContext)?.spanContext().spanId
+    const localTrace: LocalTrace = (parentSpanId !== undefined ? siblings.get(parentSpanId) : undefined) ?? {
+      settings: {
+        postProcessor: config.postProcessor,
+        queue: exportQueueFor(config),
+        tailSampler: config.sampling.tailSampler,
+      },
+      siblings,
+      state: { stateName: 'not_started' },
+    }
+    siblings.set(span.spanContext().spanId, localTrace)
+    this.traceBySpan.set(span.spanContext(), localTrace)
+    localTrace.state = nextState(localTrace.state, { actionName: 'startSpan', span })
+  }
 
-    this.action(localRootSpanId, { actionName: 'startSpan', span })
+  // A processor that wraps this one can pass on a span with a copy of its context.
+  private findBySpanId(span: ReadableSpan): LocalTrace | undefined {
+    const config = getActiveConfig()
+    return config && this.tracesByConfig.get(config)?.get(span.spanContext().spanId)
   }
 
   onEnd(span: ReadableSpan): void {
-    const spanId = span.spanContext().spanId
-    const localRootSpanId = this.localRootSpanLookup.get(spanId)
-    if (localRootSpanId !== undefined) {
-      const state = this.action(localRootSpanId, { actionName: 'endSpan', span })
-      if (state.stateName === 'trace_complete') {
-        state.completedSpans.forEach((span) => {
-          this.localRootSpanLookup.delete(span.spanContext().spanId)
-        })
-        this.export(localRootSpanId)
-      }
+    const localTrace = this.traceBySpan.get(span.spanContext()) ?? this.findBySpanId(span)
+    if (localTrace === undefined) {
+      return
+    }
+    localTrace.state = nextState(localTrace.state, { actionName: 'endSpan', span })
+    if (localTrace.state.stateName === 'trace_complete') {
+      localTrace.state.completedSpans.forEach((completed) => {
+        localTrace.siblings.delete(completed.spanContext().spanId)
+      })
+      this.export(localTrace)
     }
   }
 
   async forceFlush(): Promise<void> {
-    await Promise.allSettled(this.inprogressExports.values())
+    this.forgetAbandonedExports()
+    await Promise.allSettled(this.inprogressExports.keys())
   }
 
   async shutdown(): Promise<void> {

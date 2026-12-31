@@ -12,6 +12,7 @@ const NEVER = deferred<Response>().promise
 
 export interface ExportedSpan {
   attributes: Record<string, unknown>
+  exceptions: Record<string, unknown>[]
   name: string
   parentSpanId: string | undefined
   traceId: string
@@ -40,12 +41,12 @@ export class FakeNetwork {
     this.respond = async () => Promise.resolve(new Response('ok'))
   }
 
-  uploads(): FetchArguments[] {
-    return this.calls.filter(([input]) => urlOf(input) === COLLECTOR_URL)
+  uploads(url: string = COLLECTOR_URL): FetchArguments[] {
+    return this.calls.filter(([input]) => urlOf(input) === url)
   }
 
-  uploadedSpans(): ExportedSpan[] {
-    return this.uploads().flatMap(([, init]) => spansInBody(init?.body as string))
+  uploadedSpans(url?: string): ExportedSpan[] {
+    return this.uploads(url).flatMap(([, init]) => spansInBody(init?.body as string))
   }
 }
 
@@ -58,13 +59,18 @@ function spansInBody(body: string): ExportedSpan[] {
   return (message.resourceSpans ?? []).flatMap((resource) =>
     resource.scopeSpans.flatMap((scope) =>
       (scope.spans ?? []).map((span) => ({
-        attributes: Object.fromEntries(span.attributes.map(({ key, value }) => [key, plainValue(value)])),
+        attributes: plainAttributes(span.attributes),
+        exceptions: span.events.filter(({ name }) => name === 'exception').map((event) => plainAttributes(event.attributes)),
         name: span.name,
         parentSpanId: span.parentSpanId as string | undefined,
         traceId: span.traceId as string,
       }))
     )
   )
+}
+
+function plainAttributes(attributes: { key: string; value: object }[]): Record<string, unknown> {
+  return Object.fromEntries(attributes.map(({ key, value }) => [key, plainValue(value)]))
 }
 
 function plainValue(value: object): unknown {
@@ -125,6 +131,31 @@ export async function sleep(milliseconds: number): Promise<void> {
   await new Promise<void>((resolve) => {
     setTimeout(resolve, milliseconds)
   })
+}
+
+/** Whether `promise` settles before a time that is far longer than it needs. */
+export async function settledWithin(promise: Promise<unknown>, milliseconds: number): Promise<boolean> {
+  return Promise.race([
+    promise.then(
+      () => true,
+      () => true
+    ),
+    sleep(milliseconds).then(() => false),
+  ])
+}
+
+interface NodeProcess {
+  getBuiltinModule: (id: string) => { runInNewContext: (code: string) => unknown; setFlagsFromString: (flags: string) => void }
+}
+
+export async function collectGarbage(): Promise<void> {
+  const { getBuiltinModule } = Reflect.get(globalThis, 'process') as NodeProcess
+  getBuiltinModule('node:v8').setFlagsFromString('--expose-gc')
+  const collect = getBuiltinModule('node:vm').runInNewContext('gc') as () => void
+  // A WeakRef keeps its target alive until the current turn of the event loop ends.
+  await sleep(1)
+  collect()
+  await sleep(1)
 }
 
 /** Lets already queued promise callbacks run without waiting on a timer. */

@@ -2,7 +2,7 @@ import type { SpanOptions, Exception } from '@opentelemetry/api'
 import { trace, SpanKind, context as api_context, SpanStatusCode } from '@opentelemetry/api'
 import type { Initialiser } from '../config.js'
 import { setConfig } from '../config.js'
-import { exportSpans, proxyExecutionContext } from './common.js'
+import { exportSpans, getHandlerMember, handlerWithReceiver, proxyExecutionContext } from './common.js'
 import { instrumentEnv } from './env.js'
 import { wrap } from '../wrap.js'
 import { ATTR_FAAS_COLDSTART, ATTR_FAAS_CRON, ATTR_FAAS_TIME, ATTR_FAAS_TRIGGER } from '../semconv.js'
@@ -47,18 +47,19 @@ export async function executeScheduledHandler(scheduledFn: ScheduledHandler, [co
 
 export function createScheduledHandler(scheduledFn: ScheduledHandler, initialiser: Initialiser): ScheduledHandler {
   const scheduledHandler: ProxyHandler<ScheduledHandler> = {
-    async apply(target, _thisArg, argArray: Parameters<ScheduledHandler>): Promise<void> {
+    get: getHandlerMember,
+    async apply(target, thisArg, argArray: Parameters<ScheduledHandler>): Promise<void> {
       const [controller, orig_env, orig_ctx] = argArray
       const config = initialiser(orig_env as Record<string, unknown>, controller)
       const env = instrumentEnv(orig_env as Record<string, unknown>)
-      const { ctx, tracker } = proxyExecutionContext(orig_ctx)
+      const { ctx, tracker, waitUntil } = proxyExecutionContext(orig_ctx)
       const context = setConfig(config)
 
       try {
         const args: ScheduledHandlerArgs = [controller, env, ctx]
-        await api_context.with(context, executeScheduledHandler, undefined, target, args)
+        await api_context.with(context, executeScheduledHandler, undefined, handlerWithReceiver(target, thisArg), args)
       } finally {
-        orig_ctx.waitUntil(exportSpans(config, tracker))
+        waitUntil(exportSpans(config, tracker))
       }
     },
   }

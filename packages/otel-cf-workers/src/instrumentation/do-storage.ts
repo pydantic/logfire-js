@@ -1,9 +1,9 @@
 import type { Attributes, Exception, SpanOptions } from '@opentelemetry/api'
 import { SpanKind, SpanStatusCode, trace } from '@opentelemetry/api'
 import { ATTR_DB_OPERATION_NAME, ATTR_DB_QUERY_TEXT, ATTR_DB_SYSTEM_NAME } from '@opentelemetry/semantic-conventions'
-import { wrap } from '../wrap.js'
+import { isProxyable, wrap } from '../wrap.js'
 import type { Overloads } from './common.js'
-import { collectAttributes } from './common.js'
+import { collectAttributes, keyText } from './common.js'
 
 type ExtraAttributeFn = (argArray: any[], result: any) => Attributes
 
@@ -118,7 +118,7 @@ const StorageAttributes: Record<string | symbol, ExtraAttributeFn> = {
     const attrs: Attributes = {}
     // The runtime converts any other key, such as null or an array, to a string.
     if (typeof args[0] !== 'object' || args[0] === null || Array.isArray(args[0])) {
-      attrs['db.cf.do.key'] = String(args[0])
+      attrs['db.cf.do.key'] = keyText(args[0])
       if (args[2]) {
         applyOptionsAttributes(attrs, args[2])
       }
@@ -171,7 +171,7 @@ function instrumentStorageFn(fn: Function, operation: string) {
       const attributes = {
         [ATTR_DB_SYSTEM_NAME]: dbSystem,
         [ATTR_DB_OPERATION_NAME]: operation,
-        ...collectAttributes(() => ({ [ATTR_DB_QUERY_TEXT]: `${operation} ${argArray[0]}` })),
+        ...collectAttributes(() => ({ [ATTR_DB_QUERY_TEXT]: `${operation} ${keyText(argArray[0])}` })),
       }
       const options: SpanOptions = {
         kind: SpanKind.CLIENT,
@@ -213,12 +213,33 @@ function instrumentStorageFn(fn: Function, operation: string) {
   return wrap(fn, fnHandler)
 }
 
+const instrumentedStorages = new WeakMap<DurableObjectStorage, DurableObjectStorage>()
+
+/** Returns the same object for the same storage, because an application may compare or cache by it. */
 export function instrumentStorage(storage: DurableObjectStorage): DurableObjectStorage {
+  if (!isProxyable(storage)) {
+    return storage
+  }
+  let instrumented = instrumentedStorages.get(storage)
+  if (instrumented === undefined) {
+    instrumented = proxyStorage(storage)
+    instrumentedStorages.set(storage, instrumented)
+  }
+  return instrumented
+}
+
+function proxyStorage(storage: DurableObjectStorage): DurableObjectStorage {
+  const members = new Map<string | symbol, { raw: unknown; instrumented: unknown }>()
   const storageHandler: ProxyHandler<DurableObjectStorage> = {
     get: (target, prop, receiver) => {
       const operation = String(prop)
       const fn = Reflect.get(target, prop, receiver)
-      return instrumentStorageFn(fn, operation)
+      let member = members.get(prop)
+      if (member === undefined || member.raw !== fn) {
+        member = { instrumented: instrumentStorageFn(fn, operation), raw: fn }
+        members.set(prop, member)
+      }
+      return member.instrumented
     },
   }
   return wrap(storage, storageHandler)

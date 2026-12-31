@@ -1,33 +1,39 @@
 import type { Attributes, Context, Span, SpanOptions, Tracer } from '@opentelemetry/api'
 import { INVALID_SPAN_CONTEXT, SpanKind, TraceFlags, context as api_context, trace } from '@opentelemetry/api'
 import { isTracingSuppressed, sanitizeAttributes, suppressTracing } from '@opentelemetry/core'
-import type { ReadableSpan, SpanProcessor } from '@opentelemetry/sdk-trace-base'
+import type { ReadableSpan, Sampler, SamplingResult, SpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { SamplingDecision } from '@opentelemetry/sdk-trace-base'
 
-import { getConfig } from './config.js'
+import { getConfig, setConfig } from './config.js'
+import { reportFailure } from './failure.js'
 import { SpanImpl } from './span.js'
+import type { ResolvedTraceConfig } from './types.js'
 
 let withNextSpanAttributes: Attributes
 let warnedMissingConfig = false
 
 /**
- * Exporting must not create spans: a traced export request would itself be exported, without end.
- * Every processor runs before an error from one of them is thrown, so that the error cannot keep a
- * finished trace from being exported.
+ * Exporting must not create spans: a traced export request would itself be exported, without end. The processors also
+ * see the config that the span started with, because a span can end while the config of another request is active.
  */
-function endSpan(spanProcessors: SpanProcessor[], span: ReadableSpan): void {
-  const errors: unknown[] = []
-  api_context.with(suppressTracing(api_context.active()), () => {
-    for (const processor of spanProcessors) {
+function callProcessors(config: ResolvedTraceConfig, call: (processor: SpanProcessor) => void): void {
+  api_context.with(suppressTracing(setConfig(config)), () => {
+    for (const processor of config.spanProcessors) {
       try {
-        processor.onEnd(span)
+        call(processor)
       } catch (error) {
-        errors.push(error)
+        reportFailure('a span processor failed', error)
       }
     }
   })
-  if (errors.length > 0) {
-    throw errors[0]
+}
+
+function sample(sampler: Sampler, ...args: Parameters<Sampler['shouldSample']>): SamplingResult {
+  try {
+    return sampler.shouldSample(...args)
+  } catch (error) {
+    reportFailure('the head sampler failed, so the span counts as not head sampled', error)
+    return { decision: SamplingDecision.NOT_RECORD }
   }
 }
 
@@ -48,8 +54,7 @@ export class WorkerTracer implements Tracer {
       }
       return trace.wrapSpanContext(INVALID_SPAN_CONTEXT)
     }
-    // Captured at start so onEnd reaches the same processors that saw onStart.
-    const { spanProcessors, resource, scope, idGenerator } = config
+    const { resource, scope, idGenerator } = config
 
     if (options.root === true) {
       context = trace.deleteSpan(context)
@@ -62,8 +67,7 @@ export class WorkerTracer implements Tracer {
     const spanKind = options.kind ?? SpanKind.INTERNAL
     const sanitisedAttrs = sanitizeAttributes(options.attributes)
 
-    const sampler = config.sampling.headSampler
-    const samplingDecision = sampler.shouldSample(context, traceId, name, spanKind, sanitisedAttrs, [])
+    const samplingDecision = sample(config.sampling.headSampler, context, traceId, name, spanKind, sanitisedAttrs, [])
     const { decision, traceState, attributes: attrs } = samplingDecision
 
     const attributes = { ...sanitisedAttrs, ...attrs, ...withNextSpanAttributes }
@@ -78,7 +82,9 @@ export class WorkerTracer implements Tracer {
       attributes,
       name,
       onEnd: (span) => {
-        endSpan(spanProcessors, span as unknown as ReadableSpan)
+        callProcessors(config, (processor) => {
+          processor.onEnd(span as unknown as ReadableSpan)
+        })
       },
       resource,
       scope,
@@ -88,8 +94,8 @@ export class WorkerTracer implements Tracer {
       ...(parentSpanId !== undefined ? { parentSpanId } : {}),
       ...(options.startTime !== undefined ? { startTime: options.startTime } : {}),
     })
-    spanProcessors.forEach((sp) => {
-      sp.onStart(span, context)
+    callProcessors(config, (processor) => {
+      processor.onStart(span, context)
     })
     return span
   }

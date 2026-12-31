@@ -158,7 +158,7 @@ function instrumentFetchFn(
   initialiser: Initialiser,
   env: Env,
   state: DurableObjectState,
-  rawState: DurableObjectState,
+  waitUntil: DurableObjectState['waitUntil'],
   tracker: PromiseTracker,
   constructorConfig: ResolvedTraceConfig
 ): FetchFn {
@@ -171,7 +171,7 @@ function instrumentFetchFn(
         const bound = target.bind(unwrap(thisArg))
         return await api_context.with(context, executeDOFetch, undefined, bound, request, state.id)
       } finally {
-        rawState.waitUntil(exportObjectSpans([constructorConfig, config], tracker))
+        waitUntil(exportObjectSpans([constructorConfig, config], tracker))
       }
     },
   }
@@ -183,7 +183,7 @@ function instrumentAlarmFn(
   initialiser: Initialiser,
   env: Env,
   state: DurableObjectState,
-  rawState: DurableObjectState,
+  waitUntil: DurableObjectState['waitUntil'],
   tracker: PromiseTracker,
   constructorConfig: ResolvedTraceConfig
 ) {
@@ -199,7 +199,7 @@ function instrumentAlarmFn(
         const bound = target.bind(unwrap(thisArg))
         await api_context.with(context, executeDOAlarm, undefined, bound, state.id)
       } finally {
-        rawState.waitUntil(exportObjectSpans([constructorConfig, config], tracker))
+        waitUntil(exportObjectSpans([constructorConfig, config], tracker))
       }
     },
   }
@@ -256,7 +256,7 @@ function instrumentMethod(
   initialiser: Initialiser,
   env: Env,
   state: DurableObjectState,
-  rawState: DurableObjectState,
+  waitUntil: DurableObjectState['waitUntil'],
   tracker: PromiseTracker,
   constructorConfig: ResolvedTraceConfig
 ) {
@@ -269,7 +269,7 @@ function instrumentMethod(
       const config = initialiser(env, trigger)
       const context = setConfig(config)
       const flush = () => {
-        rawState.waitUntil(exportObjectSpans([constructorConfig, config], tracker))
+        waitUntil(exportObjectSpans([constructorConfig, config], tracker))
       }
       const bound = (): unknown => Reflect.apply(target, doObj, argArray)
       let result: unknown
@@ -294,7 +294,7 @@ function instrumentDurableObject(
   initialiser: Initialiser,
   env: Env,
   state: DurableObjectState,
-  rawState: DurableObjectState,
+  waitUntil: DurableObjectState['waitUntil'],
   tracker: PromiseTracker,
   constructorConfig: ResolvedTraceConfig
 ) {
@@ -302,10 +302,10 @@ function instrumentDurableObject(
     get(target, prop, receiver) {
       if (prop === 'fetch') {
         const fetchFn = Reflect.get(target, prop)
-        return instrumentFetchFn(fetchFn, initialiser, env, state, rawState, tracker, constructorConfig)
+        return instrumentFetchFn(fetchFn, initialiser, env, state, waitUntil, tracker, constructorConfig)
       } else if (prop === 'alarm') {
         const alarmFn = Reflect.get(target, prop)
-        return instrumentAlarmFn(alarmFn, initialiser, env, state, rawState, tracker, constructorConfig)
+        return instrumentAlarmFn(alarmFn, initialiser, env, state, waitUntil, tracker, constructorConfig)
       } else {
         const result = Reflect.get(target, prop)
         if (typeof result === 'function') {
@@ -317,7 +317,7 @@ function instrumentDurableObject(
               initialiser,
               env,
               state,
-              rawState,
+              waitUntil,
               tracker,
               constructorConfig
             )
@@ -381,6 +381,8 @@ export function instrumentDOClass<Env = Record<string, unknown>>(doClass: DOClas
       const constructorConfig = objectInitialiser(orig_env as Record<string, unknown>, trigger)
       const context = setConfig(constructorConfig)
       const tracker = new PromiseTracker()
+      // Read before the class can replace it, see `proxyExecutionContext`.
+      const waitUntil = orig_state.waitUntil.bind(orig_state)
       const state = instrumentState(orig_state, tracker)
       const env = instrumentEnv(orig_env as Record<string, unknown>)
       const DOClassTarget = target
@@ -394,7 +396,7 @@ export function instrumentDOClass<Env = Record<string, unknown>>(doClass: DOClas
       }
       const doObj = api_context.with(context, createDO)
 
-      return instrumentDurableObject(doObj, objectInitialiser, env, state, orig_state, tracker, constructorConfig)
+      return instrumentDurableObject(doObj, objectInitialiser, env, state, waitUntil, tracker, constructorConfig)
     },
   }
   return wrap(doClass, classHandler)

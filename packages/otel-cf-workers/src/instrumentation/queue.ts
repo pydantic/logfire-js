@@ -4,7 +4,7 @@ import type { Initialiser } from '../config.js'
 import { setConfig } from '../config.js'
 import { ATTR_FAAS_TRIGGER } from '../semconv.js'
 import { unwrap, wrap } from '../wrap.js'
-import { exportSpans, proxyExecutionContext } from './common.js'
+import { exportSpans, getHandlerMember, handlerWithReceiver, proxyExecutionContext } from './common.js'
 import { instrumentEnv } from './env.js'
 import { versionAttributes } from './version.js'
 
@@ -53,7 +53,11 @@ const addEvent = (name: string, msg?: Message) => {
     attrs['queue.message_id'] = msg.id
     attrs['queue.message_timestamp'] = msg.timestamp.toISOString()
   }
-  trace.getActiveSpan()?.addEvent(name, attrs)
+  const span = trace.getActiveSpan()
+  // A handler may acknowledge a message after it has returned, when its span has ended.
+  if (span?.isRecording() === true) {
+    span.addEvent(name, attrs)
+  }
 }
 
 const proxyQueueMessage = <Q>(msg: Message<Q>, count: MessageStatusCount): Message<Q> => {
@@ -170,18 +174,19 @@ export async function executeQueueHandler(queueFn: QueueHandler, [batch, env, ct
 
 export function createQueueHandler(queueFn: QueueHandler, initialiser: Initialiser): QueueHandler {
   const queueHandler: ProxyHandler<QueueHandler> = {
-    async apply(target, _thisArg, argArray: Parameters<QueueHandler>): Promise<void> {
+    get: getHandlerMember,
+    async apply(target, thisArg, argArray: Parameters<QueueHandler>): Promise<void> {
       const [batch, orig_env, orig_ctx] = argArray
       const config = initialiser(orig_env as Record<string, unknown>, batch)
       const env = instrumentEnv(orig_env as Record<string, unknown>)
-      const { ctx, tracker } = proxyExecutionContext(orig_ctx)
+      const { ctx, tracker, waitUntil } = proxyExecutionContext(orig_ctx)
       const context = setConfig(config)
 
       try {
         const args: QueueHandlerArgs = [batch, env, ctx]
-        await api_context.with(context, executeQueueHandler, undefined, target, args)
+        await api_context.with(context, executeQueueHandler, undefined, handlerWithReceiver(target, thisArg), args)
       } finally {
-        orig_ctx.waitUntil(exportSpans(config, tracker))
+        waitUntil(exportSpans(config, tracker))
       }
     },
   }

@@ -291,6 +291,15 @@ The span of a `fetch` handler is named after its `url.path` attribute, such as `
 
 Processors in `additionalSpanProcessors` receive each span before it is exported, so edits they make in `onEnd` are part of the export.
 
+A span that has ended ignores the setters, such as `setAttribute()`, when the code of a request calls them, and writes one warning per isolate to the console. The PostProcessor, tail samplers, exporters and span processors can still use them. If you call `forceFlush()` of your own span processor in a handler, and it changes spans there, run it with tracing suppressed. `suppressTracing()` is in the `@opentelemetry/core` package, which you may have to install:
+
+```typescript
+import { context } from '@opentelemetry/api'
+import { suppressTracing } from '@opentelemetry/core'
+
+await context.with(suppressTracing(context.active()), () => processor.forceFlush())
+```
+
 ### Export requests
 
 Spans are sent when the trace they belong to completes, one request at a time for each destination. Traces that complete while a request is in flight, such as logs written in `ctx.waitUntil()` or by several calls of one Durable Object, are sent together in the next one. If more than 10,000 spans are waiting, new traces are dropped with a warning once per isolate.
