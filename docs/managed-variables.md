@@ -84,9 +84,15 @@ const resolved = await checkoutPrompt.get({ customerName: 'Ada' })
 
 A remote or local value such as `"Use @{brand_voice}@. Customer: {{customerName}}"` first expands `@{brand_voice}@`, then `defineTemplateVar().get()` renders the remaining `{{customerName}}` placeholder.
 
-Provider values compose strictly. If a selected provider value has an unresolved reference, a cycle, or an invalid referenced value, resolution falls back to the variable's code default. Code defaults also compose; if a code default has unresolved non-fatal references, those references render as empty strings and a warning is emitted.
+Provider values compose strictly. If a selected provider value has an unresolved reference, a cycle, or an invalid referenced value, resolution falls back to the variable's code default. Static code defaults also compose; if a code default has unresolved non-fatal references, those references render as empty strings and a warning is emitted.
 
-Serializable context overrides participate in composition. Overrides that cannot be serialized through the variable codec are returned verbatim for the top-level variable and are skipped with a warning when referenced from another variable.
+The result of a function default or function override is plain text. The SDK does not compose or render `@{...}@` or `{{...}}` in it, also when another variable references it. A function result can select a field through `lookup`, for example `{{lookup tones "@{tone}@"}}`, but not as a name inside a `{{...}}` tag. To use a template, put it in a static default, a static override, or a provider value, and pass the data for it as `defineTemplateVar().get()` inputs.
+
+Templates support the built-in `if`, `unless`, `each`, `with`, and `lookup` helpers. Partials, decorators, and helpers that you register on Handlebars are not available. A name that is neither a built-in helper nor an input renders as an empty string. The SDK limits the output size, loop iterations, and reference lookups of each composition and each render, and falls back to the code default when a value exceeds a limit.
+
+A regex condition does not apply to an attribute value longer than 512 characters.
+
+Serializable static context overrides participate in composition. Overrides that cannot be serialized through the variable codec are copied and returned for the top-level variable and are skipped with a warning when referenced from another variable.
 
 Use `\@{name}@` for a literal `@{name}@`.
 

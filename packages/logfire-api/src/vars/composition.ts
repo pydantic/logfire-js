@@ -1,6 +1,9 @@
 import { VariableCompositionCycleError, VariableCompositionDepthError, VariableCompositionError } from './errors'
-import { findReferencesAndErrorsInString, hasCompositionReferences, renderOnce } from './referenceSyntax'
+import { parseSerializedValue } from './json'
+import { LiteralTexts } from './literalText'
+import { findReferencesAndErrorsInString, hasCompositionReferences, renderReferences } from './referenceSyntax'
 import type { ReferenceSyntaxError } from './referenceSyntax'
+import { createTemplateContext, RenderBudget } from './templateEngine'
 import type { VariableResolutionReason } from './index'
 
 export const MAX_COMPOSITION_DEPTH = 20
@@ -18,6 +21,8 @@ export interface ComposedReference {
 
 export interface ResolvedReference {
   label?: string
+  /** The value is data: do not expand references in it. */
+  literal?: boolean
   name?: string
   reason: VariableResolutionReason
   value: string | undefined
@@ -34,11 +39,31 @@ export interface ExpandReferencesOptions {
 export interface ExpandReferencesResult {
   composedFrom: ComposedReference[]
   serializedValue: string
+  /** `serializedValue` for a later `{{...}}` pass, with tokens in place of the text that is data. */
+  template?: TemplateSource
+}
+
+export interface TemplateSource {
+  literals: LiteralTexts
+  serializedValue: string
 }
 
 export interface FindReferencesAndErrorsResult {
   errors: ReferenceSyntaxError[]
   references: string[]
+}
+
+interface ExpansionOptions {
+  budget: RenderBudget
+  literals: LiteralTexts
+  /** Every string of a value can use the same reference, so each is resolved and copied once per path. */
+  references: Map<string, Promise<ExpandedReference>>
+  strict: boolean
+}
+
+interface ExpandedReference {
+  reference: ComposedReference
+  value?: unknown
 }
 
 interface ExpandedValue {
@@ -82,16 +107,19 @@ export async function expandReferences(
     return { composedFrom: [], serializedValue }
   }
 
-  const expanded = await expandValue(
-    value,
-    resolveReference,
-    options.rootName === undefined ? [] : [options.rootName],
-    0,
-    options.strict === true
-  )
+  const budget = new RenderBudget()
+  const literals = new LiteralTexts()
+  const expanded = await expandValue(value, resolveReference, options.rootName === undefined ? [] : [options.rootName], 0, {
+    budget,
+    literals,
+    references: new Map(),
+    strict: options.strict === true,
+  })
+  const template = { literals, serializedValue: JSON.stringify(expanded.value) }
   return {
     composedFrom: dedupeComposedReferences(expanded.composedFrom),
-    serializedValue: JSON.stringify(expanded.value),
+    serializedValue: literals.restore(template.serializedValue, budget),
+    template,
   }
 }
 
@@ -167,15 +195,16 @@ async function expandValue(
   resolveReference: ResolveReference,
   stack: string[],
   depth: number,
-  strict: boolean
+  options: ExpansionOptions
 ): Promise<ExpandedValue> {
+  options.budget.spendNode()
   if (typeof value === 'string') {
-    return expandString(value, resolveReference, stack, depth, strict)
+    return expandString(value, resolveReference, stack, depth, options)
   }
   if (Array.isArray(value)) {
     const expandedItems = await Promise.all(
       value.map(async (item) => {
-        const expanded = await expandValue(item, resolveReference, stack, depth, strict)
+        const expanded = await expandValue(item, resolveReference, stack, depth, options)
         return expanded
       })
     )
@@ -186,7 +215,7 @@ async function expandValue(
   }
   if (isRecord(value)) {
     const expandedEntries = await Promise.all(
-      Object.entries(value).map(async ([key, item]) => [key, await expandValue(item, resolveReference, stack, depth, strict)] as const)
+      Object.entries(value).map(async ([key, item]) => [key, await expandValue(item, resolveReference, stack, depth, options)] as const)
     )
     const entries = expandedEntries.map(([key, expanded]) => [key, expanded.value] as const)
     const composedFrom = expandedEntries.flatMap(([, expanded]) => expanded.composedFrom)
@@ -200,21 +229,21 @@ async function expandString(
   resolveReference: ResolveReference,
   stack: string[],
   depth: number,
-  strict: boolean
+  options: ExpansionOptions
 ): Promise<ExpandedValue> {
   const referencesResult = findReferencesAndErrorsInString(value)
   const referenceNames = referencesResult.references
   if (referenceNames.length === 0) {
     return {
       composedFrom: [],
-      value: value.includes('\\@{') || referencesResult.errors.length > 0 ? renderOnce(value, {}, { strict }) : value,
+      value: value.includes('\\@{') || referencesResult.errors.length > 0 ? renderReferences(value, {}, options) : value,
     }
   }
 
   const context: Record<string, unknown> = {}
   const resolvedReferences = await Promise.all(
     referenceNames.map(async (name) => {
-      const expanded = await expandNamedReference(name, resolveReference, stack, depth, strict)
+      const expanded = await expandNamedReference(name, resolveReference, stack, depth, options)
       return expanded
     })
   )
@@ -233,10 +262,14 @@ async function expandString(
   try {
     return {
       composedFrom,
-      value: renderOnce(value, context, { strict }),
+      value: renderReferences(value, context, options),
     }
   } catch (error) {
-    throw new VariableCompositionError(`Failed to render composed variable: ${formatError(error)}`)
+    // Strict mode fails on an unresolved reference, and its name helps more than a position.
+    const unresolved =
+      options.strict && !options.budget.isExceeded() ? firstCompositionError(composedFrom, { includeSoft: true }) : undefined
+    const reason = unresolved ?? formatError(error)
+    throw new VariableCompositionError(`Failed to render composed variable: ${reason}`)
   }
 }
 
@@ -245,8 +278,24 @@ async function expandNamedReference(
   resolveReference: ResolveReference,
   stack: string[],
   depth: number,
-  strict: boolean
-): Promise<{ reference: ComposedReference; value?: unknown }> {
+  options: ExpansionOptions
+): Promise<ExpandedReference> {
+  const path = JSON.stringify([...stack, name])
+  let expanded = options.references.get(path)
+  if (expanded === undefined) {
+    expanded = expandReferenceOnPath(name, resolveReference, stack, depth, options)
+    options.references.set(path, expanded)
+  }
+  return await expanded
+}
+
+async function expandReferenceOnPath(
+  name: string,
+  resolveReference: ResolveReference,
+  stack: string[],
+  depth: number,
+  options: ExpansionOptions
+): Promise<ExpandedReference> {
   if (stack.includes(name)) {
     const error = new VariableCompositionCycleError(`Circular variable reference: ${[...stack, name].join(' -> ')}`)
     return {
@@ -262,6 +311,7 @@ async function expandNamedReference(
     }
   }
 
+  options.budget.spendLookup()
   const resolved = await resolveReference(name)
   const reference: ComposedReference = {
     fatal: false,
@@ -279,7 +329,15 @@ async function expandNamedReference(
     return { reference, value: undefined }
   }
 
-  const nested = await expandReferenceSerializedValue(name, resolved.value, resolveReference, stack, depth, strict)
+  const nested = await expandReferenceSerializedValue(
+    name,
+    resolved.value,
+    resolved.literal === true,
+    resolveReference,
+    stack,
+    depth,
+    options
+  )
   if (nested.error !== undefined) {
     reference.error = nested.error
     return { reference, value: undefined }
@@ -288,20 +346,22 @@ async function expandNamedReference(
   if (nested.composedFrom.length > 0) {
     reference.composedFrom = nested.composedFrom
   }
-  return { reference, value: nested.value }
+  return { reference, value: createTemplateContext(nested.value, options.budget, resolved.literal === true ? options.literals : undefined) }
 }
 
 async function expandReferenceSerializedValue(
   name: string,
   serializedValue: string,
+  literal: boolean,
   resolveReference: ResolveReference,
   stack: string[],
   depth: number,
-  strict: boolean
+  options: ExpansionOptions
 ): Promise<{ composedFrom: ComposedReference[]; error?: string; serializedValue: string; value?: unknown }> {
+  options.budget.assertNotExceeded()
   let parsed: unknown
   try {
-    parsed = JSON.parse(serializedValue)
+    parsed = parseSerializedValue(serializedValue)
   } catch (error) {
     return {
       composedFrom: [],
@@ -310,12 +370,12 @@ async function expandReferenceSerializedValue(
     }
   }
 
-  if (!hasReferences(parsed)) {
+  if (literal || !hasReferences(parsed)) {
     return { composedFrom: [], serializedValue, value: parsed }
   }
 
-  const expanded = await expandValue(parsed, resolveReference, [...stack, name], depth + 1, strict)
-  const expandedSerializedValue = JSON.stringify(expanded.value)
+  const expanded = await expandValue(parsed, resolveReference, [...stack, name], depth + 1, options)
+  const expandedSerializedValue = options.literals.restore(JSON.stringify(expanded.value), options.budget)
   return { composedFrom: dedupeComposedReferences(expanded.composedFrom), serializedValue: expandedSerializedValue, value: expanded.value }
 }
 
