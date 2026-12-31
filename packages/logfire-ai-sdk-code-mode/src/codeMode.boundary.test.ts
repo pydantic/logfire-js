@@ -175,6 +175,10 @@ describe('an error that only the developer can fix', () => {
     )
     const exported = JSON.stringify(spans.getFinishedSpans().map(({ attributes, events }) => ({ attributes, events })))
     expect(exported).toContain('tenant is missing')
+
+    const perCall = await runCode(code, { code: caught('lookup()') }, { context: { lookup: { userId: 'user-42' } } })
+    expect(perCall).toBe('ValueError: The application gave lookup() an invalid context, so it cannot run. Changing the code does not help.')
+    expect(JSON.stringify(spans.getFinishedSpans().map(({ events }) => events))).toContain('user-42')
   })
 })
 
