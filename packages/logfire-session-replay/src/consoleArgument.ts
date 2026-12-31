@@ -1,5 +1,3 @@
-import { truncateText } from './privacy'
-
 export const MAX_ARG_LENGTH = 1024
 export const OMITTED = '[Omitted]'
 
@@ -75,10 +73,11 @@ function encodeObject(root: object): string {
   return encode(root) ? output : OMITTED
 }
 
+// Text keeps its full length here. It is limited after scrubbing, which needs whole words.
 export function stringifyArg(value: unknown): string {
   try {
     if (typeof value === 'string') {
-      return truncateText(value, MAX_ARG_LENGTH)
+      return value
     }
     if (typeof value === 'function') {
       return '[Function]'
@@ -87,12 +86,12 @@ export function stringifyArg(value: unknown): string {
       return '[Symbol]'
     }
     if (value === null || typeof value !== 'object') {
-      return truncateText(String(value), MAX_ARG_LENGTH)
+      return String(value)
     }
     if (value instanceof Error) {
       const stack = dataProperty(value, 'stack')
       const text = typeof stack === 'string' ? stack : dataProperty(value, 'message')
-      return typeof text === 'string' ? truncateText(text, MAX_ARG_LENGTH) : OMITTED
+      return typeof text === 'string' ? text : OMITTED
     }
     return encodeObject(value)
   } catch {

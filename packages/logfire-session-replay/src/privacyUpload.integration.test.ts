@@ -776,3 +776,71 @@ it('masks button values with visible text settings on every element that has a b
   expect(visible.body).toContain('sampleB')
   expect(visible.body).not.toContain('sampleD')
 })
+
+it('masks the values of custom elements like those of inputs', async () => {
+  document.body.innerHTML = '<text-field type="password" value="sampleA" current-value="sampleB"></text-field><li value="3">visible</li>'
+  const act = () => {
+    document.querySelector('text-field')?.setAttribute('value', 'sampleC')
+    document.querySelector('text-field')?.setAttribute('current-value', 'sampleD')
+    document.body.insertAdjacentHTML('beforeend', '<text-field value="sampleE"></text-field>')
+  }
+  const masked = await recordUpload(act, { maskAllText: false })
+  expect(masked.body).not.toContain('sample')
+  expect(masked.body).toContain('"value":"*******"')
+  expect(masked.body).toContain('"value":"3"')
+  document.body.innerHTML = '<text-field value="sampleA"></text-field>'
+  const kept = await recordUpload(() => undefined, { maskAllInputs: false })
+  expect(kept.body).toContain('sampleA')
+})
+
+it.each([2, 8, 9, 30, 49, 51, 60])('reads the whole URL when a length limit falls %i characters into it', async (room) => {
+  const url = 'https://' + 'fixture'.repeat(6) + '@git.example.test/a.git'
+  const pad = (limit: number) => 'x'.repeat(limit - room - 1) + ' '
+  const { body, events } = await recordUpload(
+    (replay) => {
+      const error = new Error(pad(1024) + url + ' and more')
+      error.stack = 'Error: other\n' + pad(8192 - 13) + url + '\n    at run (/app.js:1:2)'
+      replay.captureError(error)
+      console.warn(pad(1024) + url + ' and more')
+    },
+    { captureConsole: true }
+  )
+  expect(body).not.toContain('fix')
+  const payloads = events.filter((event) => event.type === EventType.Custom).map((event) => (event.data as { payload: unknown }).payload)
+  const { message, stack } = payloads[0] as { message: string; stack: string }
+  const [argument] = (payloads[1] as { args: string[] }).args
+  for (const [text, limit] of [
+    [message, 1024],
+    [stack, 8192],
+    [argument, 1024],
+  ] as const) {
+    expect(text).toMatch(/\.\.\.\(\+\d+ chars\)$/u)
+    expect(text?.replace(/\.\.\.\(\+\d+ chars\)$/u, '').length).toBeLessThanOrEqual(limit)
+  }
+})
+
+it('leaves out a very long word at the length limit and limits text with scrubbing off', async () => {
+  const word = 'https://' + 'f'.repeat(100_000) + '@example.test/'
+  const { events } = await recordUpload(
+    (replay) => {
+      replay.captureError(new Error('before ' + word))
+      console.warn('y'.repeat(2000))
+    },
+    { captureConsole: true, scrubber: NoopScrubber, redactUrlPatterns: [] }
+  )
+  const payloads = events.filter((event) => event.type === EventType.Custom).map((event) => (event.data as { payload: unknown }).payload)
+  expect(payloads[0]).toMatchObject({ message: `before ...(+${String(word.length)} chars)` })
+  expect(payloads[1]).toMatchObject({ args: ['y'.repeat(1024) + '...(+976 chars)'] })
+})
+
+it('does not split a character at the console length limit', async () => {
+  const { events } = await recordUpload(
+    () => {
+      console.warn('x'.repeat(1023) + '\u{1F600}' + 'y'.repeat(50))
+    },
+    { captureConsole: true }
+  )
+  expect(events.find((event) => event.type === EventType.Custom)?.data).toMatchObject({
+    payload: { args: ['x'.repeat(1023) + '...(+52 chars)'] },
+  })
+})

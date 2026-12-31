@@ -3,7 +3,7 @@ import { record } from '@rrweb/record'
 import { LogfireAttributeScrubber } from '../../logfire-api/src/AttributeScrubber'
 import { findCssReplacements, maskCssDeclarationValue, maskCssImageUrls, mayHoldCssImageUrl } from './cssImageUrls'
 import type { CssReplacement } from './cssImageUrls'
-import { isChoiceControl, maskFormValue, omitChoiceState } from './formPrivacy'
+import { FORM_VALUE_ATTRIBUTES, isChoiceControl, maskFormValue, omitChoiceState } from './formPrivacy'
 import type { FormElement } from './formPrivacy'
 import { cssElementReference, isElementIdReference, mayReferenceCssUrl, redactSrcset, redactUrl, sameDocumentFragment } from './privacy'
 import type { UrlTransform } from './privacy'
@@ -537,7 +537,7 @@ function sanitizeAttributes(value: unknown, options: SnapshotOptions, node: Reco
     if (options.maskImages && typeof attributeValue === 'string' && attributeValue.length > 0 && loadsImage(element, lowerName)) {
       next = IMAGE_ONLY_ATTRIBUTE_NAMES.has(lowerName) ? '' : MASKED_IMAGE_SOURCE
       maskedImage = true
-    } else if (lowerName === 'value' && maskFormValue(element, options.maskInputs, options.maskTextAttributes)) {
+    } else if (FORM_VALUE_ATTRIBUTES.has(lowerName) && maskFormValue(element, options.maskInputs, options.maskTextAttributes)) {
       next = maskText(attributeValue)
     } else {
       next = sanitizeAttribute(lowerName, attributeValue, options)

@@ -36,7 +36,7 @@ describe('captureConsole', () => {
     }
   })
 
-  it('truncates long strings and caps argument count', () => {
+  it('caps argument count and leaves long strings for the sanitizer to limit', () => {
     const originalLog = console.log
     const passthroughLog = vi.fn()
     console.log = passthroughLog
@@ -45,29 +45,8 @@ describe('captureConsole', () => {
     try {
       console.log(...Array.from({ length: 15 }, (_value, index) => (index === 0 ? 'x'.repeat(5_000) : index)))
       const payload = emit.mock.calls[0]![1] as ConsolePayload
-      expect(payload.args).toEqual([`${'x'.repeat(1_024)}...(+3976 chars)`, '1', '2', '3', '4', '5', '6', '7', '8', '[Omitted]'])
+      expect(payload.args).toEqual(['x'.repeat(5_000), '1', '2', '3', '4', '5', '6', '7', '8', '[Omitted]'])
       expect(passthroughLog).toHaveBeenCalledTimes(1)
-    } finally {
-      stop()
-      console.log = originalLog
-    }
-  })
-
-  it('does not leave a lone surrogate when truncating an argument', () => {
-    const originalLog = console.log
-    console.log = vi.fn()
-    const emit = vi.fn()
-    const stop = captureConsole(emit)
-    try {
-      // The emoji straddles the 1024 unit boundary, so a code-unit slice would
-      // keep only its high half.
-      console.log(`${'x'.repeat(1_023)}\u{1F600}${'y'.repeat(50)}`)
-      const payload = emit.mock.calls[0]![1] as ConsolePayload
-      const arg = payload.args[0]!
-
-      expect(arg).toBe(`${'x'.repeat(1_023)}...(+52 chars)`)
-      // A lone surrogate has no UTF-8 encoding, so the round trip would not match.
-      expect(new TextDecoder().decode(new TextEncoder().encode(arg))).toBe(arg)
     } finally {
       stop()
       console.log = originalLog

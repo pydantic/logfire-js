@@ -6,6 +6,8 @@ import type { RrwebEvent, SessionReplayConfig } from './types'
 
 const MAX_ERROR_MESSAGE_LENGTH = 1024
 const MAX_ERROR_STACK_LENGTH = 8192
+// A longer word at a length limit, such as inline data, is left out instead of cleaned.
+const MAX_WORD_LENGTH = 65_536
 const SCRUBBED = '[Scrubbed]'
 
 interface TextOptions {
@@ -116,10 +118,11 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
       }
     }
   } else if (data['tag'] === CustomTag.Console && Array.isArray(fields['args'])) {
-    if (disabled) {
-      return event
-    }
     const original: unknown[] = fields['args']
+    if (disabled) {
+      const limited = original.map((arg) => (typeof arg === 'string' ? boundText(arg, MAX_ARG_LENGTH, (text) => text) : arg))
+      return { ...event, data: { ...data, payload: { ...fields, args: limited } } }
+    }
     const args = original.map((arg, index) => {
       if (typeof arg !== 'string') {
         call.sensitive = true
@@ -128,7 +131,7 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
       if (arg.length > MAX_ARG_LENGTH || arg === OMITTED) {
         call.sensitive = true
       }
-      return clean('console.args', arg, index === 0 && original.length > 1)
+      return boundText(arg, MAX_ARG_LENGTH, (text) => clean('console.args', text, index === 0 && original.length > 1))
     })
     // Inspect the rendered context without recording it or coercing application objects again.
     if (!call.sensitive && args.length > 1 && original.every((arg): arg is string => typeof arg === 'string')) {
@@ -236,9 +239,27 @@ function cleanJson(
   return output
 }
 
-// The text is cut before redaction, which bounds the work on an oversized message, and the marker is
-// added after it, so redaction never reads the marker as part of a URL that the cut ended.
-function boundText(text: string, maxLength: number, redact: (text: string) => string): string {
-  const [kept, dropped] = cutText(text, maxLength)
-  return `${redact(kept)}${truncationSuffix(dropped)}`
+// Limit the work on oversized text, but clean whole words. Half a URL can end inside its
+// credentials, where the host is not known yet. The marker is added last, so it never joins a URL.
+function boundText(text: string, maxLength: number, clean: (text: string) => string): string {
+  const end = text.length <= maxLength ? text.length : wordEnd(text, maxLength)
+  const [kept, dropped] = cutText(clean(text.slice(0, end)), maxLength)
+  return `${kept}${truncationSuffix(text.length - end + dropped)}`
+}
+
+function wordEnd(text: string, position: number): number {
+  const boundary = /[\s"<>\x60]/u
+  const limit = position + MAX_WORD_LENGTH
+  let end = position
+  while (end < text.length && end < limit && !boundary.test(text.charAt(end))) {
+    end++
+  }
+  if (end < limit) {
+    return end
+  }
+  end = position
+  while (end > 0 && !boundary.test(text.charAt(end - 1))) {
+    end--
+  }
+  return end
 }

@@ -10,6 +10,9 @@ const CHOICE_SELECTOR = [
 const STATE_FLAGS = new Set(['aria-selected', 'data-selected', 'data-state', 'data-headlessui-state'])
 const ALWAYS_PRIVATE = new Set(['checked', 'aria-checked', 'data-checked', 'selected'])
 
+// FAST components reflect the typed text to current-value.
+export const FORM_VALUE_ATTRIBUTES: ReadonlySet<string> = new Set(['value', 'current-value'])
+
 export interface FormElement {
   tagName: string
   getAttribute: (name: string) => string | undefined
@@ -36,7 +39,8 @@ export function maskFormValue(element: FormElement, maskInputs: boolean, maskTex
   if (!isField && (tagName === 'button' || LABEL_TYPES.has(element.getAttribute('type')?.toLowerCase() ?? ''))) {
     return maskText
   }
-  return maskInputs && (tagName === 'input' || isField)
+  // Component libraries copy what the user types to the host element.
+  return maskInputs && (tagName === 'input' || isField || tagName.includes('-'))
 }
 
 export function omitChoiceState(name: string, value: unknown, element: FormElement, parents?: WeakMap<Element, boolean>): boolean {

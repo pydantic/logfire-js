@@ -1120,15 +1120,16 @@ describe('startRecording', () => {
     emitFromRrweb(error)
 
     const frame = '    at load (https://app.example.test/app.js?token=secret:10:5)\n'
-    const keptFrames = Math.floor((8192 - 'Error: boom\n'.length) / frame.length)
-    const partialFrame = frame.slice(0, 8192 - 'Error: boom\n'.length - keptFrames * frame.length)
+    // The frame at the limit is read to its end, so its location survives.
+    const keptFrames = Math.ceil((8192 - 'Error: boom\n'.length) / frame.length)
+    const readLength = 'Error: boom\n'.length + keptFrames * frame.length - 1
     expect(emitted[0]).toEqual({
       ...error,
       data: {
         tag: CustomTag.Error,
         payload: {
-          message: `GET https://api.example.test/x failed ${'m'.repeat(1024 - 'GET https://api.example.test/x?token=sample failed '.length)}...(+${String(message.length - 1024)} chars)`,
-          stack: `Error: boom\n${'    at load (https://app.example.test/app.js:10:5)\n'.repeat(keptFrames)}${partialFrame.replace(/\?token=[^:]*/u, '')}...(+${String(stack.length - 8192)} chars)`,
+          message: `GET https://api.example.test/x failed ${'m'.repeat(1024 - 'GET https://api.example.test/x failed '.length)}...(+${String(message.length - '?token=sample'.length - 1024)} chars)`,
+          stack: `Error: boom\n${'    at load (https://app.example.test/app.js:10:5)\n'.repeat(keptFrames).trimEnd()}...(+${String(stack.length - readLength)} chars)`,
         },
       },
     })
