@@ -48,7 +48,7 @@ export function extractParameters(fn: InstrumentableFunction): DeclaredParameter
       text += '""'
     } else if (depth === 0) {
       if (character === '=') {
-        const name = /^(?:async\s+)?([\p{ID_Start}$_][\p{ID_Continue}$]*)\s*$/u.exec(text)?.[1]
+        const name = /^(?:async\s+)?([\p{ID_Start}$_][\p{ID_Continue}$]*)\s*$/u.exec(decodeEscapes(text))?.[1]
         return name === undefined ? undefined : [{ isRest: false, name }]
       }
       if (character === '(') {
@@ -76,8 +76,15 @@ export function extractParameters(fn: InstrumentableFunction): DeclaredParameter
   return undefined
 }
 
+/** Source code can spell a name with escapes, and some build tools do that for letters outside ASCII. */
+function decodeEscapes(text: string): string {
+  return text.replaceAll(/\\u(?:([\da-f]{4})|\{0*((?:10|[\da-f])?[\da-f]{1,4})\})/giu, (_match, short?: string, long?: string) =>
+    String.fromCodePoint(Number.parseInt(short ?? long ?? '0', 16))
+  )
+}
+
 function parseParameter(parameter: string): DeclaredParameter {
-  const text = parameter.trim()
+  const text = decodeEscapes(parameter.trim())
   const match = /^(\.\.\.)?\s*([\p{ID_Start}$_][\p{ID_Continue}$]*)?/u.exec(text)
   // The names after a default value that cannot be read are missing from the text.
   const isComplete = text.split('{').length === text.split('}').length

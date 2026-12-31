@@ -51,6 +51,7 @@ test.each<[string, unknown, unknown]>([
   ['{ "password": p }', { password: 'abc' }, { password: HIDDEN }],
   ['{ id }', { id: 1, password: 1234 }, { id: 1, password: 1234 }],
   ['{ p: password }', { p: 'abc', password: 'x' }, undefined],
+  ['{ p: pass\\u0077ord }', { p: 'abc' }, undefined],
   ['{ "p": password }', { p: 'abc' }, undefined],
   ['{ credentials: [user, password] }', { credentials: ['ada', 'abc'] }, undefined],
   ['{ items: [password] }', { items: ['abc'] }, undefined],
@@ -86,4 +87,10 @@ test('leaves out an argument that cannot be read', () => {
   const { proxy, revoke } = Proxy.revocable({}, {})
   revoke()
   expect(nameArguments(({ id }: { id?: string }) => id, [proxy], true)).toEqual({})
+})
+
+test('protects an argument whose name is spelled with escapes', () => {
+  const fn = () => 1
+  fn.toString = () => String.raw`(my\u005fpassword, pass\u{77}ord) => 1`
+  expect(serializeAttributes(nameArguments(fn, ['abc', 'abc'], true))).toMatchObject({ my_password: HIDDEN, password: HIDDEN })
 })
