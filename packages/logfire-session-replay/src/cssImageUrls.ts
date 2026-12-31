@@ -184,6 +184,8 @@ interface Frame {
   /** Whether the frame holds declarations and rules, rather than part of a value or a prelude. */
   rules: boolean
   fontFace: boolean
+  /** Whether the frame holds a selector, where `.png` is a class. */
+  selector: boolean
 }
 
 // A CSS tokenizer after CSS Syntax Level 3, with one stack for blocks and functions. Each character is
@@ -262,7 +264,7 @@ class CssUrlScanner {
       } else {
         const fontFace = this.atRule?.name === 'font-face' && this.tokens === 1
         this.endPrelude(start)
-        this.frames.push({ close: '}', context: 'text', fontFace, rules: true })
+        this.frames.push({ close: '}', context: 'text', fontFace, rules: true, selector: false })
         this.startStatement()
         return
       }
@@ -302,8 +304,8 @@ class CssUrlScanner {
     this.tokens++
   }
 
-  private push(close: string, context: StringContext): void {
-    this.frames.push({ close, context, fontFace: false, rules: false })
+  private push(close: string, context: StringContext, selector = this.frames.at(-1)?.selector ?? false): void {
+    this.frames.push({ close, context, fontFace: false, rules: false, selector })
   }
 
   // Each frame stores its context when it opens, so a deep nesting is not searched for each string.
@@ -432,6 +434,11 @@ class CssUrlScanner {
     }
   }
 
+  private namesClassOrLayer(): boolean {
+    const atRule = this.atRule?.name
+    return atRule === 'scope' || atRule === 'layer' || this.frames.at(-1)?.selector === true
+  }
+
   // A number or a hash cannot start a function, so what follows is not a value the browser reads.
   private rejectCall(): void {
     this.malformed ||= this.css[this.position] === '('
@@ -445,7 +452,7 @@ class CssUrlScanner {
         this.firstName = name
       }
       if (this.masks()) {
-        const isExtension = this.css[start - 1] === '.' && IMAGE_EXTENSION_PATTERN.test(name)
+        const isExtension = this.css[start - 1] === '.' && IMAGE_EXTENSION_PATTERN.test(name) && !this.namesClassOrLayer()
         this.holdsPath ||= isExtension || (this.property !== undefined && name.length > 4 && URL_LIKE_PATTERN.test(name))
       }
       return
@@ -459,7 +466,7 @@ class CssUrlScanner {
       // An escape or a missing space can join a word with `url`, which leaves an unquoted URL as text.
       this.malformed ||= this.masks()
     }
-    this.push(')', this.functionContext(name))
+    this.push(')', this.functionContext(name), name === 'selector' || undefined)
   }
 
   private functionContext(name: string): StringContext {

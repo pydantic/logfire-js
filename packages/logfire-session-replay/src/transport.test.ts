@@ -414,7 +414,8 @@ describe('ReplayTransport full mode', () => {
       const transport = new ReplayTransport({ ...makeConfig(fetchImpl), ...config }, 'sess-user', 'full', null, immediateCompression())
       for (let index = 0; index < chunks; index++) {
         between?.(index)
-        transport.add(index === 0 ? fullSnapshot : click)
+        // Replay starts each user from a snapshot.
+        transport.add(fullSnapshot)
         // eslint-disable-next-line no-await-in-loop -- each flush must produce its own chunk before the user changes.
         await transport.flush()
       }
@@ -812,6 +813,55 @@ describe('ReplayTransport full mode', () => {
       expect(calls.flatMap((call) => decodeBody(call.init.body).events.map((event) => event.type))).toEqual(expected)
       expect(onError).not.toHaveBeenCalled()
     })
+
+    it('takes a snapshot when the first event after a flush belongs to another user', async () => {
+      vi.useFakeTimers()
+      try {
+        const { calls, fetchImpl } = recordingFetch()
+        let user = { id: 'user-a' }
+        const transport: ReplayTransport = new ReplayTransport(
+          { ...makeConfig(fetchImpl), getUser: () => user, now: () => Date.now() },
+          'sess-change-after-flush',
+          'full',
+          null,
+          immediateCompression(),
+          {},
+          {
+            takeFullSnapshot: () => {
+              transport.add(meta)
+              transport.add(fullSnapshot)
+            },
+          }
+        )
+        transport.add(fullSnapshot)
+        await transport.flush()
+        user = { id: 'user-b' }
+        transport.add(click)
+        await vi.advanceTimersByTimeAsync(0)
+        transport.add(click)
+        await transport.flush()
+        const chunks = calls.map((call) => decodeBody(call.init.body))
+        expect(chunks.map((chunk) => [chunk.meta.user?.id, chunk.events])).toEqual([
+          ['user-a', [fullSnapshot]],
+          ['user-b', [meta, fullSnapshot, click]],
+        ])
+        transport.discard()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('never mixes two known users, whatever the order of calls', async () => {
+      vi.useFakeTimers()
+      try {
+        for (let run = 0; run < 600; run++) {
+          // eslint-disable-next-line no-await-in-loop -- the runs share the fake clock.
+          expect({ mixed: await mixedUsers(run), run }).toEqual({ mixed: [], run })
+        }
+      } finally {
+        vi.useRealTimers()
+      }
+    }, 30_000)
 
     it('starts no request when the last read of the user withdraws the recording', async () => {
       const { calls, fetchImpl } = recordingFetch()
@@ -3585,3 +3635,108 @@ describe('ReplayTransport background delivery', () => {
     expect(compressedBytes).toBeLessThan(2.5 * 1_000_000)
   })
 })
+
+/** Runs calls in a random order with a fixed seed, and returns what one known user got from another. */
+async function mixedUsers(seed: number): Promise<string[]> {
+  let state = seed * 7_919 + 1
+  const random = (limit: number) => {
+    state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+    return Math.floor(state / 256) % limit
+  }
+  const { calls, fetchImpl } = recordingFetch()
+  const users = [undefined, 'user-a', 'user-b', 'user-c']
+  let user = users[random(users.length)]
+  // Replay cannot see a user who signs in and out between two reads.
+  let period = 0
+  const seen = new Set<number>()
+  const recorded: { period: number; user: string | undefined }[] = []
+  const nested: (() => unknown)[] = []
+  const add = (type: number) => {
+    recorded.push({ period, user })
+    transport.add({ data: { index: recorded.length - 1 }, timestamp: Date.now(), type })
+  }
+  const snapshot = () => {
+    add(meta.type)
+    add(fullSnapshot.type)
+  }
+  const transport: ReplayTransport = new ReplayTransport(
+    {
+      ...makeConfig(fetchImpl),
+      getUser: () => {
+        nested.pop()?.()
+        seen.add(period)
+        return user === undefined ? undefined : { id: user }
+      },
+      minSessionDurationMs: seed % 5 === 0 ? 3_000 : 0,
+      now: () => Date.now(),
+      ...(seed % 2 === 0 ? { headers: async () => Promise.resolve({}) } : {}),
+      ...(seed % 7 === 0 ? { maxBufferBytes: 200 } : {}),
+    },
+    `sess-random-${String(seed)}`,
+    seed % 3 === 0 ? 'buffer' : 'full',
+    null,
+    immediateCompression(),
+    {},
+    { takeFullSnapshot: snapshot }
+  )
+  const event = () => {
+    add(click.type)
+  }
+  const change = () => {
+    user = users[random(users.length)]
+    period++
+  }
+  const quiet = [event, event, async () => transport.flush(), async () => transport.flush({ background: true })]
+  const actions = [
+    ...quiet,
+    change,
+    change,
+    snapshot,
+    async () => transport.flush({ keepalive: true }),
+    async () => transport.triggerFlush(),
+    () => transport.discardOtherUser(),
+    () => transport.discardOtherUser(true),
+  ]
+  const pending: unknown[] = []
+  transport.start()
+  snapshot()
+  for (let step = 0; step < 25; step++) {
+    if (random(4) === 0) {
+      const callback = quiet[random(quiet.length)]
+      nested.push(() => pending.push(callback?.()))
+    }
+    pending.push(actions[random(actions.length)]?.())
+    if (random(2) === 0) {
+      // eslint-disable-next-line no-await-in-loop -- the steps follow each other in time.
+      await vi.advanceTimersByTimeAsync(random(4) * 1_000)
+    }
+  }
+  nested.length = 0
+  pending.push(transport.shutdown())
+  await vi.advanceTimersByTimeAsync(60_000)
+  await Promise.all(pending)
+
+  const mixed: string[] = []
+  let pageUser: string | undefined
+  const chunks = calls.map((call) => decodeBody(call.init.body)).sort((a, b) => a.meta.seq - b.meta.seq)
+  for (const chunk of chunks) {
+    for (const { data, type } of chunk.events) {
+      const { index } = data as { index: number }
+      const source = recorded[index]
+      if (type === meta.type) {
+        pageUser = undefined
+      }
+      if (source?.user === undefined || !seen.has(source.period)) {
+        continue
+      }
+      if (chunk.meta.user !== undefined && chunk.meta.user.id !== source.user) {
+        mixed.push(`event ${String(index)} of ${source.user} sent as ${chunk.meta.user.id}`)
+      }
+      if (pageUser !== undefined && pageUser !== source.user) {
+        mixed.push(`event ${String(index)} of ${source.user} applied to the page of ${pageUser}`)
+      }
+      pageUser = source.user
+    }
+  }
+  return mixed
+}

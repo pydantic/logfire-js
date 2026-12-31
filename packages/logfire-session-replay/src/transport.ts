@@ -135,9 +135,8 @@ export class ReplayTransport {
   private lastObservedTimestamp: number | undefined
   private refreshingMinimumSnapshot = false
   private minimumRefreshFailedAt: number | undefined
-  // The user whose events the buffer holds, as an opaque key. Undefined while nobody is known.
-  private bufferOwner: string | undefined
-  private samplingOwner = false
+  // The known user whose page the recording holds, as an opaque key, whether its events are buffered or sent.
+  private owner: string | undefined
   private readingUser = false
   private capturingIdentity: 'flush' | 'final' | undefined
   private mode: 'full' | 'buffer'
@@ -222,7 +221,7 @@ export class ReplayTransport {
     }
     const eventBytes = estimateBytes(event)
     if (this.startsBuffer(event)) {
-      this.sampleBufferOwner()
+      this.readOwnerFor(event)
     }
     if (this.resyncPending) {
       this.addDuringResync(event, eventBytes)
@@ -295,7 +294,12 @@ export class ReplayTransport {
     if (event.type === EventType.Meta && this.mode === 'full' && this.buffer.length > 0) {
       this.flushAndReport()
       if (this.buffer.length === 0) {
-        this.sampleBufferOwner()
+        this.readOwnerFor(event)
+        // eslint-disable-next-line typescript/no-unnecessary-condition -- reading the user can restart the recording.
+        if (this.resyncPending) {
+          this.addDuringResync(event, eventBytes)
+          return
+        }
       }
     }
     this.buffer.push(event)
@@ -312,30 +316,28 @@ export class ReplayTransport {
     }
   }
 
-  // The callback can log to the captured console, which adds an event before this one is stored.
-  private sampleBufferOwner(): void {
-    if (this.samplingOwner) {
+  private readOwnerFor(event: RrwebEvent): void {
+    // The callback that reads the user can record events, and the read in progress decides about them.
+    if (this.readingUser) {
       return
     }
-    this.samplingOwner = true
-    try {
-      this.bufferOwner = this.currentOwner()
-    } finally {
-      this.samplingOwner = false
+    const { identity } = this.readUser()
+    // A snapshot depends on nothing recorded before it, so it can also start an anonymous recording.
+    if (isAnchor(event) && (this.buffer.length === 0 || !this.isStreaming())) {
+      this.owner = this.ownerOf(identity)
     }
   }
 
   /** Whether add() keeps none of the events it already holds once it takes this one. */
   private startsBuffer(event: RrwebEvent): boolean {
-    const isAnchor = event.type === EventType.Meta || event.type === EventType.FullSnapshot
     if (this.resyncPending) {
-      return isAnchor
+      return isAnchor(event)
     }
     if (this.refreshingMinimumSnapshot) {
       return false
     }
-    if (this.mode === 'buffer' || this.held || !this.minimumDurationSatisfied || this.awaitingBinding) {
-      return isAnchor
+    if (!this.isStreaming()) {
+      return isAnchor(event)
     }
     return this.buffer.length === 0
   }
@@ -442,16 +444,13 @@ export class ReplayTransport {
     this.capturingIdentity = options.final === true ? 'final' : 'flush'
     let identity: ChunkIdentity
     try {
-      identity = this.snapshotIdentity()
+      ;({ identity } = this.readUser())
     } finally {
       this.capturingIdentity = outerCapture
     }
-    // The callbacks can also stop or discard the recording.
+    // The callbacks can also stop or discard the recording, and another user empties the buffer.
     // eslint-disable-next-line typescript/no-unnecessary-condition -- the callbacks can change it since the check above.
     if (this.closed || this.buffer.length === 0) {
-      return
-    }
-    if (this.discardOtherUser(false, identity)) {
       return
     }
     // Overflow mutations were dropped to keep the pre-minimum buffer bounded.
@@ -481,7 +480,7 @@ export class ReplayTransport {
       if (seq === undefined) {
         return
       }
-      await this.trackLifecycle(this.deliverLifecycle(eventChunks, seq, sessionId, identity, this.bufferOwner))
+      await this.trackLifecycle(this.deliverLifecycle(eventChunks, seq, sessionId, identity, this.owner))
       return
     }
 
@@ -658,38 +657,62 @@ export class ReplayTransport {
   }
 
   /**
-   * Drop events of an earlier user, because an upload carries the credentials and the identity of
-   * the current one. Signing in from an anonymous visit, or signing out, is not a change of user.
-   * Returns whether events were dropped, in which case a new full snapshot restarts the recording.
+   * Check for a change of user now. Returns whether one restarted the recording. `snapshotNow` is for
+   * an event that must not wait for the snapshot.
    */
-  discardOtherUser(snapshotNow = false, identity?: ChunkIdentity): boolean {
-    if (this.closed) {
+  discardOtherUser(snapshotNow = false): boolean {
+    // The callback that reads the user can report an error, which asks for the user again.
+    if (this.closed || this.readingUser) {
       return false
     }
     // An id that differs on every read must not make each error snapshot the page.
     const now = this.config.now()
     const takeNow =
       snapshotNow && (this.lastImmediateSnapshotAt === undefined || now - this.lastImmediateSnapshotAt >= USER_CHANGE_SNAPSHOT_INTERVAL_MS)
-    if (this.buffer.length === 0) {
-      if (takeNow && this.userSnapshotTimer !== undefined) {
-        this.lastImmediateSnapshotAt = now
-        this.takeUserSnapshot()
+    const restarted = this.holdsPage() && this.readUser().restarted
+    if (takeNow && this.userSnapshotTimer !== undefined && this.buffer.length === 0) {
+      this.lastImmediateSnapshotAt = now
+      this.takeUserSnapshot()
+    }
+    return restarted
+  }
+
+  /**
+   * The only place that reads the user, so each read also decides who owns the recording. An upload
+   * carries the credentials and the identity of the current user, and its events apply to the page that
+   * the last snapshot recorded. So when another known user takes over, the buffered events are dropped
+   * and a new snapshot restarts the recording. Signing in from an anonymous visit, or signing out, is
+   * not a change of user.
+   */
+  private readUser(): { identity: ChunkIdentity; restarted: boolean } {
+    const identity = this.snapshotIdentity()
+    const owner = this.ownerOf(identity)
+    if (!isOtherOwner(this.owner, owner)) {
+      if (this.owner === undefined || owner?.startsWith(USER_OWNER_PREFIX) === true) {
+        this.owner = owner
       }
-      return false
+      return { identity, restarted: false }
     }
-    // The callback that reads the user can report an error, which asks for the user again.
-    if (identity === undefined && this.readingUser) {
-      return false
+    const restarted = !this.closed && this.holdsPage()
+    this.owner = owner
+    if (restarted) {
+      this.restartForUser()
     }
-    const owner = this.currentOwner(identity)
-    if (!isOtherOwner(this.bufferOwner, owner)) {
-      if (this.bufferOwner === undefined || owner?.startsWith(USER_OWNER_PREFIX) === true) {
-        this.bufferOwner = owner
-      }
-      return false
-    }
-    this.bufferOwner = owner
-    if (this.mode === 'full' && this.minimumDurationSatisfied && !this.held && !this.awaitingBinding) {
+    return { identity, restarted }
+  }
+
+  /** Whether events are sent as they come, so the server holds the page that the next ones apply to. */
+  private isStreaming(): boolean {
+    return this.mode === 'full' && this.minimumDurationSatisfied && !this.held && !this.awaitingBinding
+  }
+
+  /** Whether the next events depend on something recorded earlier. Otherwise a snapshot comes first anyway. */
+  private holdsPage(): boolean {
+    return this.buffer.length > 0 || (this.owner !== undefined && this.isStreaming() && !this.resyncPending)
+  }
+
+  private restartForUser(): void {
+    if (this.isStreaming()) {
       this.resyncPending = true
       this.clearScheduledFlush()
     }
@@ -699,13 +722,7 @@ export class ReplayTransport {
     this.heldBufferIncomplete ||= this.held
     this.bindingBufferIncomplete ||= this.awaitingBinding
     this.minimumBufferIncomplete ||= !this.minimumDurationSatisfied
-    if (takeNow) {
-      this.lastImmediateSnapshotAt = now
-      this.takeUserSnapshot()
-    } else {
-      this.scheduleUserSnapshot()
-    }
-    return true
+    this.scheduleUserSnapshot()
   }
 
   // Apart from the timer for lost chunks, whose long interval protects a failing endpoint.
@@ -750,7 +767,7 @@ export class ReplayTransport {
     }
   }
 
-  private currentOwner({ distinctId, user } = this.snapshotIdentity()): string | undefined {
+  private ownerOf({ distinctId, user }: ChunkIdentity): string | undefined {
     if (user !== undefined) {
       return `${USER_OWNER_PREFIX}${user.id}`
     }
@@ -895,7 +912,7 @@ export class ReplayTransport {
       events,
       hasFullSnapshot: events.some((event) => event.type === EventType.FullSnapshot),
       identity,
-      owner: this.bufferOwner,
+      owner: this.owner,
       reachedFetch: false,
       attempting: false,
       background,
@@ -1448,7 +1465,7 @@ export class ReplayTransport {
       const headers = await raceAbort(this.getUploadHeaders(), controller.signal)
       // The callbacks return the current credentials, and the user can change while they resolve.
       const resolvesCredentials = this.config.headers !== undefined || typeof this.config.token === 'function'
-      const userChanged = resolvesCredentials && isOtherOwner(upload.owner, this.currentOwner())
+      const userChanged = resolvesCredentials && isOtherOwner(upload.owner, this.ownerOf(this.readUser().identity))
       // Consent can be withdrawn while the callbacks above run, and then no request may start.
       if (this.withdrawn) {
         throw markSdkInternalError(new Error('replay upload withdrawn before it started'))
@@ -1705,6 +1722,10 @@ function isRetryableStatus(status: number): boolean {
 class UserChangedError extends Error {}
 
 const USER_OWNER_PREFIX = 'user:'
+
+function isAnchor(event: RrwebEvent): boolean {
+  return event.type === EventType.Meta || event.type === EventType.FullSnapshot
+}
 
 /**
  * A user id and a distinct id cannot be compared: the second can also name an anonymous visitor, so

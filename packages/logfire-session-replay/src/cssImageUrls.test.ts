@@ -173,6 +173,13 @@ describe('maskCssImageUrls', () => {
     )
   })
 
+  it('keeps class and layer names that look like an image extension', () => {
+    const css =
+      '.a{content:"x"}@supports selector(.png){a{color:red}}@supports selector(:is(a.svg, b)){a{color:red}}@scope (.ico) to (.gif){a{color:red}}@layer base.webp{a{color:red}}'
+    expect(mask(css)).toBe(css)
+    expect(mask('.a{content:"x"}@supports (a.png){a{color:red}}')).toBe('.a{content:"x"}@supports{a{color:red}}')
+  })
+
   it('masks URL strings with spaces, relative paths, and escaped names in custom properties', () => {
     expect(mask('.a{--avatar:"/files/my photo.png?sig=1"}')).toBe('.a{--avatar:"MASKED"}')
     expect(mask('.a{--avatar:"uploads/7f3a"}')).toBe('.a{--avatar:""}')
