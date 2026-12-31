@@ -1,8 +1,12 @@
 import { ROOT_CONTEXT } from '@opentelemetry/api'
 import type { ReadableSpan, Span } from '@opentelemetry/sdk-trace-web'
-import { describe, expect, it } from 'vite-plus/test'
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import { BrowserUrlSpanProcessor } from './BrowserUrlSpanProcessor'
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
 
 describe('BrowserUrlSpanProcessor', () => {
   it('strips page and request secrets, including attributes added after span start', () => {
@@ -84,8 +88,6 @@ describe('BrowserUrlSpanProcessor', () => {
       cut: '{"page.url":"/a?code=K7',
       request: JSON.stringify({ 'page.url': 'https://a.example/a?code=K7Q2', nested: [{ 'image.url': '/b#top' }], url: '/c?d=1' }),
       unchanged: '{ "page.url": "/a" }',
-      withoutUrl: '{"avatar.url":null,"retry.url":3,"has.url":false,"url.full":null}',
-      withList: '{"page.url":["/a?code=K7Q2"],"id":1}',
     }
     const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
     new BrowserUrlSpanProcessor().onEnd(span)
@@ -93,9 +95,47 @@ describe('BrowserUrlSpanProcessor', () => {
       cut: '[REDACTED]',
       request: JSON.stringify({ 'page.url': 'https://a.example/a', nested: [{ 'image.url': '/b' }], url: '/c?d=1' }),
       unchanged: '{ "page.url": "/a" }',
-      withoutUrl: '{"avatar.url":null,"retry.url":3,"has.url":false,"url.full":null}',
-      withList: '{"id":1}',
     })
+  })
+
+  it.each([
+    ['values that are not text', { 'avatar.url': null, 'retry.url': 3, 'has.url': false, 'url.full': '' }],
+    ['a list', { 'page.url': ['/a', 'https://a.example/b', 7, null, 'user:42'] }],
+    ['an object', { 'avatar.url': { alt: 'Is this ok? yes', size: { width: 64 }, small: 'https://a.example/s' } }],
+    ['empty containers', { 'http.referrer': {}, 'page.url': [] }],
+  ])('keeps %s under a URL name inside serialized objects', (_name, value) => {
+    const request = JSON.stringify(value)
+    const attributes = { 'logfire.msg': 'rendered', 'logfire.msg_template': 'sent {request}', request }
+    const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(attributes).toEqual({ 'logfire.msg': 'rendered', 'logfire.msg_template': 'sent {request}', request })
+  })
+
+  it('reads deeply nested URL names once', () => {
+    const depth = 500
+    const request = `${'{"a.url":'.repeat(depth)}"/a?q=1"${'}'.repeat(depth)}`
+    const attributes = { request }
+    const parse = vi.spyOn(JSON, 'parse')
+    const stringify = vi.spyOn(JSON, 'stringify')
+    const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(attributes.request).toBe(request.replace('?q=1', ''))
+    expect(parse.mock.calls.length + stringify.mock.calls.length).toBe(2)
+  })
+
+  it('applies the policy to the text inside a list or an object under a URL name', () => {
+    const request = JSON.stringify({
+      'avatar.url': { alt: 'Why? See https://u:p@a.example/?q=1', small: 'https://a.example/s?q=1', sizes: [{ large: '/l#top' }] },
+      'page.url': ['/a?q=1', 'next?q=1', 'myapp://open?q=1', 'myapp://u:p@open/a', 'https:u:p@a.example/b', 5],
+    })
+    const attributes = { 'logfire.msg': 'rendered', 'logfire.msg_template': 'sent {request}', request }
+    const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
+    new BrowserUrlSpanProcessor().onEnd(span)
+    expect(JSON.parse(attributes.request)).toEqual({
+      'avatar.url': { alt: 'Why? See https://a.example/', small: 'https://a.example/s', sizes: [{ large: '/l' }] },
+      'page.url': ['/a', 'next', '[REDACTED]', '[REDACTED]', 'https://a.example/b', 5],
+    })
+    expect(attributes['logfire.msg']).toBe('sent {request}')
   })
 
   it.each([
@@ -125,6 +165,8 @@ describe('BrowserUrlSpanProcessor', () => {
     ['a relative path', 'to {http.target}', { 'http.target': 'users/1' }],
     ['an object whose URL has no path', 'sent {request}', { request: '{ "url.full": "https://a.example" }' }],
     ['a URL object with nothing to remove', 'to {url.full}', { 'url.full': '"https://a.example/a"' }],
+    ['a number under a URL name', 'to {retry.url}', { 'retry.url': 3 }],
+    ['a boolean under a URL name', 'to {has.url}', { 'has.url': false }],
     ['another field with a longer name', 'to {url.fuller}', { 'url.full': '/a?x=1', 'url.fuller': '/a?x=1' }],
     ['no URL attribute', 'see {link}', { link: 'https://a.example/?page=2' }],
     ['an object with nothing to remove', 'sent {request}', { request: '{"url.full":"/a","id":1}' }],

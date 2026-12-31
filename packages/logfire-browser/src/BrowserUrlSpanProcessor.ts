@@ -140,8 +140,49 @@ function hasRemovedPart(recorded: string): boolean {
   return sanitized === REDACTED || /[?#]/u.test(value) || value.split('@').length !== sanitized.split('@').length
 }
 
+/**
+ * A list or an object under a URL name can hold other data next to its URLs. Text with spaces is not
+ * a URL, and the text policy leaves out URLs that are relative or have the scheme of an application.
+ */
+function sanitizeTextUnderUrlName(value: string): string {
+  const text = sanitizeText(value)
+  const colon = text.indexOf(':')
+  const canHoldRemovedPart = /[?#]/u.test(text) || (colon !== -1 && text.includes('@', colon))
+  return canHoldRemovedPart && !/\s/u.test(text) ? sanitizeUrlAttribute(value) : text
+}
+
 const REMOVED_URL_KEYS = new Set(['url.query', 'url.fragment'])
 const NESTED_URL_PATTERN = /"(?:[^"]*\.url|url\.full|http\.target|http\.referrer|url\.query|url\.fragment)"\s*:/gu
+
+interface NestedUrls {
+  isChanged: boolean
+  names: number
+}
+
+function sanitizeMember(key: string, value: unknown, isUnderUrlName: boolean, found: NestedUrls): unknown {
+  const isUrl = isUrlAttribute(key)
+  if (isUrl) {
+    found.names += 1
+  }
+  if (typeof value === 'string') {
+    let sanitized = value
+    if (isUrl) {
+      sanitized = hasRemovedPart(value) ? sanitizeUrlAttribute(value) : value
+    } else if (isUnderUrlName) {
+      sanitized = sanitizeTextUnderUrlName(value)
+    }
+    found.isChanged ||= sanitized !== value
+    return sanitized
+  }
+  if (Array.isArray(value)) {
+    return value.map((item: unknown) => sanitizeMember('', item, isUnderUrlName || isUrl, found))
+  }
+  if (typeof value !== 'object' || value === null) {
+    return value
+  }
+  const kept = Object.entries(value).filter(([name]) => !REMOVED_URL_KEYS.has(name))
+  return Object.fromEntries(kept.map(([name, item]) => [name, sanitizeMember(name, item, isUnderUrlName || isUrl, found)]))
+}
 
 /**
  * `logfire` serializes objects before a span starts, so the policy reads the URL keys inside
@@ -151,26 +192,12 @@ function sanitizeNestedUrls(value: string): string {
   if (!/^\s*[[{]/u.test(value) || value.search(NESTED_URL_PATTERN) === -1) {
     return value
   }
-  // Parsing drops duplicate members, so a member that is not visited needs a rewrite too.
-  let unchanged = 0
   try {
-    const parsed: unknown = JSON.parse(value, (key, item: unknown) => {
-      if (REMOVED_URL_KEYS.has(key)) {
-        return undefined
-      }
-      if (!isUrlAttribute(key)) {
-        return item
-      }
-      if (typeof item === 'object' && item !== null) {
-        return undefined
-      }
-      if (typeof item === 'string' && hasRemovedPart(item)) {
-        return sanitizeUrlAttribute(item)
-      }
-      unchanged += 1
-      return item
-    })
-    return unchanged === value.match(NESTED_URL_PATTERN)?.length ? value : JSON.stringify(parsed)
+    const found: NestedUrls = { isChanged: false, names: 0 }
+    const sanitized = sanitizeMember('', JSON.parse(value), false, found)
+    // Fewer names than in the text means that a member was removed, by the policy or as a duplicate.
+    const isComplete = found.names === value.match(NESTED_URL_PATTERN)?.length
+    return isComplete && !found.isChanged ? value : JSON.stringify(sanitized)
   } catch {
     return REDACTED
   }
@@ -191,7 +218,7 @@ function isChangedByPolicy(key: string, value: unknown): boolean {
     return true
   }
   if (isUrlAttribute(key)) {
-    return typeof value !== 'string' || hasRemovedPart(value)
+    return typeof value === 'string' ? hasRemovedPart(value) : typeof value === 'object'
   }
   return typeof value === 'string' && urlPolicy(key, value)(value) !== value
 }
