@@ -267,19 +267,19 @@ it('applies the URL policy of configureFrontend() to every copy of a recorded UR
 })
 
 it.each([
-  ['{url.full}', { url: { full: 'https://shop.example/cb?access_token=K7Q2' } }],
+  ['{url.full}', { url: { full: 'https://shop.example/cb?state=K7Q2' } }],
   ['{url.full}', { url: { full: 'https://shop.example/cb?page=K7Q2' } }],
   ['{url.full=}', { url: { full: 'https://K7Q2:pass@shop.example/cb' } }],
   ['{url.full}', { url: { full: new URL('https://shop.example/cb?page=K7Q2') } }],
   ['{url.full}', { url: { full: ['https://shop.example/cb', 'https://shop.example/cb?page=K7Q2'] } }],
-  ['{url.query}', { url: { query: 'access_token=K7Q2' } }],
+  ['{url.query}', { url: { query: 'state=K7Q2' } }],
   ['{url.fragment}', { url: { fragment: 'K7Q2' } }],
   ['{url.query.code}', { url: { query: { code: 'K7Q2' } } }],
-  ['{http.url}', { http: { method: 'GET', url: '/cb?access_token=K7Q2' } }],
+  ['{http.url}', { http: { method: 'GET', url: '/cb?state=K7Q2' } }],
   ['{http.target}', { http: { target: '/cb?page=K7Q2' } }],
   ['{http.referrer}', { http: { referrer: 'https://shop.example/#K7Q2' } }],
   ['{page.url}', { page: { url: 'https://shop.example/cb?page=K7Q2' } }],
-  ['{request.url.full}', { request: { url: { full: 'https://shop.example/cb?access_token=K7Q2' } } }],
+  ['{request.url.full}', { request: { url: { full: 'https://shop.example/cb?state=K7Q2' } } }],
   ['{page.url.hash}', { page: { url: { hash: '#K7Q2' } } }],
   ['{page.url.raw}', { page: { url: { raw: 'https://shop.example/cb?page=K7Q2' } } }],
   ['{pages.0.url}', { pages: [{ url: 'https://shop.example/cb?page=K7Q2' }] }],
@@ -296,6 +296,12 @@ it.each([
   ['{http.method}', { http: { method: 'GET', url: '/cb?page=2' } }, 'GET'],
   ['{http.url}', { http: { url: null } }, 'null'],
   ['{page.url.title}', { page: { url: { title: 'What is new?' } } }, 'What is new?'],
+  ['{url.full}', { url: { full: 'https://shop.example/password/a' } }, 'https://shop.example/password/a'],
+  ['{url.full}#{id}', { id: 3, url: { full: '/a' } }, '/a#3'],
+  ['{url.full}? {id}', { id: 3, url: { full: '/a' } }, '/a? 3'],
+  ['{url.full} {email}', { email: 'a@b.example', url: { full: '/a' } }, '/a a@b.example'],
+  ['{page.url.time:.1f}', { page: { url: { time: 1.234 } } }, '1.2'],
+  ['{page.url.title}', { page: { url: { title: '#1 product' } } }, '#1 product'],
   ['{url.port}', { url: { full: 'https://shop.example/cb?page=2', port: 8443 } }, '8443'],
   ['{page.url}', { page: { url: 'https://shop.example/a@b' } }, 'https://shop.example/a@b'],
   ['{page.url}', { page: { url: ['/a', '/b'] } }, '/a,/b'],
@@ -309,19 +315,55 @@ it.each([
   expect(exporters.sent.map((span) => span.attributes['logfire.msg'])).toEqual([`opened ${expected}`])
 })
 
-it.each(['{url.full}', '{url.full} page', '{url.full}{id}', '{url.full}?x={id}', '{url.full=}'])(
-  'does not keep a URL in a message with %s after a scrubbing callback cleaned the attribute',
-  async (field) => {
-    cleanup = configureFrontend(
-      frontend('pylf_v1_us_north', { scrubbing: { callback: ({ value }) => String(value).split('?', 1)[0] ?? '' } })
-    )
-    info(`opened ${field}`, { id: 7, url: { full: 'https://shop.example/cb?password=K7Q2' } })
-    await cleanup()
+it.each(['{url.full}', '{http.url}', '{request.url.full}'])('does not keep a sensitive query in a message with %s', async (field) => {
+  const url = 'https://shop.example/cb?access_token=K7Q2'
+  cleanup = configureFrontend(frontend('pylf_v1_us_north'))
+  info(`opened ${field}`, { http: { url }, request: { url: { full: url } }, url: { full: url } })
+  await cleanup()
 
-    expect(exporters.sent.map(({ attributes }) => attributes['url'])).toEqual(['{"full":"https://shop.example/cb"}'])
-    expect(exporters.sent.map(({ attributes }) => attributes['logfire.msg'])).toEqual([`opened ${field}`])
+  expect(exporters.sent).toHaveLength(1)
+  expect(JSON.stringify(exporters.sent)).not.toContain('K7Q2')
+})
+
+const cleaned: [string, (value: string) => string][] = [
+  ['without its query', (value) => value.split('?', 1)[0] ?? ''],
+  ['its origin', () => 'https://shop.example'],
+  ['its path', () => '/cb'],
+  ['a constant', () => 'hidden'],
+  ['nothing', () => ''],
+]
+it.each(
+  cleaned.flatMap(([result, clean]) =>
+    [
+      '{url.full}',
+      '{url.full} page',
+      '{url.full}{id}',
+      '{url.full}?x={id}',
+      '{url.full=}',
+      '{account.password} {url.full} {id}',
+      '{url.query}',
+    ].map((field) => [field, result, clean] as const)
+  )
+)('does not keep a URL part in a message with %s after a scrubbing callback returned %s', async (field, _result, clean) => {
+  cleanup = configureFrontend(frontend('pylf_v1_us_north', { scrubbing: { callback: ({ value }) => clean(String(value)) } }))
+  for (const full of ['https://shop.example/cb?password=K7Q2', 'https://K7Q2:password@shop.example/cb']) {
+    info(`opened ${field}`, { account: { password: 'p' }, id: 7, url: { full, query: 'password=K7Q2' } })
   }
-)
+  await cleanup()
+
+  expect(exporters.sent).toHaveLength(2)
+  expect(JSON.stringify(exporters.sent.map(({ attributes }) => attributes['logfire.msg']))).not.toContain('K7Q2')
+})
+
+it('keeps a message that the application sets after the start of a span', async () => {
+  cleanup = configureFrontend(frontend('pylf_v1_us_north'))
+  const span = startSpan('opened {url.full}', { url: { full: 'https://shop.example/cb?page=2' } })
+  span.setAttribute('logfire.msg', 'done?')
+  span.end()
+  await cleanup()
+
+  expect(exporters.sent.map(({ attributes }) => attributes['logfire.msg'])).toEqual(['done?'])
+})
 
 it('does not call a replay token callback before replay starts', () => {
   const token = vi.fn<() => string>(() => 'replay-token')

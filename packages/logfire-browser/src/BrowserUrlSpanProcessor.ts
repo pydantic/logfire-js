@@ -236,121 +236,121 @@ function isUrlPath(path: string): boolean {
   return isUrlAttribute(path) || endsWithKey(path, URL_ATTRIBUTE_KEYS) || endsWithKey(path, REMOVED_URL_KEYS)
 }
 
-interface TemplateField {
-  /** The text of the template up to the next field, or to its end when `isLast` is set. */
-  after: string
-  before: string
-  isLast: boolean
-  name: string
+interface Template {
+  /** The names of the fields, between the texts. */
+  fields: string[]
+  texts: string[]
 }
 
 /** Reads a template as the formatter does. */
-function templateFields(template: string): TemplateField[] {
-  const fields: TemplateField[] = []
+function parseTemplate(template: string): Template {
+  const fields: string[] = []
+  const texts: string[] = []
   let text = ''
   let end = 0
-  const closeField = (isLast: boolean) => {
-    const field = fields.at(-1)
-    if (field !== undefined) {
-      field.after = text
-      field.isLast = isLast
-    }
-  }
   for (const match of template.matchAll(/\{\{|\}\}|\{([^{}:]*)(?::[^{}]*)?\}/gu)) {
     text += template.slice(end, match.index)
     end = match.index + match[0].length
     const [token, name] = match
     if (name === undefined) {
       text += token.charAt(0)
-      continue
+    } else {
+      fields.push(name.replace(/=$/u, ''))
+      texts.push(name.endsWith('=') ? text + name : text)
+      text = ''
     }
-    closeField(false)
-    fields.push({ after: '', before: name.endsWith('=') ? text + name : text, isLast: true, name: name.replace(/=$/u, '') })
-    text = ''
   }
-  text += template.slice(end)
-  closeField(true)
-  return fields
+  texts.push(text + template.slice(end))
+  return { fields, texts }
+}
+
+/** The value that a field such as `{url.full}` reads from inside an object, which the attribute holds as JSON text. */
+function readWalkedValue(attributes: Attributes, name: string): unknown {
+  const [first = '', ...steps] = name.split('.')
+  try {
+    let value: unknown = JSON.parse(String(attributes[first]))
+    for (const step of steps) {
+      if (typeof value !== 'object' || value === null || !Object.hasOwn(value, step)) {
+        return undefined
+      }
+      value = (value as Record<string, unknown>)[step]
+    }
+    return value
+  } catch {
+    return undefined
+  }
 }
 
 // The formatter cuts the middle out of a value of more than 2,000 characters.
 const LONGEST_MESSAGE_VALUE = 2_000
-const KEPT_VALUE_END = 900
+const KEPT_VALUE_END = 998
 
-/**
- * Whether the message has exactly this text in the place of the field. A scrubbing callback can clean
- * the recorded value and leave the message as it was.
- */
-function showsValue(message: string, { after, before, isLast }: TemplateField, value: string): boolean {
-  if (value.length > LONGEST_MESSAGE_VALUE) {
-    const tail = value.slice(-KEPT_VALUE_END) + after
-    return message.includes(before + value.slice(0, KEPT_VALUE_END)) && (isLast ? message.endsWith(tail) : message.includes(tail))
-  }
-  const text = before + value + after
-  if (isLast) {
-    return message.endsWith(text)
-  }
-  // After a URL that lost its query, the text of the template could be mistaken for the query.
-  return !/^[?#]/u.test(after) && message.split(text).some((rest, index) => index > 0 && (after !== '' || !/^[?#]/u.test(rest)))
+function printValue(value: unknown): string {
+  const text = String(value)
+  return text.length > LONGEST_MESSAGE_VALUE ? `${text.slice(0, KEPT_VALUE_END)}...${text.slice(-KEPT_VALUE_END)}` : text
 }
 
-/**
- * Whether the policy would change the value that a field such as `{url.full}` reads from inside an
- * object. The attribute holds the object as JSON text, in which `logfire` can have scrubbed the value
- * that the message still contains.
- */
-function isWalkedUrlChanged(field: TemplateField, recorded: unknown, message: string): boolean {
-  const { name } = field
+/** Whether the message is the template with the recorded values, and nothing else. */
+function showsRecordedValues(message: string, { fields, texts }: Template, attributes: Attributes): boolean {
+  const values = fields.map((name) => (Object.hasOwn(attributes, name) ? attributes[name] : readWalkedValue(attributes, name)))
+  return (
+    !values.includes(undefined) &&
+    message === texts.map((text, index) => (index === 0 ? '' : printValue(values[index - 1])) + text).join('')
+  )
+}
+
+/** Whether the message can have a URL part that the policy removes and that is not text of the template. */
+function canHoldRemovedPart(message: string, { texts }: Template): boolean {
+  const marks = (text: string) => text.match(/[?#@]|data:/giu)?.length ?? 0
+  // The part that the formatter cuts out can be the one with the mark.
+  return message.length >= LONGEST_MESSAGE_VALUE || marks(message) > texts.reduce((sum, text) => sum + marks(text), 0)
+}
+
+/** Whether a field reads a value from inside an object under a URL name, and the message shows a part of it that the policy removes. */
+function showsWalkedUrlPart(name: string, message: string, template: Template, attributes: Attributes): boolean {
   const steps = name.split('.')
   const paths = steps.map((_, index) => steps.slice(0, index + 1).join('.')).slice(1)
   if (!paths.some(isUrlPath)) {
     return false
   }
-  let value: unknown
-  try {
-    value = JSON.parse(String(recorded))
-  } catch {
+  const value = readWalkedValue(attributes, name)
+  const isRemoved = paths.some((path) => endsWithKey(path, REMOVED_URL_KEYS)) || /\.(?:hash|search)$/u.test(name)
+  if (isRemoved && value !== undefined && value !== null && value !== '') {
     return true
   }
-  for (const step of steps.slice(1)) {
-    if (typeof value !== 'object' || value === null || !Object.hasOwn(value, step)) {
-      return true
-    }
-    value = (value as Record<string, unknown>)[step]
-  }
-  const isRemoved = paths.some((path) => endsWithKey(path, REMOVED_URL_KEYS))
-  if (isRemoved && value !== null && value !== '') {
-    return true
-  }
-  const isChanged = isUrlPath(name) ? hasRemovedPart : (text: string) => /^[?#]./u.test(text) || sanitizeTextUnderUrlName(text) !== text
+  const isChanged = isUrlPath(name) ? hasRemovedPart : (text: string) => sanitizeTextUnderUrlName(text) !== text
   const values: unknown[] = Array.isArray(value) ? value.flat(Number.POSITIVE_INFINITY) : [value]
-  return (
-    values.some((item) =>
-      typeof item === 'string' ? item.includes(MARKER_PREFIX) || isChanged(item) : typeof item === 'object' && item !== null
-    ) || !showsValue(message, field, String(value))
-  )
+  if (values.some((item) => typeof item === 'string' && !item.includes(MARKER_PREFIX) && isChanged(item))) {
+    return true
+  }
+  // Scrubbing can have cleaned the recorded value and left the message as it was.
+  return (isRemoved || canHoldRemovedPart(message, template)) && !showsRecordedValues(message, template, attributes)
 }
 
 /**
  * The message repeats the value of each field in its template. The text around a value can make it
  * ambiguous where the value ends, so a message with a value that the policy changes becomes its template.
+ * Only at the start of a span is the message certain to come from the template.
  */
-function sanitizeMessage(attributes: Attributes): void {
-  const template = attributes['logfire.msg_template']
+function sanitizeMessage(attributes: Attributes, isStart: boolean): void {
+  const text = attributes['logfire.msg_template']
   const message = attributes['logfire.msg']
-  if (typeof message !== 'string' || typeof template !== 'string' || message === template) {
+  if (typeof message !== 'string' || typeof text !== 'string' || message === text) {
     return
   }
-  for (const field of templateFields(template)) {
-    const isKey = Object.hasOwn(attributes, field.name)
-    const key = isKey ? field.name : (field.name.split('.', 1)[0] ?? '')
-    if (
-      Object.hasOwn(attributes, key) &&
-      (isChangedByPolicy(key, attributes[key]) || (!isKey && isWalkedUrlChanged(field, attributes[key], message)))
-    ) {
-      attributes['logfire.msg'] = template
-      return
+  const template = parseTemplate(text)
+  const isChanged = template.fields.some((name) => {
+    if (Object.hasOwn(attributes, name)) {
+      return isChangedByPolicy(name, attributes[name])
     }
+    const first = name.split('.', 1)[0] ?? ''
+    return (
+      Object.hasOwn(attributes, first) &&
+      (isChangedByPolicy(first, attributes[first]) || (isStart && showsWalkedUrlPart(name, message, template, attributes)))
+    )
+  })
+  if (isChanged) {
+    attributes['logfire.msg'] = text
   }
 }
 
@@ -359,8 +359,8 @@ function isExemptFromPolicy(key: string, value: string): boolean {
   return key === 'logfire.msg' || key === 'logfire.msg_template' || (key === 'logfire.json_schema' && !containsExceptionJson(key, value))
 }
 
-function sanitizeAttributes(attributes: Attributes): void {
-  sanitizeMessage(attributes)
+function sanitizeAttributes(attributes: Attributes, isStart = false): void {
+  sanitizeMessage(attributes, isStart)
   for (const key of Object.keys(attributes)) {
     const value = attributes[key]
     if (typeof value !== 'string') {
@@ -572,7 +572,7 @@ export function scrubOriginalValues(span: ReadableSpan, scrub: Scrub): void {
 /** Remove URL credentials, queries, and fragments, including those in stack traces, before downstream processors export them. */
 export class BrowserUrlSpanProcessor implements SpanProcessor {
   onStart(span: Span, _parentContext: Context): void {
-    sanitizeAttributes(span.attributes)
+    sanitizeAttributes(span.attributes, true)
   }
 
   onEnd(span: ReadableSpan): void {

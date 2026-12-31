@@ -1326,7 +1326,8 @@ the measurements are also left out when any trace header differs.
 
 `configure()` does not know the token when `traceExporterConfig.headers` is a
 function, or when `traceExporterHeaders` returns a promise or throws. If this is
-so for the new configuration or for the earlier one, a new session starts and
+so for the new configuration or for an earlier one that used
+the session, a new session starts and
 the earlier measurements are left out, also when the account is the same. After a
 page load the session continues. The rules for measurements also apply to the
 metrics URL and `metricExporterHeaders`, but only for Web Vitals metrics.
