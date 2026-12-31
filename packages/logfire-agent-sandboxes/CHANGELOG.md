@@ -1,5 +1,12 @@
 # @pydantic/logfire-agent-sandboxes
 
+## 0.2.15
+
+### Patch Changes
+
+- Updated dependencies [97dcdf3]
+  - logfire@0.28.6
+
 ## 0.2.14
 
 ### Patch Changes
