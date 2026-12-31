@@ -85,9 +85,10 @@ export interface CodeModeOptions<TOOLS extends ToolSet, RUNTIME_CONTEXT = unknow
    * Monty's clock, time zone, sleep and randomness settings, merged key by key over the default, which has no clock
    * or randomness and waits for sleeps on the host (pydantic-ai's policy). For example, `{ datetime: 'system',
    * randomStart: 'system' }` gives code the sandbox's clock and random seeding. The `run_code` description says
-   * whether code has a clock and whether sleeps wait. With `sleep: 'system'`, the sandbox waits instead of the host:
-   * each sleep stops at `sleepSystemMax` (10 seconds by default), and sleeps in one snippet that add up to more than
-   * `limits.timeout` raise `TimeoutError`.
+   * whether code has a clock and whether sleeps wait. With `sleep: 'system'`, Monty's client waits instead of
+   * code mode, also on the host, so an abort and the limit on waiting sleeps do not reach them. Each sleep stops at
+   * `sleepSystemMax` (10 seconds by default), and sleeps in one snippet that add up to more than `limits.timeout`
+   * raise `TimeoutError`.
    */
   osPolicy?: OsPolicy
   /**
@@ -634,8 +635,13 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
   // A session runs one feed at a time, and a second feed while one waits on a tool call breaks it. The AI SDK runs
   // a step's tool calls in parallel, so run_code calls wait their turn.
   private async enqueue(input: RunCodeInput, toolOptions: ToolExecutionOptions<unknown>): Promise<unknown> {
-    const result = this.queue.then(async () => this.run(input, toolOptions))
+    const turn = this.queue
+    const result = turn.then(async () => this.run(input, toolOptions))
     this.queue = result.catch(() => undefined)
+    if (toolOptions.abortSignal !== undefined) {
+      // Calls of other runs can hold the queue. `run` refuses the aborted call when its turn comes.
+      await untilAborted(turn, toolOptions.abortSignal)
+    }
     return result
   }
 
@@ -800,7 +806,10 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
       if (failure === undefined) {
         return this.failSandbox(feedError)
       }
-      throw new Error(failure.message + (replayed ? `\n\n${SESSION_RESET_MESSAGE}` : ''), { cause: feedError })
+      throw new Error(failure.message + (replayed ? `\n\n${SESSION_RESET_MESSAGE}` : ''), {
+        // The error keeps the whole message and traceback, and the AI SDK keeps this one with the run's steps.
+        cause: traceError(feedError, this.errorBytes, true),
+      })
     }
     const result = this.shapeResult(value, snippet, replayed)
     return replayed ? { result, sessionReset: SESSION_RESET_MESSAGE } : result
@@ -952,6 +961,8 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
             throw sandboxError(error, this.errorBytes)
           }
         }
+        // Monty finds the function by this name again when code uses a tool as a value, such as `f = search`.
+        Object.defineProperty(call, 'name', { value: pythonName })
         return [pythonName, call]
       })
     )
@@ -1008,7 +1019,12 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
     if (target.contextSchema !== undefined) {
       const context = await untilAborted(validate(target.contextSchema, toolContext), snippet.signal)
       if (!context.success) {
-        throw pythonError('ValueError', `Invalid context for tool "${toolName}": ${context.message}`)
+        // A direct call fails for the developer here. The message can contain the context, which is not for the model.
+        this.reportToDeveloper('run_code context is invalid for {tool_name}', new Error(context.message), toolName, toolCallId)
+        throw pythonError(
+          'ValueError',
+          `The application gave ${pythonName}() an invalid context, so it cannot run. Changing the code does not help.`
+        )
       }
       toolContext = context.value
     }
@@ -1129,7 +1145,9 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
 
   private replaceToolError(error: unknown, call: ToolErrorCall): unknown {
     try {
-      return this.options.onToolError?.(error, call) ?? error
+      const replacement: unknown = this.options.onToolError?.(error, call)
+      // Untyped code can return anything else, such as a promise, which must not hide the original error.
+      return typeof replacement === 'string' || replacement instanceof Error ? replacement : error
     } catch (failure) {
       return failure
     }
@@ -1138,11 +1156,17 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
   // With `toolApproval`, an error in the policy ends the run and only the developer sees it. Its text can describe the
   // policy's own systems, so sandbox code learns only that the call was denied, and the trace keeps the cause.
   private approvalFailed(error: unknown, toolName: string, toolCallId: string): ApprovalDecision {
-    logfire.reportError('run_code approval failed for {tool_name}', traceError(error, this.errorBytes), {
+    this.reportToDeveloper('run_code approval failed for {tool_name}', error, toolName, toolCallId)
+    return { approved: false, reason: 'the approval policy failed.', needsUser: false }
+  }
+
+  /** For a failure of the application's own configuration, whose text must not reach the sandbox or the model. */
+  private reportToDeveloper(message: string, error: unknown, toolName: string, toolCallId: string): void {
+    const recorded = traceError(error, this.errorBytes)
+    logfire.reportError(message, recorded instanceof Error ? recorded : new Error(String(recorded)), {
       tool_name: toolName,
       tool_call_id: toolCallId,
     })
-    return { approved: false, reason: 'the approval policy failed.', needsUser: false }
   }
 
   private async pool(): Promise<Sandboxes> {

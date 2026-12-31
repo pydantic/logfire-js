@@ -1,6 +1,7 @@
-import { describe, expect, test, vi } from 'vitest'
+import { configureLogfireApi } from 'logfire'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 
-import { boundedJson, fromSandbox, ValueTooLargeError } from './values'
+import { boundedJson, cutMiddle, fromSandbox, ValueTooLargeError } from './values'
 
 /** A tuple key whose leaves count how often they are turned into text. */
 function nestedKey(rounds: number): { key: unknown; reads: () => number } {
@@ -98,5 +99,23 @@ describe('boundedJson', () => {
     }
     expect(() => boundedJson(new Array(1000).fill(new Text('x')), 500)).toThrow(ValueTooLargeError)
     expect(reads).toBeLessThan(10)
+  })
+})
+
+describe('cutMiddle', () => {
+  afterEach(() => {
+    configureLogfireApi({ scrubbing: {} })
+  })
+
+  const sensitive = `start ${'x'.repeat(500)} password ${'x'.repeat(500)} end`
+
+  test('names the sensitive word when the cut removes it', () => {
+    expect(cutMiddle(sensitive, 100)).toMatch(/^start x+ \.\.\. \(\d+ of 1020 bytes cut, including 'password'\) \.\.\. x+ end$/u)
+    expect(cutMiddle('y'.repeat(1000), 100)).toMatch(/^y+\n\.\.\. \(900 of 1000 bytes cut\) \.\.\.\ny+$/u)
+  })
+
+  test('leaves the text out when a scrubbing callback replaces it, because no word is known', () => {
+    configureLogfireApi({ scrubbing: { callback: () => 'replaced' } })
+    expect(cutMiddle(sensitive, 100)).toBe('<scrubbed, 1020 chars>')
   })
 })

@@ -10,6 +10,7 @@ import { byteLength, cutMiddle, isSensitive, MAX_DEPTH } from './values'
 const VALIDATION_MESSAGE_CHARS = 2000
 const LABEL_CHARS = 200
 const MAX_CAUSES = 5
+const MAX_MEMBERS = 20
 
 /** A copy that shares no memory with `text`: a V8 slice keeps the whole string that it was cut from. */
 function detached(text: string): string {
@@ -76,9 +77,8 @@ function jsonStart(value: unknown, maxChars: number, indent?: number): string {
 /** The issues of a zod error whose message is not written yet. Reading `message` would write all of them. */
 function unwrittenIssues(error: Error): unknown[] | undefined {
   const { name, issues, _zod: internals } = error as { name: unknown; issues?: unknown; _zod?: { message?: unknown } }
-  return (name === 'ZodError' || name === '$ZodError') && Array.isArray(issues) && typeof internals?.message !== 'string'
-    ? issues
-    : undefined
+  const written = typeof Object.getOwnPropertyDescriptor(error, 'message')?.value === 'string' || typeof internals?.message === 'string'
+  return (name === 'ZodError' || name === '$ZodError') && Array.isArray(issues) && !written ? issues : undefined
 }
 
 /**
@@ -128,12 +128,25 @@ export function validationMessage(error: unknown): string {
  * error of a call that the code never awaits, and the original can hold a whole response in its message or a property.
  */
 export function sandboxError(error: unknown, maxBytes: number): Error {
-  const bounded = new Error(cutMiddle(detached(errorText(error, maxBytes + 1)), maxBytes))
+  const bounded = new Error(boundedText(error, maxBytes))
   const name = errorName(error)
   if (name !== undefined) {
     bounded.name = name
   }
   return bounded
+}
+
+function boundedText(error: unknown, maxBytes: number): string {
+  const text = errorText(error, maxBytes + 1)
+  if (byteLength(text) <= maxBytes || isWhole(error)) {
+    return detached(cutMiddle(text, maxBytes))
+  }
+  // Only the start is written, so neither the full size nor the end is known.
+  const start = Buffer.from(text)
+    .subarray(0, maxBytes)
+    .toString()
+    .replace(/\uFFFD$/u, '')
+  return `${start} ... (cut at ${String(maxBytes)} bytes)`
 }
 
 // Monty raises the Python exception that the name names; for an error from another sandbox, the original one.
@@ -154,32 +167,105 @@ function traceText(text: string, maxBytes: number): string {
   return isSensitive(text) ? `<scrubbed, ${String(text.length)} chars>` : cutMiddle(text, maxBytes)
 }
 
-/** What a span records of a thrown value, each text cut to about `maxBytes`. */
-export function traceError(error: unknown, maxBytes: number, causes: number = MAX_CAUSES): Error {
+/**
+ * Whether every text that logfire records for `error` is within `maxBytes`. It records the properties of a cause, and
+ * its fingerprint reads the members of an AggregateError.
+ */
+function fits(error: unknown, maxBytes: number, isCause: boolean, causes: number): boolean {
+  try {
+    if (byteLength(errorText(error, maxBytes + 1)) > maxBytes) {
+      return false
+    }
+    if (!(error instanceof Error)) {
+      return hasRoom(error, maxBytes)
+    }
+    if (typeof error.message !== 'string' || byteLength(error.name) > LABEL_CHARS || byteLength(error.stack ?? '') > maxBytes) {
+      return false
+    }
+    const { code, cause } = error as { code?: unknown; cause?: unknown }
+    if (typeof code === 'string' && code.length > LABEL_CHARS) {
+      return false
+    }
+    if (isCause && !hasRoom(Object.fromEntries(Object.entries(error).filter(([key]) => key !== 'cause')), maxBytes)) {
+      return false
+    }
+    const members: unknown[] = error instanceof AggregateError ? error.errors : []
+    if (members.length > MAX_MEMBERS || (causes === 0 && (cause !== undefined || members.length > 0))) {
+      return false
+    }
+    return (
+      (cause === undefined || fits(cause, maxBytes, true, causes - 1)) &&
+      members.every((member) => fits(member, maxBytes, true, causes - 1))
+    )
+  } catch {
+    return false
+  }
+}
+
+function hasRoom(value: unknown, maxBytes: number): boolean {
+  const room = { left: maxBytes }
+  cutCopy(value, room)
+  return room.left > 0
+}
+
+/** The frame lines of a stack, without the message lines before them: the innermost ones that `maxBytes` holds. */
+function stackFrames(stack: string, maxBytes: number): string {
+  const lines = stack.split('\n')
+  // The message can contain text in the form of a frame, so only the lines at the end count.
+  let first = lines.length
+  while (first > 0 && /^\s*at\s/u.test(lines[first - 1] ?? '')) {
+    first -= 1
+  }
+  let left = maxBytes
+  let frames = ''
+  for (const line of lines.slice(first)) {
+    left -= byteLength(line) + 1
+    if (left < 0) {
+      break
+    }
+    frames += `\n${detached(line)}`
+  }
+  return frames
+}
+
+/**
+ * What a span records of a thrown value. The value itself when it is within `maxBytes`: logfire groups errors by their
+ * class and frames, and reads more of them than a copy has. Otherwise a copy, each text cut to about `maxBytes`.
+ */
+export function traceError(error: unknown, maxBytes: number, isCause = false, causes: number = MAX_CAUSES): unknown {
+  if (fits(error, maxBytes, isCause, causes)) {
+    return error
+  }
   const text = errorText(error, maxBytes + 1)
   // Only the start of a list or of schema issues is written, so what the rest contains is unknown.
   const partial = byteLength(text) > maxBytes && !isWhole(error)
   const message = partial ? `<more than ${String(maxBytes)} bytes, not recorded>` : traceText(text, maxBytes)
-  const bounded = new Error(message)
   if (!(error instanceof Error)) {
-    return bounded
+    return new Error(message)
   }
-  bounded.name = errorName(error) ?? 'Error'
+  let bounded = new Error(message)
   try {
-    const stack = stackOf(error, message)
-    if (typeof stack === 'string') {
-      bounded.stack = traceText(stack, maxBytes)
+    if (error instanceof AggregateError && causes > 0) {
+      const members = error.errors.slice(0, MAX_MEMBERS) as unknown[]
+      bounded = new AggregateError(
+        members.map((member) => traceError(member, maxBytes, true, causes - 1)),
+        message
+      )
     }
+    // logfire's fingerprint reads the class here.
+    Object.defineProperty(bounded, 'constructor', { value: error.constructor })
+    bounded.name = errorName(error) ?? 'Error'
+    const stack = stackOf(error, message)
+    bounded.stack = `${bounded.name}: ${message}${typeof stack === 'string' ? stackFrames(stack, maxBytes) : ''}`
     const { code, cause } = error as { code?: unknown; cause?: unknown }
-    if (typeof code === 'string' || typeof code === 'number') {
+    // OpenTelemetry prefers a code to the name, and that of a DOMException is a legacy number.
+    if ((typeof code === 'string' || typeof code === 'number') && !(error instanceof DOMException)) {
       Object.assign(bounded, { code: typeof code === 'string' ? detached(code.slice(0, LABEL_CHARS)) : code })
     }
     if (cause instanceof Error) {
-      bounded.cause = causes > 0 ? traceError(cause, maxBytes, causes - 1) : undefined
+      bounded.cause = causes > 0 ? traceError(cause, maxBytes, true, causes - 1) : undefined
     } else if (cause !== undefined) {
-      const room = { left: maxBytes }
-      const copy = cutCopy(cause, room)
-      bounded.cause = room.left > 0 ? copy : `<more than ${String(maxBytes)} bytes, not recorded>`
+      bounded.cause = hasRoom(cause, maxBytes) ? cause : `<more than ${String(maxBytes)} bytes, not recorded>`
     }
   } catch {
     // A getter that throws hides only the details that come after it.

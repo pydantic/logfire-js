@@ -189,7 +189,9 @@ describe('nested calls', () => {
     expect(await caught('add(a="x")')).toMatch(/^ValueError: Invalid arguments for add\(\): /u)
     expect(await caught('add(1, 2)')).toBe('TypeError: add() does not accept positional arguments; use keyword arguments')
     expect(await caught('fail()')).toBe('RuntimeError: the tool broke')
-    expect(await caught('needsContext()')).toMatch(/^ValueError: Invalid context for tool "needsContext": /u)
+    expect(await caught('needsContext()')).toBe(
+      'ValueError: The application gave needsContext() an invalid context, so it cannot run. Changing the code does not help.'
+    )
     expect(await runCode(code, { code: '(await add(a=2))["sum"]' })).toBe(2)
   })
 

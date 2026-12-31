@@ -43,6 +43,9 @@ const DEFAULT_LIMITS: ResolvedLimits = {
   suspensions: 10_000,
 }
 
+// The longest delay a timer holds. A longer one fires at once.
+const MAX_TIMEOUT = 2 ** 31 - 1
+
 // These become counts or Monty's unsigned integer limits; a fraction would be truncated or rejected later.
 const INTEGER_LIMITS: ReadonlySet<string> = new Set(['toolCalls', 'concurrentToolCalls', 'memory', 'suspensions'])
 
@@ -60,6 +63,9 @@ export function resolveLimits(limits: CodeModeLimits = {}): ResolvedLimits {
     if (!valid) {
       const kind = INTEGER_LIMITS.has(key) ? 'a positive integer' : 'a positive number'
       throw new RangeError(`The code mode limit "${key}" must be ${kind}, not ${JSON.stringify(value)}.`)
+    }
+    if (key === 'timeout' && value > MAX_TIMEOUT) {
+      throw new RangeError(`The code mode limit "timeout" must be at most ${String(MAX_TIMEOUT)} milliseconds, not ${String(value)}.`)
     }
     resolved[key as keyof ResolvedLimits] = value
   }

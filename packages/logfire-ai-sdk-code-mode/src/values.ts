@@ -16,6 +16,9 @@ export class ValueTooLargeError extends Error {
 // the time for a value inside the byte budget still grows with its depth.
 export const MAX_DEPTH = 200
 
+// An application's own pattern can match any amount of text.
+const MAX_SENSITIVE_WORD_CHARS = 100
+
 export class ValueTooDeepError extends Error {
   constructor() {
     super(`The value is nested more than ${String(MAX_DEPTH)} levels deep.`)
@@ -254,6 +257,10 @@ export function forModel(value: unknown): unknown {
 /**
  * Cuts `text` to about `maxBytes` of UTF-8, keeping its start and end: a traceback's frames come first and the
  * exception last, and either can be the large part.
+ *
+ * A text that sandbox code or the model gets can return to a trace, so a cut keeps a sensitive text sensitive: the marker
+ * repeats the word that makes it so. It is then on one line with the text around it, because the exporter judges
+ * a stack trace line by line.
  */
 export function cutMiddle(text: string, maxBytes: number): string {
   const size = byteLength(text)
@@ -270,7 +277,21 @@ export function cutMiddle(text: string, maxBytes: number): string {
     .subarray(size - half)
     .toString()
     .replace(/^\uFFFD/u, '')
-  return `${head}\n... (${String(size - 2 * half)} of ${String(size)} bytes cut) ...\n${tail}`
+  const cut = `${String(size - 2 * half)} of ${String(size)} bytes cut`
+  if (!isSensitive(text)) {
+    return `${head}\n... (${cut}) ...\n${tail}`
+  }
+  const marker = ` ... (${cut}, including '${sensitiveWord(text)}') ... `
+  return isSensitive(marker) ? `${head}${marker}${tail}` : `<scrubbed, ${String(text.length)} chars>`
+}
+
+function sensitiveWord(text: string): string {
+  try {
+    const word = logfireApiConfig.scrubber.scrubValue(['cut_text'], `text: ${text}`)[1][0]?.matched_substring ?? ''
+    return word.length > MAX_SENSITIVE_WORD_CHARS ? '' : word
+  } catch {
+    return ''
+  }
 }
 
 /** UTF-8 size of a value's JSON, or of a string itself. */
