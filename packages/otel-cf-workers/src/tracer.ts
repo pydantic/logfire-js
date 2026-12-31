@@ -32,7 +32,7 @@ function sample(sampler: Sampler, ...args: Parameters<Sampler['shouldSample']>):
   try {
     return sampler.shouldSample(...args)
   } catch (error) {
-    reportFailure('the head sampler failed, so the span is not sampled', error)
+    reportFailure('the head sampler failed, so the span counts as not head sampled', error)
     return { decision: SamplingDecision.NOT_RECORD }
   }
 }

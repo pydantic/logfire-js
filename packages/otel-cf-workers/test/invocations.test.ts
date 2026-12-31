@@ -211,8 +211,25 @@ describe('application callbacks that throw', () => {
 
     expect(network.uploads()).toEqual([])
     expect(error.mock.calls).toEqual([
-      ['Logfire: the head sampler failed, so the span is not sampled. Later failures are not reported.', new Error('callback failed')],
+      [
+        'Logfire: the head sampler failed, so the span counts as not head sampled. Later failures are not reported.',
+        new Error('callback failed'),
+      ],
     ])
+  })
+
+  it('leaves the export to the tail sampler when the head sampler throws, as for any span that is not head sampled', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const failing = { shouldSample: fail, toString: () => 'failing' }
+    const broken = instrument({ fetch: async () => Promise.reject(new Error('broken')) }, { ...config, sampling: { headSampler: failing } })
+
+    await expect(sendRequest(broken)).rejects.toThrow('broken')
+    await flushMicrotasks()
+    expect(network.uploadedSpans()).toHaveLength(1)
+
+    network.reset()
+    await sendRequest(instrument({ fetch: ok }, { ...config, sampling: { headSampler: failing, tailSampler: () => true } }))
+    expect(network.uploadedSpans()).toHaveLength(1)
   })
 
   it('leaves the request alone and drops the trace when the tail sampler throws', async () => {
@@ -413,16 +430,32 @@ describe('exceptions that mention a URL', () => {
   })
 })
 
-describe('text that is not a URL with credentials', () => {
-  it('is recorded unchanged when an email address follows a URL in JSON', async () => {
-    const message = 'Invalid body {"origin":"https://a.test","email":"bob@example.com"}'
+describe('recorded error text', () => {
+  async function recorded(message: string): Promise<unknown> {
     const handler = instrument({ fetch: async () => Promise.reject(new Error(message)) }, config)
-
     await expect(sendRequest(handler)).rejects.toThrow(message)
     await flushMicrotasks()
+    return network.uploadedSpans()[0]?.exceptions[0]?.['exception.message']
+  }
 
-    expect(network.uploadedSpans()[0]?.exceptions[0]?.['exception.message']).toBe(message)
+  it.each([
+    '{"origin":"https://a.test","email":"bob@example.com"}',
+    "{'origin':'https://a.test','email':'bob@example.com'}",
+    '[{"url":"https://a.test"},{"email":"bob@example.com"}]',
+    String.raw`"{\"origin\":\"https://a.test\",\"email\":\"bob@example.com\"}"`,
+    '<https://a.test>,<bob@example.com>',
+  ])('is unchanged when an email address follows a URL without credentials: %s', async (message) => {
+    expect(await recorded(message)).toBe(message)
   })
+
+  it.each([`pa'ss`, `pa"ss`, `'pass'`, `p{a}ss`, 'pa<ss', 'pa>ss', 'pa,ss', 'pa:ss', 'pa@ss'])(
+    'has no credentials when the password is %s',
+    async (password) => {
+      expect(await recorded(`Failed: 'https://user:${password}@a.test/x' and "https://user:${password}@b.test"`)).toBe(
+        `Failed: 'https://a.test/x' and "https://b.test"`
+      )
+    }
+  )
 
   it.each([null, 42, new Error('failed')])('does not throw when the status message is %s', async (message) => {
     const handler = instrument(

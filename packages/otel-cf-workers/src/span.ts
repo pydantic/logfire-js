@@ -52,10 +52,13 @@ function transformExceptionAttributes(exception: Exception): Attributes {
   return attributes
 }
 
-// Error messages can contain complete URLs, and `url.full` leaves the credentials out too. Double quotes and angle
-// brackets end the match, so that it does not run from a URL in JSON or markup to a later email address.
+// Error messages can contain complete URLs, and `url.full` leaves the credentials out too. The match ends where one
+// quoted value ends and another starts, so that it does not run from a URL in JSON to a later email address. A single
+// quote or bracket does not end it, because a password can contain one.
+const URL_CREDENTIALS = /:\/\/(?:(?!(["'])[\\,:;[\]{}()]+\1|>[,;]?<)[^\s/?#])*@/gu
+
 function withoutUrlCredentials(text: string): string {
-  return text.replace(/:\/\/[^\s/?#"<>]*@/gu, '://')
+  return text.replace(URL_CREDENTIALS, '://')
 }
 
 function millisToHr(millis: number): HrTime {
