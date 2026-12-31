@@ -1741,18 +1741,71 @@ describe('instrument', () => {
     expect(attributes['includeDetails']).toBe(true)
   })
 
-  test('extractArgs true falls back to arg names for bare-arrow functions', () => {
+  test('extractArgs true reads the parameter of a bare-arrow function', () => {
     const identity = ((id: string) => id) as ((id: string) => string) & { toString: () => string }
     identity.toString = () => 'id => id'
 
     instrument(identity, {
       extractArgs: true,
-      message: 'fetch user {arg0}',
+      message: 'fetch user {id}',
     })('user-123')
 
     const attributes = (mocks.tracerMock.startActiveSpan.mock.calls[0]?.[1] as { attributes: Record<string, unknown> }).attributes
-    expect(attributes['arg0']).toBe('user-123')
+    expect(attributes['id']).toBe('user-123')
     expect(attributes[ATTRIBUTES_MESSAGE_KEY]).toBe('fetch user user-123')
+  })
+
+  test('extractArgs records only arguments that have a name', () => {
+    const attributesOf = (index: number) =>
+      (mocks.tracerMock.startActiveSpan.mock.calls[index]?.[1] as { attributes: Record<string, unknown> }).attributes
+
+    instrument((_a: string, _b: string) => 1, { extractArgs: ['user'] })('ada', 'other')
+    expect(attributesOf(0)['user']).toBe('ada')
+    expect(attributesOf(0)).not.toHaveProperty('arg1')
+
+    // The source of a method starts with its name instead of `function`.
+    const method = { find: (id: string, _options = { limit: 0 }, ..._rest: string[]) => id }
+    method.find.toString = () => 'find(id, _options = { limit: Math.max(1, 2) }, ..._rest) { return id }'
+    instrument(method.find, { extractArgs: true })('1', { limit: 3 }, 'a', 'b')
+    expect(attributesOf(1)).toMatchObject({ _options: '{"limit":3}', _rest: '["a","b"]', id: '1' })
+    expect(attributesOf(1)).not.toHaveProperty('arg3')
+  })
+
+  test.each<[string, unknown[], Record<string, unknown>]>([
+    ["function login(base = 'https://x', user) { const a = 1, b = 2 }", ['u', 'ada'], { base: 'u', user: 'ada' }],
+    ["(separator = ',', user) => 1", ['u', 'ada'], { separator: 'u', user: 'ada' }],
+    ['user => 1', ['ada'], { user: 'ada' }],
+    ['(user\\u0049d, user) => 1', ['u1', 'ada'], { user: 'ada', userId: 'u1' }],
+    ['(k\\u{e4}ufer_id) => 1', ['k1'], { käufer_id: 'k1' }],
+    ['user\\u0049d => 1', ['u1'], { userId: 'u1' }],
+    ['async user => 1', ['ada'], { user: 'ada' }],
+    ['async (/* first, ( */ a, // second )\n user) => 1', ['x', 'ada'], { a: 'x', user: 'ada' }],
+    ['function /* ( */ named(a, user) {}', ['x', 'ada'], { a: 'x', user: 'ada' }],
+    ['function (pick = (a, b) => [a, b], user) {}', ['x', 'ada'], { pick: 'x', user: 'ada' }],
+    ['({ id }, user) => 1', [{ id: 1 }, 'ada'], { arg0: '{"id":1}', user: 'ada' }],
+    ['([password], user) => 1', [['x'], 'ada'], { user: 'ada' }],
+    ['(user, ...[password]) => 1', ['ada', 'x'], { user: 'ada' }],
+    ['(pattern = /[(,]/, user) => 1', ['x', 'ada'], { pattern: 'x' }],
+    ['(text = `$'.concat('{a}, `, user) => 1'), ['x', 'ada'], { text: 'x' }],
+    ['async (text, limit = 1024 / 2, user) => 1', ['hi', 1, 'ada'], { limit: 1, text: 'hi', user: 'ada' }],
+    ['(a, b = sizes[0] / 2, c = max(1, 2) / 3, user) => 1', ['x', 1, 2, 'ada'], { a: 'x', b: 1, c: 2, user: 'ada' }],
+    ['(a, b = typeof /[(,]/, user) => 1', ['x', 'y', 'ada'], { a: 'x', b: 'y' }],
+    ['(a, b = () => { if (a) /[(,]/.test(a) }, user) => 1', ['x', 'y', 'ada'], { a: 'x', b: 'y' }],
+    ['({ id = /[(,]/ }, user) => 1', [{ id: 1 }, 'ada'], {}],
+    ["'a name'(user) {}", ['ada'], {}],
+    ['function () { [native code] }', ['ada'], {}],
+  ])('extractArgs reads the parameters of %s', (source, args, expected) => {
+    const fn = (..._args: unknown[]) => 1
+    fn.toString = () => source
+    instrument(fn, { extractArgs: true })(...args)
+    const { attributes } = mocks.tracerMock.startActiveSpan.mock.calls[0]?.[1] as { attributes: Record<string, unknown> }
+    expect(
+      Object.fromEntries(Object.entries(attributes).filter(([key]) => !key.startsWith('logfire.') && !key.startsWith('code.')))
+    ).toEqual(expected)
+  })
+
+  test('keeps the number of parameters', () => {
+    expect(instrument((_a: string, _b: string) => 1)).toHaveLength(2)
   })
 
   test('extracted args override static attributes', () => {

@@ -1,4 +1,4 @@
-import { trace } from '@opentelemetry/api'
+import { SpanStatusCode, trace } from '@opentelemetry/api'
 import { InMemoryLogRecordExporter, LoggerProvider, SimpleLogRecordProcessor } from '@opentelemetry/sdk-logs'
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base'
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
@@ -63,6 +63,7 @@ describe('export-time scrubbing', () => {
     configureLogfireApi({ otelScope: 'logfire' })
 
     const span = logfire.startSpan('checkout', { password: 'hunter2' })
+    await Promise.resolve()
     span.addEvent('retry', { note: 'session=abc' })
     span.end()
     await provider.forceFlush()
@@ -75,6 +76,42 @@ describe('export-time scrubbing', () => {
     expect(pending?.events).toEqual([])
     expect(real?.attributes['password']).toBe("[Scrubbed due to 'password']")
     expect(real?.events[0]?.attributes).toEqual({ note: "[Scrubbed due to 'session']" })
+  })
+
+  it('scrubs what a span recorded before its pending copy was made', async () => {
+    const paths: unknown[] = []
+    configureLogfireApi({
+      scrubbing: {
+        callback: (match) => {
+          paths.push(match.path)
+          return null
+        },
+      },
+    })
+    const exporter = new InMemorySpanExporter()
+    const primary = new LogfireSpanProcessor(new SimpleSpanProcessor(exporter), undefined)
+    const provider = new BasicTracerProvider({ spanProcessors: [primary, new PendingSpanProcessor(primary)] })
+    trace.setGlobalTracerProvider(provider)
+    configureLogfireApi({ otelScope: 'logfire' })
+
+    const span = logfire.startSpan('checkout', { password: 'abc' })
+    span.setAttribute('late', 'password abc')
+    span.addEvent('retry', { note: 'session=abc' })
+    span.setStatus({ code: SpanStatusCode.ERROR, message: 'jwt abc' })
+    await Promise.resolve()
+    span.end()
+
+    const [pending, real] = exporter.getFinishedSpans()
+    expect(pending?.attributes['logfire.span_type']).toBe('pending_span')
+    for (const exported of [pending, real]) {
+      expect(exported?.attributes).toMatchObject({ late: "[Scrubbed due to 'password']", password: "[Scrubbed due to 'password']" })
+      expect(exported?.events[0]?.attributes).toEqual({ note: "[Scrubbed due to 'session']" })
+      expect(exported?.status.message).toBe("[Scrubbed due to 'jwt']")
+    }
+    // The creation attribute is scrubbed once for both. Values that only the export pass sees are scrubbed
+    // for each exported span, always from the original text.
+    const late = [['attributes', 'late'], ['otel_events', 0, 'attributes', 'note'], ['otel_status_message']]
+    expect(paths).toEqual([['password'], ...late, ...late])
   })
 
   it('leaves the real span link attributes raw when its pending copy is scrubbed', async () => {
@@ -91,10 +128,11 @@ describe('export-time scrubbing', () => {
     const primary = new LogfireSpanProcessor(new SimpleSpanProcessor(exporter), undefined)
     const provider = new BasicTracerProvider({ spanProcessors: [primary, new PendingSpanProcessor(primary)] })
     const context = { spanId: '0000000000000001', traceFlags: 1, traceId: '00000000000000000000000000000001' }
-    provider
+    const span = provider
       .getTracer('instrumentation')
       .startSpan('job', { links: [{ attributes: { 'auth.header': 'Bearer abc' }, context }] })
-      .end()
+    await Promise.resolve()
+    span.end()
     await provider.forceFlush()
 
     const [pending, real] = exporter.getFinishedSpans()

@@ -13,7 +13,11 @@ Metrics are not scrubbed. Metric attributes identify a series, and redacting the
 
 In Node.js, `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` and `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` cut span values after scrubbing. Log record attributes are cut as they are recorded, before scrubbing.
 
-Exception messages are scrubbed wherever they appear: the `exception.message` attribute, the exception event, the span status message, and the message and `Caused by` lines of `exception.stacktrace`. Stack frame lines are kept as they are. In the browser, `configureFrontend` removes query strings and fragments from URL attributes and from the URLs inside exception stack traces.
+Exception messages are scrubbed wherever they appear: the `exception.message` attribute, the exception event, the span status message, and the message and `Caused by` lines of `exception.stacktrace`. Stack frame lines are kept as they are. Of an exception text longer than 262,144 characters, only the start and the last stack frames are scrubbed and exported; the rest is left out. A stack trace longer than 10,000,000 characters is left out completely, unless you declare `exception.stacktrace` as a safe key. In the browser, `configureFrontend` removes query strings and fragments from URL attributes and from the URLs inside exception stack traces.
+
+Scrubbing looks at the name of a value and at its text, and it looks inside objects, arrays, and JSON text. The name can be a key, a neighbour, or a list item: `{ name: 'password', value }`, `['--password', value]`, and `{ loc: ['body', 'password'], input }` all have their value redacted. A sensitive `name` or `label` redacts text in the `data`, `input`, or `values` next to it, also in a list, and an object there is scrubbed by its own names and text. So `{ name: 'password', data: 'abc' }` is redacted, and the tool call `{ name: 'create_session', input: { user: 'ann' } }` is kept. An object written as JSON text counts as an object, except inside a list. Bytes, dates, URLs, errors, and other objects with their own `toString()` count as text. Numbers and booleans are kept.
+
+SQL text in `db.query.text` and `db.statement` is not scrubbed. The same attributes are scrubbed for key-value stores such as Redis, Memcached, and DynamoDB, whose commands contain keys and values. Span names are not scrubbed, so keep them free of user input.
 
 ## Add Patterns
 
@@ -27,6 +31,8 @@ logfire.configure({
   serviceName: 'checkout-api',
 })
 ```
+
+A pattern is a regular expression, matched without regard to case. When it is a plain word, the replacement quotes the match, as in `[Scrubbed due to 'secret_token']`. When it has regular expression syntax, the match can be the sensitive value itself, so the replacement is `[Scrubbed due to 'custom pattern']`.
 
 ## Declare Safe Attribute Keys
 

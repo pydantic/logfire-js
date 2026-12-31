@@ -162,7 +162,8 @@ Use `sendToLogfire: 'if-token-present'` when shared code should send only in env
 ## Pending Spans
 
 When a span starts, Node.js sends a pending span placeholder so the Logfire UI
-can show spans that are still running. Set `advanced.pendingSpans: false` or
+can show spans that are still running. A span that ends in the same task it started in
+has no placeholder. Set `advanced.pendingSpans: false` or
 `LOGFIRE_PENDING_SPANS=false` to send only finished spans:
 
 ```ts

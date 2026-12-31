@@ -100,6 +100,16 @@ export interface LogfireApiConfig {
   tracer: Tracer
 }
 
+// A process can load this module more than once, for example as ESM and as CommonJS. The copies share the
+// tracer provider through OpenTelemetry, so a copy that nobody configured also uses the scrubber of the
+// configured one. A configured copy keeps its own.
+const SHARED_SCRUBBER_KEY = Symbol.for('logfire.scrubber')
+const moduleCopies = globalThis as { [SHARED_SCRUBBER_KEY]?: { current?: BaseScrubber } }
+moduleCopies[SHARED_SCRUBBER_KEY] ??= {}
+const sharedScrubber = moduleCopies[SHARED_SCRUBBER_KEY]
+const defaultScrubber = new LogfireAttributeScrubber()
+let configuredScrubber: BaseScrubber | undefined
+
 const DEFAULT_LOGFIRE_API_CONFIG: LogfireApiConfig = {
   baggage: {
     spanAttributes: [],
@@ -112,7 +122,13 @@ const DEFAULT_LOGFIRE_API_CONFIG: LogfireApiConfig = {
   minLevel: undefined,
   onReportError: undefined,
   otelScope: DEFAULT_OTEL_SCOPE,
-  scrubber: new LogfireAttributeScrubber(),
+  get scrubber() {
+    return configuredScrubber ?? sharedScrubber.current ?? defaultScrubber
+  },
+  set scrubber(scrubber) {
+    configuredScrubber = scrubber
+    sharedScrubber.current = scrubber
+  },
   tracer: TraceAPI.getTracer(DEFAULT_OTEL_SCOPE),
 }
 
@@ -137,7 +153,10 @@ export function configureLogfireApi(config: LogfireApiConfigOptions): void {
     logfireApiConfig.minLevel = config.minLevel === null ? undefined : resolveMinLevel(config.minLevel)
   }
 
-  if (config.scrubbing !== undefined) {
+  if (config.scrubbing === undefined) {
+    // Not shared: the settings of another copy stay in use for the copies that nobody configured.
+    configuredScrubber ??= defaultScrubber
+  } else {
     logfireApiConfig.scrubber = resolveScrubber(config.scrubbing)
   }
 
