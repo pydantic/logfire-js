@@ -11,8 +11,8 @@ export interface CreateLogfireAPIClientOptions {
 }
 
 export function createLogfireAPIClient(options: CreateLogfireAPIClientOptions = {}): LogfireAPIClient {
-  const apiKey = options.apiKey ?? readNonEmptyEnv('LOGFIRE_API_KEY')
-  const baseUrl = options.baseUrl ?? readNonEmptyEnv('LOGFIRE_BASE_URL')
+  const apiKey = nonBlank(options.apiKey) ?? readNonEmptyEnv('LOGFIRE_API_KEY')
+  const baseUrl = nonBlank(options.baseUrl) ?? readNonEmptyEnv('LOGFIRE_BASE_URL')
   const clientOptions: LogfireAPIClientOptions = {
     apiKey: apiKey ?? '',
   }
@@ -29,6 +29,9 @@ export function createLogfireAPIClient(options: CreateLogfireAPIClientOptions = 
 }
 
 function readNonEmptyEnv(key: string): string | undefined {
-  const value = process.env[key]
+  return nonBlank(process.env[key])
+}
+
+function nonBlank(value: string | undefined): string | undefined {
   return value === undefined || value.trim() === '' ? undefined : value
 }

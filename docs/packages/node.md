@@ -245,10 +245,19 @@ await logfire.forceFlush({ timeoutMillis: 5000 })
 `forceFlush()` drains the Logfire-managed span, log, evaluation, metric-reader,
 and additional span processor paths without shutting down the SDK.
 
+While it flushes, `shutdown()` still traces the requests that your server
+receives, with your settings for the HTTP instrumentation. The span of a request
+that takes longer than the flush is not sent. New outgoing requests are not
+traced. When `shutdown()` runs out of time, an upload can go on in the
+background. It uses the credentials that a token provider gave last, and does
+not call the provider again. If the provider had not returned a token yet, the
+data is dropped.
+
 ## Configure Again
 
 `configure()` can run again to change the configuration. From that call on,
-tracers, loggers, and spans of the earlier configuration record nothing more.
+tracers, loggers, spans, and metric instruments of the earlier configuration
+record nothing more. Its observable instruments are read one last time.
 What the earlier configuration has already queued is sent to its own
 destination, with the credentials it already used. A token provider is not
 called again for it, so data queued before the provider first returned a token

@@ -59,6 +59,32 @@ describe('host selection', () => {
     expect(logfireConfig.variablesBaseUrl).toBe('https://logfire.example.com')
   })
 
+  it.each(['option', 'environment'])('uses that URL when sending is turned off through the %s', (way) => {
+    linkProject('https://logfire.example.com')
+    if (way === 'environment') {
+      process.env['LOGFIRE_SEND_TO_LOGFIRE'] = 'false'
+    }
+    configure({ apiKey: 'api-key', dataDir, ...(way === 'option' ? { sendToLogfire: false } : {}) })
+
+    expect(logfireConfig.variablesBaseUrl).toBe('https://logfire.example.com')
+    expect(logfireConfig.sendToLogfire).toBe(false)
+    expect(logfireConfig.traceExporterUrl).toBe('/v1/traces')
+  })
+
+  it.each([
+    { apiKey: '' },
+    { variables: false as const },
+    { variables: { config: { variables: {} } } },
+    { variables: { baseUrl: 'https://variables.example.com' } },
+    { advanced: { baseUrl: 'https://proxy.example.com' } },
+  ])('does not read the project credentials with sending off when no API key needs their URL (%j)', (options) => {
+    writeFileSync(join(dataDir, 'logfire_credentials.json'), 'not JSON')
+
+    expect(() => {
+      configure({ apiKey: 'api-key', dataDir, sendToLogfire: false, ...options })
+    }).not.toThrow()
+  })
+
   it('leaves the region of an API key in charge when the project is on Logfire cloud', () => {
     linkProject('https://logfire-us.pydantic.dev')
     configure({ apiKey: 'pylf_v1_eu_abc', dataDir })

@@ -422,8 +422,7 @@ export function configure(config: LogfireConfigOptions = {}): void {
   const console = 'console' in cnf ? cnf.console : parseBooleanEnv(env['LOGFIRE_CONSOLE'], 'LOGFIRE_CONSOLE')
   // A blank code token counts as unset, like a blank LOGFIRE_TOKEN, so it falls back to the env and local credentials.
   const codeToken = typeof cnf.token === 'string' ? trimNonEmpty(cnf.token) : cnf.token
-  const shouldReadLocalCredentials =
-    codeToken === undefined && readNonEmptyEnv(env, 'LOGFIRE_TOKEN') === undefined && cnf.sendToLogfire !== false
+  const usesLocalCredentials = codeToken === undefined && readNonEmptyEnv(env, 'LOGFIRE_TOKEN') === undefined
 
   resolveConsoleOptions(console)
 
@@ -468,7 +467,7 @@ export function configure(config: LogfireConfigOptions = {}): void {
 
   const envToken = readNonEmptyEnv(env, 'LOGFIRE_TOKEN')
   const dataDir = resolveCredentialsDir(cnf.dataDir, env)
-  const localCredentials = shouldReadLocalCredentials ? readLocalProjectCredentials(dataDir) : undefined
+  const localCredentials = usesLocalCredentials && cnf.sendToLogfire !== false ? readLocalProjectCredentials(dataDir) : undefined
   const token = codeToken ?? envToken?.trim() ?? localCredentials?.token.trim()
   const variables = cnf.variables
   const remoteVariables = variables !== undefined && variables !== false && !hasLocalConfig(variables) ? variables : undefined
@@ -479,14 +478,18 @@ export function configure(config: LogfireConfigOptions = {}): void {
   const serviceName = cnf.serviceName ?? readServiceNameEnv(env)
   const serviceVersion = cnf.serviceVersion ?? readServiceVersionEnv(env) ?? logfireApi.readInjectedRelease()
   const passedBaseUrl = trimNonEmpty(cnf.advanced?.baseUrl)
+  const variablesHost = passedBaseUrl ?? trimNonEmpty(env['LOGFIRE_BASE_URL'])
+  const fetchesVariables = apiKey !== undefined && variables !== false && (variables === undefined || remoteVariables !== undefined)
+  // Managed variables work with sending turned off too, and their API key belongs to the host of the project.
+  const variablesCredentials =
+    localCredentials ??
+    (usesLocalCredentials && fetchesVariables && variablesHost === undefined && trimNonEmpty(remoteVariables?.baseUrl) === undefined
+      ? readLocalProjectCredentials(dataDir)
+      : undefined)
   const variablesBaseUrl =
     trimNonEmpty(remoteVariables?.baseUrl) ??
     (apiKey !== undefined
-      ? logfireApi.resolveBaseUrl(
-          env,
-          passedBaseUrl ?? trimNonEmpty(env['LOGFIRE_BASE_URL']) ?? selfHostedUrl(localCredentials?.logfire_api_url),
-          apiKey
-        )
+      ? logfireApi.resolveBaseUrl(env, variablesHost ?? selfHostedUrl(variablesCredentials?.logfire_api_url), apiKey)
       : passedBaseUrl)
   if (remoteVariables !== undefined && apiKey === undefined) {
     throw new Error('Remote variables require an API key. Set LOGFIRE_API_KEY or pass apiKey to configure().')
