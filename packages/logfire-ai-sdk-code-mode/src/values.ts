@@ -180,8 +180,8 @@ function isOmitted(value: unknown): boolean {
  */
 export function boundedJson(value: unknown, maxBytes: number): string | undefined {
   const budget = new Budget(maxBytes)
-  // Omitted properties add no text, but a shared object with many of them still takes time at every visit.
-  const omittedProperties = new Budget(maxBytes + 1_000_000)
+  // Omitted properties and the keys of a Map can add no text, but still take time at every visit.
+  const unwritten = new Budget(maxBytes + 1_000_000)
   const converted = new Map<Map<unknown, unknown> | Set<unknown>, object>()
   // The containers around the current property. `JSON.stringify` goes depth first, so this needs no entry per object.
   const parents: unknown[] = []
@@ -190,10 +190,17 @@ export function boundedJson(value: unknown, maxBytes: number): string | undefine
     let json = converted.get(item)
     if (json === undefined) {
       if (item instanceof Map) {
-        // A budget of its own: the shared one pays for each key when the converted object is written.
-        const keys = new Budget(maxBytes)
+        // Only the last of the keys with the same text is written, and the shared budget pays for it then. Here a key
+        // must fit on its own, unless its property can be left out, and the total only bounds the work.
+        const canOmit = [...item.values()].some(isOmitted)
         json = Object.fromEntries(
-          [...item].map(([key, element]) => [keyText(key, isOmitted(element) ? omittedProperties : keys), element])
+          [...item].map(([key, element]) => {
+            const text = keyText(key, canOmit ? unwritten : new Budget(maxBytes))
+            if (!canOmit) {
+              unwritten.spend(byteLength(text))
+            }
+            return [text, element]
+          })
         ) as object
       } else {
         json = [...item]
@@ -216,7 +223,7 @@ export function boundedJson(value: unknown, maxBytes: number): string | undefine
     }
     const inObject = parents.length > 0 && !Array.isArray(this)
     if (inObject && isOmitted(item)) {
-      omittedProperties.spend(1)
+      unwritten.spend(1)
       return undefined
     }
     if (parents.length > 0) {

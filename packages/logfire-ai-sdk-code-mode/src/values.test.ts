@@ -111,6 +111,17 @@ describe('boundedJson for a Map', () => {
     ])
     expect(boundedJson(sameKey, 9)).toBe('{"1":"b"}')
   })
+
+  test('counts keys with the same text once, as they are written', () => {
+    const lastOmitted = new Map<unknown, unknown>([
+      [1234, 'a'],
+      ['1234', undefined],
+    ])
+    expect(boundedJson(lastOmitted, 2)).toBe('{}')
+    const sameKeys = new Map(Array.from({ length: 10 }, (_, i) => [[1234], i]))
+    expect(boundedJson(sameKeys, 10)).toBe('{"1234":9}')
+    expect(() => boundedJson(sameKeys, 9)).toThrow(ValueTooLargeError)
+  })
 })
 
 describe('cutMiddle', () => {
