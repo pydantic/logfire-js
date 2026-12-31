@@ -737,3 +737,28 @@ it('removes credentials with apostrophes from automatic errors and their stacks'
     { tag: CustomTag.Error, payload: { message, stack: `Error: ${message}\n    at load (/app.js:3:4)` } },
   ])
 })
+
+it('records one event when a scrubbing callback logs to the captured console', async () => {
+  let calls = 0
+  const scrubber = new LogfireAttributeScrubber([], () => {
+    calls++
+    console.log('callback ran for password')
+    return 'hidden'
+  })
+  const { events } = await recordUpload(
+    (replay) => {
+      replay.captureError(new Error('password=sample'))
+    },
+    { captureConsole: true, scrubber }
+  )
+  expect(calls).toBe(1)
+  const custom = events.filter((event) => event.type === EventType.Custom).map((event) => (event.data as { tag: string }).tag)
+  expect(custom).toEqual([CustomTag.Error])
+})
+
+it('masks the copied choice of a customizable select when text is visible', async () => {
+  document.body.innerHTML = '<div><selectedcontent>sampleChoice</selectedcontent><p>visible</p></div>'
+  const { body } = await recordUpload(() => undefined, { maskAllText: false })
+  expect(body).toContain('visible')
+  expect(body).not.toContain('sampleChoice')
+})

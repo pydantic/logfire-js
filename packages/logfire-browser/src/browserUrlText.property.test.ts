@@ -257,3 +257,57 @@ it('recognizes a query on a bare word wherever its first parameter value starts'
     expect(replaceUrlsInText(`GET items${tail} failed`, (url) => url.split(/[?#]/u, 1)[0] ?? '', false)).toBe('GET items failed')
   }
 })
+
+it('leaves URLs with other schemes unchanged when they have no query', () => {
+  fc.assert(
+    fc.property(
+      fc.constantFrom(
+        'webpack-internal:///./src/App.js',
+        'webpack://app/./src/App.js',
+        'app:///main.js',
+        'capacitor://localhost/main.js',
+        'file:///Users/me/App.js',
+        'moz-extension://abcd-12/content.js',
+        'chrome-extension://abcd/content.js'
+      ),
+      fc.constantFrom(['    at f (', ':10:5)'], ['    at ', ':10:5'], ['f@', ':10:5'], ["Failed to load '", "'"], ['see ', '']),
+      fc.boolean(),
+      (url, [left, right], stackTrace) => {
+        const text = left + url + right
+        expect(replaceUrlsInText(text, () => '[removed]', stackTrace)).toBe(text)
+      }
+    )
+  )
+})
+
+it('scans long quoted lists after a query in linear time', () => {
+  const list = (count: number) => `Expected one of ['/a?x=1',${Array.from({ length: count }, (_, i) => `'item${String(i)}'`).join(',')}]`
+  const started = performance.now()
+  replaceUrlsInText(list(20_000), () => '/a', false)
+  expect(performance.now() - started).toBeLessThan(1000)
+})
+
+it('keeps short lines with many adjacent URLs that no policy selects', () => {
+  const text = 'Failed to load ' + Array.from({ length: 60 }, (_, i) => `https://cdn.test/${String(i)}.png?v=1`).join(',')
+  expect(
+    replaceUrlsInText(
+      text,
+      () => '[removed]',
+      false,
+      (url) => url.startsWith('https://api.')
+    )
+  ).toBe(text)
+})
+
+it('removes a data URL embedded in a relative path', () => {
+  expect(replaceUrlsInText('`x/b|data:text/plain,fixture#tail', (url) => (url.startsWith('data:') ? 'data:' : url), false)).toBe(
+    '`x/b|data:'
+  )
+})
+
+it('starts the query at a separator inside a quoted path key', () => {
+  expect(replaceUrlsInText("['a/x='?/b/fixture','next']", (url) => url.split(/[?#]/u, 1)[0] ?? '', false)).toBe("['a/x='']")
+  expect(replaceUrlsInText("GET '/items(id='a#b')?code=fixture' failed", (url) => url.split(/[?#]/u, 1)[0] ?? '', false)).toBe(
+    "GET '/items(id='a' failed"
+  )
+})

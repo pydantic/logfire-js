@@ -1,9 +1,13 @@
 // Recognize a start without consuming another candidate in the path. Bare
 // words need query syntax to distinguish them from JS expressions and prose.
-// data?.item in an expression reads the same as page.html?.item, so both lose their tail.
+// The colon of another scheme does not start a protocol-relative URL, so frames such as
+// webpack://app/a.js stay intact. data?.item in an expression reads the same as page.html?.item, so both lose their tail.
 const URL_START =
-  /\bdata:[^\s,:]*,|(?:https?|wss?):\/\/|(^|[[\s("'@=:<`,])(?:[\w.+%~-]*\/|[\w.+%~-]+(?=[?#][^\s?#"'<>`=]+=|#\/)|[\w.-]+\.[\w-]+(?=[?#])|(?=[?#][^\s?#"'<>`=]+=|#\/))/iu
+  /\bdata:[^\s,:]*,|(?:https?|wss?):\/\/|(^|[[\s("'@=<`,]|:(?!\/\/))(?:[\w.+%~-]*\/|[\w.+%~-]+(?=[?#][^\s?#"'<>`=]+=|#\/)|[\w.-]+\.[\w-]+(?=[?#])|(?=[?#][^\s?#"'<>`=]+=|#\/))/iu
 const EMBEDDED_URL_BOUNDARY = /(?=https?:\/\/)/iu
+// Adjacent URLs that no policy selects are each scanned to the end of the run. This is
+// fast on short lines, so only long ones need a limit relative to their length.
+const MIN_SCAN_BUDGET = 200_000
 const LOCATION_SUFFIX_PATTERN = /:\d+:\d+\)?$/u
 // Firefox and Safari put @ immediately before the frame URL. V8 starts the line with at.
 const V8_FRAME_LINE_PATTERN = /^\s*at\s/u
@@ -68,6 +72,9 @@ function queryEnd(line: string, start: number, position: number): number {
   let depth = 0
   let quote: string | undefined
   let escapedWrapper = false
+  // A list that does not continue the query from one item does not from the next.
+  // Looking only once keeps long lists linear.
+  let mayContinue = true
   for (let i = position + 1; i < line.length; i++) {
     const char = line.charAt(i)
     const previous = line.charAt(i - 1)
@@ -85,12 +92,13 @@ function queryEnd(line: string, start: number, position: number): number {
     if (depth === 0 && char === wrapper) {
       const next = line.charAt(i + 1)
       // A quoted list may continue outside an apparent closing quote.
-      if (next === ',') {
+      if (next === ',' && mayContinue) {
         const continuation = listContinuation(line, i + 1, char)
         if (continuation !== undefined) {
           i = continuation
           continue
         }
+        mayContinue = false
       }
       if (wrapper === "'") {
         if (endsSingleQuotedUrl(line, i)) {
@@ -120,6 +128,10 @@ function redactPath(url: string, redact: (url: string) => string): string {
     return redact(url)
   }
   const boundary = url.search(/[?#]/u)
+  const payload = url.search(/\bdata:[^\s,:]*,/iu)
+  if (payload > 0 && (boundary === -1 || payload < boundary)) {
+    return redactPath(url.slice(0, payload), redact) + redact(url.slice(payload))
+  }
   const path = boundary === -1 ? url : url.slice(0, boundary)
   // Match policies against the whole path before separating adjacent
   // protocol-relative authorities. Punctuation plus a single slash is path data.
@@ -170,7 +182,7 @@ function recognize(line: string, start: number, cursor: number, frame: boolean):
       }
       if (char === "'" && line[start - 1] === "'") {
         // A single quote is valid in URL userinfo. Splitting before @ would
-        // pass an incomplete authority to the redactor and expose credentials.
+        // pass an incomplete authority to the redactor, which cannot remove the userinfo.
         if (authority) {
           authority = false
           const userinfo = /^[^\s"/<>\x60?#]*@/u.exec(line.slice(end))
@@ -183,7 +195,7 @@ function recognize(line: string, start: number, cursor: number, frame: boolean):
         // a closing quote immediately before the key's closing parenthesis.
         if (line[end - 1] === '(' || line[end - 1] === '=') {
           const close = quotedEnd(line, end, char)
-          if (close !== -1 && (line[close + 1] === ')' || line[close + 1] === ',')) {
+          if (close !== -1 && /[),]/u.test(line.charAt(close + 1)) && !/[?#]/u.test(line.slice(end, close))) {
             end = close + 1
             continue
           }
@@ -248,7 +260,7 @@ export function replaceUrlsInText(
         // resume inside the candidate to find nested or adjacent URLs.
         starts.lastIndex = Math.max(start + 1, starts.lastIndex)
         scanned += candidate.end - start
-        if (scanned > 8 * line.length) {
+        if (scanned > Math.max(MIN_SCAN_BUDGET, 8 * line.length)) {
           return '[REDACTED]'
         }
         if (!candidate.eligible) {

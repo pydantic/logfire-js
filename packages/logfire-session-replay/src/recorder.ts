@@ -272,9 +272,25 @@ export function startRecording(options: RecorderOptions): RecorderHandle {
     }
   }
   const reportedErrors = new Set<string>()
+  let sanitizingText = false
+  const sanitize = (event: RrwebEvent): RrwebEvent | undefined => {
+    if (event.type !== EventType.Custom) {
+      return sanitizeRecorderEvent(event, sanitizeOptions)
+    }
+    // A scrubbing callback can log to the captured console. Recording that call would run the callback again.
+    if (sanitizingText) {
+      return undefined
+    }
+    sanitizingText = true
+    try {
+      return sanitizeRecorderEvent(event, sanitizeOptions)
+    } finally {
+      sanitizingText = false
+    }
+  }
   const recordOptions: RrwebRecordOptions = {
     emit: (event) => {
-      const sanitized = sanitizeRecorderEvent(event, sanitizeOptions)
+      const sanitized = sanitize(event)
       if (sanitized !== undefined) {
         options.emit(sanitized)
       }
@@ -328,8 +344,11 @@ export function startRecording(options: RecorderOptions): RecorderHandle {
   if (options.maskAllText) {
     recordOptions.maskTextSelector = '*'
   } else if (options.maskAllInputs) {
-    // Cleared textareas can retain their initial value in child text nodes.
-    recordOptions.maskTextSelector = ['textarea', 'option:not([value])', options.maskTextSelector].filter(Boolean).join(', ')
+    // Cleared textareas can retain their initial value in child text nodes, and browsers copy the
+    // chosen option of a customizable select into selectedcontent.
+    recordOptions.maskTextSelector = ['textarea', 'option:not([value])', 'selectedcontent', options.maskTextSelector]
+      .filter(Boolean)
+      .join(', ')
   } else if (options.maskTextSelector !== undefined && options.maskTextSelector.length > 0) {
     recordOptions.maskTextSelector = options.maskTextSelector
   }

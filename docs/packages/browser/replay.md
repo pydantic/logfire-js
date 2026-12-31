@@ -79,12 +79,16 @@ scrubbing for both spans and replay. URL redaction is independent.
 
 Replay replaces sensitive text with `[Scrubbed]` and omits object fields whose
 names match sensitive patterns. When a JSON value matches, replay masks the
-whole argument because that value can label a sibling. Replay checks multiline
+whole argument because that value can label a sibling. A scrubbing callback decides
+what happens to a match in a single string. Replay checks JSON values and calls
+with several arguments as a whole without the callback, so it always masks a
+match there. Replay checks multiline
 messages together between stack frames. A message repeated in the stack
 uses the same sanitized text. Replay keeps recognized frame-only stacks and
 withholds ambiguous stacks for sensitive multiline messages. Relative URLs in
 error and console text resolve against the page origin to avoid adding private
-page paths. Malformed, deeply nested URLs can cause a whole line to be withheld.
+page paths. Very long lines that pack many URLs
+together without spaces can be withheld as a whole.
 
 Update the browser and replay packages together. Older browser SDKs do
 not forward scrubbing settings, so updated replay uses its own defaults.
