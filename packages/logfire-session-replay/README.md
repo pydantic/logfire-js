@@ -147,9 +147,16 @@ credentials.
 
 Replay reads `headers` and a `token` function when it sends a chunk, not when it
 records the events, and it cannot tell the token of another account from a
-refreshed token. A request or console message of these callbacks is recorded, but goes
-with the next upload and does not start one. To leave the request out, add its address
-to `ignoreUrlPatterns`. If the credentials depend on the user or the tenant:
+refreshed token.
+
+A request or console message that starts while replay waits for these callbacks is
+recorded, but it waits for the next upload instead of scheduling one. Otherwise a
+callback that requests a token would cause the next upload itself. Replay cannot
+recognize work that a callback leaves running after it returns, such as a token
+refresh in the background, or a change that it makes to the page. Add the address of
+such a request to `ignoreUrlPatterns`, or an idle page can keep uploading.
+
+If the credentials depend on the user or the tenant:
 
 - Set `getUser`, or `getDistinctId` if you do not use `getUser`. Without them, events
   that were recorded for one account can be sent with the credentials of the next one.
