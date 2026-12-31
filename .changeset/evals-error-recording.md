@@ -13,5 +13,5 @@ Record errors and argument names in evals in the same way as `span()` and `instr
 **Behavior changes** in `withOnlineEvaluation()`:
 
 - The wrapped function keeps the `length` of the original.
-- With `extractArgs: ['user_id']`, the span no longer records the arguments after the listed names. With `extractArgs: true`, it leaves out arguments whose parameter cannot be read, such as those after a default value with a regular expression, and destructured parameters. Evaluators still receive all arguments, those without a name as `arg1`, `arg2`, and so on.
+- With `extractArgs: ['user_id']`, the span no longer records the arguments after the listed names. With `extractArgs: true`, it leaves out arguments whose parameter cannot be read, such as those after a default value with a regular expression, and destructured arrays. Evaluators still receive all arguments, those without a name as `arg1`, `arg2`, and so on.
 - `context.inputs` uses parameter names for more functions: methods, arrow functions without parentheses such as `async text => ...`, and functions with default values or a rest parameter. An evaluator that received the bare value from such a function now receives an object. Pass `extractArgs: false` to keep positional values.

@@ -1779,7 +1779,7 @@ describe('instrument', () => {
     ['async (/* first, ( */ a, // second )\n user) => 1', ['x', 'ada'], { a: 'x', user: 'ada' }],
     ['function /* ( */ named(a, user) {}', ['x', 'ada'], { a: 'x', user: 'ada' }],
     ['function (pick = (a, b) => [a, b], user) {}', ['x', 'ada'], { pick: 'x', user: 'ada' }],
-    ['({ id }, user) => 1', [{ id: 1 }, 'ada'], { user: 'ada' }],
+    ['({ id }, user) => 1', [{ id: 1 }, 'ada'], { arg0: '{"id":1}', user: 'ada' }],
     ['([password], user) => 1', [['x'], 'ada'], { user: 'ada' }],
     ['(user, ...[password]) => 1', ['ada', 'x'], { user: 'ada' }],
     ['(pattern = /[(,]/, user) => 1', ['x', 'ada'], { pattern: 'x' }],

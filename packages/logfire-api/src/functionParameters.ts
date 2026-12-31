@@ -1,3 +1,5 @@
+import { logfireApiConfig } from './logfireApiConfig'
+
 export type InstrumentableFunction = (...args: never[]) => unknown
 
 const MAX_PARAMETER_TOKEN_LENGTH = 10_000
@@ -6,7 +8,12 @@ export interface DeclaredParameter {
   isRest: boolean
   /** Missing for a destructured parameter. */
   name: string | undefined
+  /** The source of a destructured object parameter, with its default value. */
+  objectPattern?: string
 }
+
+// Each name in such a pattern is also the key of its value.
+const FLAT_OBJECT_PATTERN = /^\{[^:{}[\].]*\}\s*(?:=|$)/u
 
 /**
  * The parameters in the source of a function, or `undefined` when they cannot be read reliably. A name that
@@ -70,8 +77,37 @@ export function extractParameters(fn: InstrumentableFunction): DeclaredParameter
 }
 
 function parseParameter(parameter: string): DeclaredParameter {
-  const match = /^(\.\.\.)?\s*([\p{ID_Start}$_][\p{ID_Continue}$]*)?/u.exec(parameter.trim())
-  return { isRest: match?.[1] !== undefined, name: match?.[2] }
+  const text = parameter.trim()
+  const match = /^(\.\.\.)?\s*([\p{ID_Start}$_][\p{ID_Continue}$]*)?/u.exec(text)
+  // The names after a default value that cannot be read are missing from the text.
+  const isComplete = text.split('{').length === text.split('}').length
+  return {
+    isRest: match?.[1] !== undefined,
+    name: match?.[2],
+    ...(text.startsWith('{') && isComplete ? { objectPattern: text } : {}),
+  }
+}
+
+/**
+ * Whether the keys of a value protect everything that a pattern names. In `{ p: password }` only the pattern
+ * says that `p` is sensitive, and an object with its own text form is recorded without its keys.
+ */
+function isProtectedByKeys(value: unknown, pattern: string): boolean {
+  try {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      return false
+    }
+    const { scrubber } = logfireApiConfig
+    const names = pattern.match(/[\p{ID_Start}$_][\p{ID_Continue}$]*/gu) ?? []
+    if (names.every((name) => scrubber.isSensitiveName?.(name) === false)) {
+      return true
+    }
+    const prototype: unknown = Object.getPrototypeOf(value)
+    return FLAT_OBJECT_PATTERN.test(pattern) && (prototype === Object.prototype || prototype === null) && !('toJSON' in value)
+  } catch {
+    // A proxy can refuse every read.
+    return false
+  }
 }
 
 const OPERATOR_WORD_PATTERN =
@@ -89,7 +125,7 @@ function isDivision(text: string): boolean {
 
 /**
  * The arguments of a call by name: the listed names, or with `true` the declared parameters. Scrubbing goes by
- * names, so an argument that nothing names is left out.
+ * names, so an argument that nothing names is left out, unless it is an object whose keys do.
  */
 export function nameArguments(
   fn: InstrumentableFunction,
@@ -103,9 +139,11 @@ export function nameArguments(
     }
     return named
   }
-  for (const [index, { isRest, name }] of (extractParameters(fn) ?? []).slice(0, args.length).entries()) {
+  for (const [index, { isRest, name, objectPattern }] of (extractParameters(fn) ?? []).slice(0, args.length).entries()) {
     if (name !== undefined) {
       named[name] = isRest ? args.slice(index) : args[index]
+    } else if (objectPattern !== undefined && isProtectedByKeys(args[index], objectPattern)) {
+      named[`arg${index.toString()}`] = args[index]
     }
   }
   return named
