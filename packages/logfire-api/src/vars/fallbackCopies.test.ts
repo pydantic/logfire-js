@@ -198,6 +198,39 @@ describe('code default isolation', () => {
     expect(Object.keys(value)).toEqual(['1'])
   })
 
+  it('keeps the named properties of an array', async () => {
+    const match = /(?<word>b)/u.exec('abc') as RegExpExecArray
+    const variable = defineVar<RegExpExecArray>('match', { codec: { parse: rejectValue }, default: () => match })
+
+    const { value } = await variable.get()
+
+    expect(value === match).toBe(false)
+    expect([...value]).toEqual(['b', 'b'])
+    expect([value.index, value.input, value.groups?.['word']]).toEqual([1, 'abc', 'b'])
+  })
+
+  it('keeps instances of array and buffer subclasses usable', async () => {
+    class Tags extends Array<string> {
+      readonly #label = 'tags'
+      label = (): string => this.#label
+    }
+    class Bytes extends Uint8Array {
+      readonly #label = 'bytes'
+      describe(): string {
+        return this.#label
+      }
+    }
+    const instances = { bytes: new Bytes(2), tags: new Tags() }
+    const variable = defineVar<typeof instances>('instances', { codec: { parse: rejectValue }, default: () => instances })
+
+    const { value } = await variable.get()
+
+    expect(value === instances).toBe(false)
+    expect(value.bytes.describe()).toBe('bytes')
+    expect(value.tags instanceof Tags).toBe(true)
+    expect(value.tags.label()).toBe('tags')
+  })
+
   it('copies a deeply nested default', async () => {
     const nested = JSON.parse(`${'['.repeat(20_000)}${']'.repeat(20_000)}`) as unknown
     const variable = defineVar<unknown>('nested', {

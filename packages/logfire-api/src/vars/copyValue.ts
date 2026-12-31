@@ -22,19 +22,6 @@ export function copyValue<T>(original: T): CopiedValue<T> {
     if (copies.has(value)) {
       return copies.get(value)
     }
-    if (Array.isArray(value)) {
-      const items: unknown[] = []
-      copies.set(value, items)
-      pending.push(() => {
-        items.length = value.length
-        // `forEach` skips the holes of a sparse array, so they stay holes.
-        value.forEach((item, index) => {
-          items[index] = copy(item)
-        })
-      })
-      return items
-    }
-
     const prototype = Object.getPrototypeOf(value) as object | null
     if (prototype === Map.prototype) {
       const map = new Map<unknown, unknown>()
@@ -61,18 +48,19 @@ export function copyValue<T>(original: T): CopiedValue<T> {
       copies.set(value, date)
       return date
     }
-    if (value instanceof ArrayBuffer) {
-      const buffer = value.slice(0)
+    if (prototype === ArrayBuffer.prototype) {
+      const buffer = (value as ArrayBuffer).slice(0)
       copies.set(value, buffer)
       return buffer
     }
-    if (ArrayBuffer.isView(value)) {
+    if (ArrayBuffer.isView(value) && isBuiltInView(value, prototype)) {
       const view = copyView(value, copy(value.buffer) as ArrayBuffer)
       copies.set(value, view)
       return view
     }
-    if (prototype === null || Object.getPrototypeOf(prototype) === null) {
-      const record = Object.create(prototype) as object
+    const isArray = Array.isArray(value) && isBuiltInArrayPrototype(prototype)
+    if (isArray || prototype === null || Object.getPrototypeOf(prototype) === null) {
+      const record = isArray ? [] : (Object.create(prototype) as object)
       copies.set(value, record)
       pending.push(() => {
         for (const key of Reflect.ownKeys(value)) {
@@ -96,15 +84,33 @@ export function copyValue<T>(original: T): CopiedValue<T> {
   return { sharesInstances, value }
 }
 
+/** Arrays from another realm have their own `Array.prototype`, which also sits right above an `Object.prototype`. */
+function isBuiltInArrayPrototype(prototype: object | null): boolean {
+  const parent = prototype === null ? null : (Object.getPrototypeOf(prototype) as object | null)
+  return parent !== null && Object.getPrototypeOf(parent) === null
+}
+
+function isBuiltInView(view: ArrayBufferView, prototype: object | null): boolean {
+  return prototype === builtInViewType(view).prototype || prototype === nodeBufferPrototype()
+}
+
+/** The tag names the built-in type, also for an instance of a subclass. */
+function builtInViewType(view: ArrayBufferView): Uint8ArrayConstructor {
+  return (globalThis as unknown as Record<string, Uint8ArrayConstructor>)[(view as Uint8Array)[Symbol.toStringTag]] as Uint8ArrayConstructor
+}
+
+function nodeBufferPrototype(): object | undefined {
+  return (globalThis as { Buffer?: { prototype: object } }).Buffer?.prototype
+}
+
 /** Views of one buffer keep sharing it, because `buffer` is the copy of the buffer that they share. */
 function copyView(view: ArrayBufferView, buffer: ArrayBuffer): ArrayBufferView {
   if (view instanceof DataView) {
     return new DataView(buffer, view.byteOffset, view.byteLength)
   }
   const array = view as Uint8Array
-  // The tag names the built-in type. The constructor of a Node.js Buffer is deprecated, so its prototype is set instead.
-  const TypedArray = (globalThis as unknown as Record<string, Uint8ArrayConstructor>)[array[Symbol.toStringTag]] as Uint8ArrayConstructor
-  const copied = new TypedArray(buffer, array.byteOffset, array.length)
+  const copied = new (builtInViewType(array))(buffer, array.byteOffset, array.length)
   const prototype = Object.getPrototypeOf(array) as object
-  return Object.getPrototypeOf(copied) === prototype ? copied : (Object.setPrototypeOf(copied, prototype) as Uint8Array)
+  // The constructor of a Node.js Buffer is deprecated, so its prototype is set instead.
+  return prototype === nodeBufferPrototype() ? (Object.setPrototypeOf(copied, prototype) as Uint8Array) : copied
 }
