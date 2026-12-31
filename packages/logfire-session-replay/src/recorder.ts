@@ -3,6 +3,8 @@ import { record } from '@rrweb/record'
 import { LogfireAttributeScrubber } from '../../logfire-api/src/AttributeScrubber'
 import { findCssReplacements, maskCssDeclarationValue, maskCssImageUrls, mayHoldCssImageUrl } from './cssImageUrls'
 import type { CssReplacement } from './cssImageUrls'
+import { isChoiceControl, maskFormValue, omitChoiceState } from './formPrivacy'
+import type { FormElement } from './formPrivacy'
 import { cssElementReference, isElementIdReference, mayReferenceCssUrl, redactSrcset, redactUrl, sameDocumentFragment } from './privacy'
 import type { UrlTransform } from './privacy'
 import { sanitizeCustomEvent } from './replayText'
@@ -50,7 +52,6 @@ const UI_STATE_DATA_ATTRIBUTE_NAMES = new Set([
 ])
 // Flag values such as `data-expanded="true"` carry no personal data and are matched by selectors.
 const FLAG_DATA_ATTRIBUTE_VALUES = new Set(['', 'false', 'true'])
-const TEXT_VALUE_INPUT_TYPES = new Set(['button', 'reset', 'submit'])
 // Attributes that only ever load an image, whatever element carries them.
 const IMAGE_ONLY_ATTRIBUTE_NAMES = new Set(['background', 'imagesrcset', 'poster', 'srcset'])
 // A 1x1 gray PNG for an image whose natural size is not known yet. It stretches to whatever size the
@@ -163,13 +164,8 @@ interface StyleText {
   replacements: CssReplacement[]
 }
 
-/** What image masking needs to know about the element that carries a set of attributes. */
-interface ElementContext {
-  tagName: string
+interface ElementContext extends FormElement {
   isSVG: boolean
-  getAttribute: (name: string) => string | undefined
-  /** The live element, used to measure a masked image. */
-  findNode: () => Element | undefined
   /** Whether the attributes describe a whole serialized element rather than an attribute mutation. */
   serialized: boolean
 }
@@ -332,8 +328,8 @@ export function startRecording(options: RecorderOptions): RecorderHandle {
   if (options.maskAllText) {
     recordOptions.maskTextSelector = '*'
   } else if (options.maskAllInputs) {
-    // Without a value attribute the option's text is its submitted value.
-    recordOptions.maskTextSelector = ['option:not([value])', options.maskTextSelector].filter(Boolean).join(', ')
+    // Cleared textareas can retain their initial value in child text nodes.
+    recordOptions.maskTextSelector = ['textarea', 'option:not([value])', options.maskTextSelector].filter(Boolean).join(', ')
   } else if (options.maskTextSelector !== undefined && options.maskTextSelector.length > 0) {
     recordOptions.maskTextSelector = options.maskTextSelector
   }
@@ -375,15 +371,6 @@ function errorMessage(error: unknown): string {
   }
 }
 
-function isChoiceControl(node: Node | undefined): boolean {
-  if (node?.nodeType !== 1) {
-    return false
-  }
-  const element = node as Element
-  const selector = 'input[type="radio"],input[type="checkbox"],[role="radio"],[role="checkbox"],[role="switch"]'
-  return element.closest(selector) !== null || element.closest('label')?.control?.matches(selector) === true
-}
-
 function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): RrwebEvent | undefined {
   if (typeof event.data !== 'object' || event.data === null) {
     return event
@@ -405,20 +392,24 @@ function sanitizeRecorderEvent(event: RrwebEvent, options: SanitizeOptions): Rrw
 
   if (
     event.type === EventType.IncrementalSnapshot &&
-    options.maskInputs &&
-    (data['source'] === IncrementalSource.Input || data['source'] === IncrementalSource.MouseInteraction)
+    (data['source'] === IncrementalSource.Input || (options.maskInputs && data['source'] === IncrementalSource.MouseInteraction))
   ) {
     // A radio change identifies both the selected option and the one it replaced.
     const node = typeof data['id'] === 'number' ? options.findNode(data['id']) : undefined
-    if (isChoiceControl(node)) {
+    if (options.maskInputs && isChoiceControl(node)) {
       return undefined
     }
     if (data['source'] === IncrementalSource.Input) {
-      if (node === undefined || data['isChecked'] === true) {
+      if (options.maskInputs && (node === undefined || data['isChecked'] === true)) {
         return undefined
       }
+      const element = describeElement(data, {}, options)
+      const mask = maskFormValue(element, options.maskInputs, options.maskTextAttributes)
+      if (!options.maskInputs && !mask) {
+        return event
+      }
       const { isChecked: _checked, ...input } = data
-      return { ...event, data: { ...input, text: maskText(data['text']) } }
+      return { ...event, data: { ...(options.maskInputs ? input : data), text: mask ? maskText(data['text']) : data['text'] } }
     }
   }
 
@@ -487,65 +478,28 @@ function sanitizeSnapshotValue(value: unknown, options: SanitizeOptions): unknow
   return changed ? sanitized : value
 }
 
-const CHOICE_STATE_ATTRIBUTES = new Set([
-  'checked',
-  'aria-checked',
-  'data-checked',
-  'selected',
-  'data-headlessui-state',
-  'data-state',
-  'aria-selected',
-  'data-selected',
-])
-function isChoiceState(name: string, value: unknown, element: ElementContext): boolean {
-  if (name === 'aria-selected' || name === 'data-selected') {
-    return element.tagName === 'option' || element.tagName === '' || element.getAttribute('role') === 'option'
-  }
-  if (name === 'data-state') {
-    return (
-      value === null ||
-      value === '' ||
-      (typeof value === 'string' && /\b(?:checked|unchecked|indeterminate)\b/iu.test(value)) ||
-      element.tagName === 'input' ||
-      element.getAttribute('aria-checked') !== undefined ||
-      /^(?:radio|checkbox|switch)$/iu.test(element.getAttribute('role') ?? '')
-    )
-  }
-  return true
-}
-
 function sanitizeAttributes(value: unknown, options: SanitizeOptions, node: Record<string, unknown>): unknown {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return value
   }
 
   const attributes = value as Record<string, unknown>
-  const element = options.maskImages ? describeElement(node, attributes, options) : undefined
-  const masksLabel =
-    options.maskTextAttributes && typeof attributes['type'] === 'string' && TEXT_VALUE_INPUT_TYPES.has(attributes['type'].toLowerCase())
+  const element = describeElement(node, attributes, options)
   let changed = false
   let maskedImage = false
   const sanitized: Record<string, unknown> = {}
   for (const [name, attributeValue] of Object.entries(attributes)) {
     const lowerName = name.toLowerCase()
-    if (
-      options.maskInputs &&
-      CHOICE_STATE_ATTRIBUTES.has(lowerName) &&
-      isChoiceState(lowerName, attributeValue, element ?? describeElement(node, attributes, options))
-    ) {
+    if (options.maskInputs && omitChoiceState(lowerName, attributeValue, element)) {
       changed = true
       continue
     }
-    let next: unknown = attributeValue
-    if (element !== undefined && typeof attributeValue === 'string' && attributeValue.length > 0 && loadsImage(element, lowerName)) {
+    let next: unknown
+    if (options.maskImages && typeof attributeValue === 'string' && attributeValue.length > 0 && loadsImage(element, lowerName)) {
       next = IMAGE_ONLY_ATTRIBUTE_NAMES.has(lowerName) ? '' : MASKED_IMAGE_SOURCE
       maskedImage = true
-    } else if (lowerName === 'value' && (options.maskInputs || masksLabel)) {
-      // Mutations can omit the type. If the mirror lost the node, assume it was a control.
-      const { tagName } = element ?? describeElement(node, attributes, options)
-      if (masksLabel || tagName === '' || tagName === 'input' || tagName === 'option' || tagName === 'textarea' || tagName === 'select') {
-        next = maskText(attributeValue)
-      }
+    } else if (lowerName === 'value' && maskFormValue(element, options.maskInputs, options.maskTextAttributes)) {
+      next = maskText(attributeValue)
     } else {
       next = sanitizeAttribute(lowerName, attributeValue, options)
     }
@@ -556,7 +510,7 @@ function sanitizeAttributes(value: unknown, options: SanitizeOptions, node: Reco
   }
   // An image can get its source from `srcset` or a `<picture>` source alone, so every serialized
   // image, and every image whose source changes, gets a placeholder `src`.
-  if (element?.tagName === 'img' && !element.isSVG && (element.serialized || maskedImage)) {
+  if (options.maskImages && element.tagName === 'img' && !element.isSVG && (element.serialized || maskedImage)) {
     changed = setImagePlaceholder(sanitized, element, options) || changed
   }
   return changed ? sanitized : value

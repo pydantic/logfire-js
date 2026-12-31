@@ -1,0 +1,71 @@
+const LABEL_TYPES = new Set(['button', 'reset', 'submit'])
+const CHOICE_ROLES = ['radio', 'checkbox', 'switch', 'option', 'menuitemcheckbox', 'menuitemradio']
+const CHOICE_SELECTOR = [
+  'option',
+  'input[type="radio"]',
+  'input[type="checkbox"]',
+  ...CHOICE_ROLES.map((role) => '[role~="' + role + '" i]'),
+].join(',')
+const STATE_FLAGS = new Set(['aria-selected', 'data-selected', 'data-state', 'data-headlessui-state'])
+const ALWAYS_PRIVATE = new Set(['checked', 'aria-checked', 'data-checked', 'selected'])
+
+export interface FormElement {
+  tagName: string
+  getAttribute: (name: string) => string | undefined
+  findNode: () => Element | undefined
+}
+
+export function isChoiceControl(node: Node | undefined): boolean {
+  if (node?.nodeType !== 1) {
+    return false
+  }
+  const element = node as Element
+  return element.closest(CHOICE_SELECTOR) !== null || element.closest('label')?.control?.matches(CHOICE_SELECTOR) === true
+}
+
+export function maskFormValue(element: FormElement, maskInputs: boolean, maskText: boolean): boolean {
+  const { tagName } = element
+  // A mutation can omit type. Only expose a label if the mirror still
+  // identifies its control, since unknown values could be ordinary inputs.
+  if (tagName === '') {
+    return maskInputs || maskText
+  }
+  if (tagName === 'input' && LABEL_TYPES.has(element.getAttribute('type')?.toLowerCase() ?? '')) {
+    return maskText
+  }
+  return maskInputs && (tagName === 'input' || tagName === 'textarea' || tagName === 'select' || tagName === 'option')
+}
+
+export function omitChoiceState(name: string, value: unknown, element: FormElement): boolean {
+  if (ALWAYS_PRIVATE.has(name)) {
+    return true
+  }
+  if (!STATE_FLAGS.has(name)) {
+    return false
+  }
+  if (element.tagName === '') {
+    return !(name === 'data-state' && (value === 'open' || value === 'closed'))
+  }
+  if (element.tagName === 'option' || element.getAttribute('aria-checked') !== undefined) {
+    return true
+  }
+  const type = element.getAttribute('type')?.toLowerCase()
+  if (element.tagName === 'input' && (type === 'radio' || type === 'checkbox')) {
+    return true
+  }
+  if (
+    element
+      .getAttribute('role')
+      ?.toLowerCase()
+      .split(/\s+/u)
+      .some((role) => CHOICE_ROLES.includes(role)) === true
+  ) {
+    return true
+  }
+  if (typeof value === 'string' && /\b(?:checked|unchecked|indeterminate)\b/iu.test(value)) {
+    return true
+  }
+  // A label and its descendants can repeat the control state, while e.g.
+  // dialog state removals must still reach playback.
+  return isChoiceControl(element.findNode())
+}

@@ -94,12 +94,15 @@ hooks. Objects that contain unsupported values or cycles, exceed 32 levels
 of nesting, or serialize to more than 1,024 UTF-16 code units appear as
 `[Omitted]`.
 
-`maskAllInputs` masks radio, checkbox, hidden input, and option values even when
-text masking is off. An option without a value attribute submits its text,
-so replay masks that text too. By default replay omits checked states and direct
-interactions with radio buttons, checkboxes, and their labels. Setting
-`maskAllInputs: false` restores both values and checked states. Pointer
-movement and changes elsewhere on the page can still reveal choices.
+`maskAllInputs` defaults to true. It masks input and option values in
+snapshots and updates, including hidden fields, cleared textarea content,
+and the text of options without explicit values. Button, submit, and reset
+input labels follow `maskAllText`, which also defaults to true.
+
+Input masking hides checked states and direct interactions with radio
+buttons, checkboxes, their labels, ARIA options, switches, and checkable menu
+items. Set `maskAllInputs: false` to record values and checked states.
+Pointer movement and other page changes can still reveal choices.
 Use `blockSelector` to exclude sensitive sections.
 
 Images follow text masking: with the default `maskAllText: true`, replay also

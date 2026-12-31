@@ -285,15 +285,16 @@ Replay clears `srcdoc` and `ping` in snapshots and later DOM updates, even
 when text masking and URL redaction are off. Embedded HTML can contain a
 second copy of private text, and playback does not need link tracking URLs.
 
-The recorder masks all rendered text and input values by default
-(`maskAllText: true`, `maskAllInputs: true`). `maskAllInputs` also masks
-hidden, radio, checkbox, and option values in snapshots and updates. By default,
-replay hides checked states and omits direct interactions with radio buttons,
-checkboxes, and their labels. It omits `aria-checked`, `data-checked`,
-`data-headlessui-state`, and selection changes on options. If an option has
-no explicit value, replay masks its text because the form submits it. Set `maskAllInputs: false`
-to record values and checked states. Pointer positions and other page changes
-can still reveal choices. Use `blockSelector` for sensitive sections.
+`maskAllInputs` defaults to true. It masks input and option values in
+snapshots and updates, including hidden fields, cleared textarea content,
+and the text of options without explicit values. Button, submit, and reset
+input labels follow `maskAllText`, which also defaults to true.
+
+Input masking hides checked states and direct interactions with radio
+buttons, checkboxes, their labels, ARIA options, switches, and checkable menu
+items. Set `maskAllInputs: false` to record values and checked states.
+Pointer movement and other page changes can still reveal choices.
+Use `blockSelector` to exclude sensitive sections.
 
 `maskAllText` also masks the text-bearing attributes
 `title`, `alt`, `content`, `aria-label`, `aria-description`, `aria-placeholder`,

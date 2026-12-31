@@ -608,3 +608,57 @@ it.each([true, false])('handles unsafe console objects without calling getters (
     warn.mockRestore()
   }
 })
+
+it('masks cleared textarea children and omits choice interactions while retaining widget updates', async () => {
+  document.body.innerHTML = `
+    <textarea>fixtureDefault</textarea>
+    <div role="dialog" data-state="open" data-headlessui-state="open"></div>
+    <input type="radio" data-selected="true">
+    <div role="checkbox" data-selected="true"></div>
+    <div role="option" aria-selected="true"><span>Choice</span></div>
+    <div role="menuitemradio" aria-checked="true"></div>
+    <div role="menuitemcheckbox" aria-checked="true"></div>`
+  const textarea = document.querySelector('textarea')
+  if (textarea === null) {
+    throw new Error('Missing textarea')
+  }
+  textarea.value = ''
+  const { events, body } = await recordUpload(
+    () => {
+      for (const node of document.querySelectorAll<HTMLElement>('input,[role]:not([role="dialog"]),span')) {
+        node.click()
+        if (node.localName !== 'span') {
+          node.setAttribute('data-selected', 'false')
+        }
+      }
+      const dialog = document.querySelector('[role="dialog"]')
+      if (dialog === null) {
+        throw new Error('Missing dialog')
+      }
+      dialog.removeAttribute('data-state')
+      dialog.setAttribute('data-headlessui-state', 'closed')
+    },
+    { maskAllText: false }
+  )
+  expect(body).not.toMatch(/fixture|data-selected|aria-selected|aria-checked/u)
+  expect(body).toContain('"data-state":null')
+  expect(body).toContain('"data-headlessui-state":"closed"')
+  expect(events.map((event) => event.data)).not.toContainEqual(expect.objectContaining({ source: IncrementalSource.MouseInteraction }))
+})
+
+it.each([true, false])('uses text masking for button labels in snapshots and typeless mutations (maskAllText %s)', async (maskAllText) => {
+  document.body.innerHTML = ['submit', 'reset', 'button'].map((type) => `<input type="${type}" value="Pay${type}">`).join('')
+  const { body } = await recordUpload(
+    () => {
+      for (const node of document.querySelectorAll('input')) {
+        node.setAttribute('value', 'Update' + node.type)
+        node.dispatchEvent(new Event('change', { bubbles: true }))
+      }
+    },
+    { maskAllText, maskAllInputs: !maskAllText }
+  )
+  for (const type of ['submit', 'reset', 'button']) {
+    expect(body.includes('Pay' + type)).toBe(!maskAllText)
+    expect(body.includes('Update' + type)).toBe(!maskAllText)
+  }
+})
