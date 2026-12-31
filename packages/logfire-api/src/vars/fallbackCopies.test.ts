@@ -21,6 +21,10 @@ const stringCodec: VariableCodec<string> = {
   },
 }
 
+const rejectValue = (): never => {
+  throw new TypeError('Rejected')
+}
+
 describe('code default isolation', () => {
   beforeEach(() => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -155,6 +159,43 @@ describe('code default isolation', () => {
     expect(second).toMatchObject({ reason: 'other_error' })
     expect(second.value).toBeInstanceOf(Thread)
     expect(fallback.messages).toEqual(['system'])
+  })
+
+  it('keeps shared dates and buffers shared in the copy', async () => {
+    const date = new Date(0)
+    const bytes = Buffer.from([1, 2, 3, 4])
+    const shared = {
+      byDate: new Map([[date, 'epoch']]),
+      bytes,
+      date,
+      tail: new DataView(bytes.buffer, bytes.byteOffset + 2, 2),
+      words: new Uint16Array(new ArrayBuffer(8), 2, 2),
+    }
+    const variable = defineVar<typeof shared>('shared', { codec: { parse: rejectValue }, default: () => shared })
+
+    const { value } = await variable.get()
+
+    expect(value.date === date).toBe(false)
+    expect(value.byDate.get(value.date)).toBe('epoch')
+    expect(Buffer.isBuffer(value.bytes)).toBe(true)
+    expect([...value.bytes]).toEqual([1, 2, 3, 4])
+    expect([value.words.byteOffset, value.words.length]).toEqual([2, 2])
+    value.bytes[2] = 9
+    expect(value.tail.getUint8(0)).toBe(9)
+    expect(bytes[2]).toBe(3)
+  })
+
+  it('keeps the holes of a sparse array', async () => {
+    const sparse: unknown[] = []
+    sparse[1] = 'b'
+    sparse.length = 4
+    const variable = defineVar<unknown[]>('sparse', { codec: { parse: rejectValue }, default: () => sparse })
+
+    const { value } = await variable.get()
+
+    expect(value === sparse).toBe(false)
+    expect(value.length).toBe(4)
+    expect(Object.keys(value)).toEqual(['1'])
   })
 
   it('copies a deeply nested default', async () => {

@@ -26,9 +26,11 @@ export function copyValue<T>(original: T): CopiedValue<T> {
       const items: unknown[] = []
       copies.set(value, items)
       pending.push(() => {
-        for (const item of value) {
-          items.push(copy(item))
-        }
+        items.length = value.length
+        // `forEach` skips the holes of a sparse array, so they stay holes.
+        value.forEach((item, index) => {
+          items[index] = copy(item)
+        })
       })
       return items
     }
@@ -55,12 +57,19 @@ export function copyValue<T>(original: T): CopiedValue<T> {
       return set
     }
     if (prototype === Date.prototype) {
-      return new Date((value as Date).getTime())
+      const date = new Date((value as Date).getTime())
+      copies.set(value, date)
+      return date
     }
-    if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
-      const buffer = structuredClone(value)
-      // A Node.js Buffer comes back as a plain Uint8Array.
-      return Object.getPrototypeOf(buffer) === prototype ? buffer : (Object.setPrototypeOf(buffer, prototype) as object)
+    if (value instanceof ArrayBuffer) {
+      const buffer = value.slice(0)
+      copies.set(value, buffer)
+      return buffer
+    }
+    if (ArrayBuffer.isView(value)) {
+      const view = copyView(value, copy(value.buffer) as ArrayBuffer)
+      copies.set(value, view)
+      return view
     }
     if (prototype === null || Object.getPrototypeOf(prototype) === null) {
       const record = Object.create(prototype) as object
@@ -85,4 +94,17 @@ export function copyValue<T>(original: T): CopiedValue<T> {
     fill()
   }
   return { sharesInstances, value }
+}
+
+/** Views of one buffer keep sharing it, because `buffer` is the copy of the buffer that they share. */
+function copyView(view: ArrayBufferView, buffer: ArrayBuffer): ArrayBufferView {
+  if (view instanceof DataView) {
+    return new DataView(buffer, view.byteOffset, view.byteLength)
+  }
+  const array = view as Uint8Array
+  // The tag names the built-in type. The constructor of a Node.js Buffer is deprecated, so its prototype is set instead.
+  const TypedArray = (globalThis as unknown as Record<string, Uint8ArrayConstructor>)[array[Symbol.toStringTag]] as Uint8ArrayConstructor
+  const copied = new TypedArray(buffer, array.byteOffset, array.length)
+  const prototype = Object.getPrototypeOf(array) as object
+  return Object.getPrototypeOf(copied) === prototype ? copied : (Object.setPrototypeOf(copied, prototype) as Uint8Array)
 }
