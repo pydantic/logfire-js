@@ -241,12 +241,13 @@ or the credentials.
 Replay reads `headers` and a `token` function when it sends a chunk, and it cannot
 tell the token of another account from a refreshed token. If the credentials
 depend on the user or the tenant, return an ID from `getUser`, or from
-`getDistinctId` if you do not use `getUser`, that changes whenever the account does,
-and not later than the credentials. If one user can switch tenant, include the tenant
-in the ID. Without such an ID, events that were recorded for one account can be sent
-with the credentials of the next one. In that case, call
-`await cleanup.sessionReplay?.stop()` before the account changes, and start replay
-again after a page load. Do the same before a sign-out if the credentials change then,
+`getDistinctId` if you do not use `getUser`, that changes at the same
+time as the credentials. If one user can switch tenant, include the tenant in the ID.
+Without such an ID, or when one changes before the other, events of one account can be
+sent with the credentials of another. If you cannot change both at the same time, call
+`await cleanup.sessionReplay?.stop()` before either changes. After both have changed,
+replay starts again with the next page load, or after `await cleanup()` and a new
+`configureFrontend()` call. Do the same for a sign-out if the credentials change then,
 because a sign-out keeps the recorded events.
 
 When `sessionReplay.getDistinctId` is not configured, replay uses the same

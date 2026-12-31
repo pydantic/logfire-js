@@ -162,11 +162,14 @@ If the credentials depend on the user or the tenant:
   that were recorded for one account can be sent with the credentials of the next one.
   While `getUser` returns a user, only the ID of that user counts.
 - Return an ID that changes whenever the credentials change to another account. If one
-  user can switch tenant, include the tenant in the ID, such as `acme:42`. Change the
-  ID before the credentials or together with them, not after.
-- If you cannot return such an ID, call `await replay.stop()` before the account
-  changes, and start replay again after a page load. Do the same before a sign-out if
-  the credentials change then, because a sign-out keeps the recorded events. `flush()`
+  user can switch tenant, include the tenant in the ID, such as `acme:42`.
+- Change the ID and the credentials at the same time. If the credentials change first,
+  events of the earlier account are sent with the new credentials. If the ID changes
+  first, events of the new account are sent with the old credentials.
+- If you cannot return such an ID, or cannot change both at the same time, call
+  `await replay.stop()` before either changes. After both have changed, start replay
+  again with a new `startSessionReplay()` call. Do the same for a sign-out if the
+  credentials change then, because a sign-out keeps the recorded events. `flush()`
   is not sufficient: replay that waits for an error, or for `minSessionDurationMs`,
   keeps its buffer.
 

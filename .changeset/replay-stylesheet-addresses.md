@@ -9,4 +9,4 @@ Record stylesheet URLs the same way whatever the page address is, and limit the 
 - URLs longer than 4,096 characters keep only the scheme with `redactUrlPatterns: []` too. This includes URLs that the browser makes long by resolving them against a long page address.
 - The page address is also removed where `url()` is inside a string, a comment, or an invalid rule of a stylesheet.
 - With `maskAllImages: false`, a stylesheet value where an escape joins a word with `url(` is recorded as invalid, as browsers treat it.
-- The documentation says what an application must do when `headers` or `token` depends on the account: return an ID from `getUser` (or from `getDistinctId`, without `getUser`) that changes with the account, or stop replay first.
+- The documentation says what an application must do when `headers` or `token` depends on the account: return an ID from `getUser` (or from `getDistinctId`, without `getUser`) that changes at the same time as the credentials, or stop replay before either changes and start it again after both have changed.
