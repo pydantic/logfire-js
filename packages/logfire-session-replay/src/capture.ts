@@ -17,6 +17,8 @@ interface CaptureOptions {
 interface NetworkCaptureOptions extends CaptureOptions {
   ignoreUrlPatterns: RegExp[]
   now: () => number
+  /** Selects, when a request starts, what records it. Defaults to the emitter of the capture. */
+  emitterForRequest?: () => Emit
   redactUrlPatterns: RegExp[]
   transformUrl?: UrlTransform | undefined
 }
@@ -148,6 +150,7 @@ function captureFetch(emit: Emit, options: NetworkCaptureOptions): Stop {
       if (!isActive()) {
         return callOriginal.call(this, input, init)
       }
+      const emitRequest = options.emitterForRequest?.() ?? emit
       const startedAt = options.now()
       const method = getFetchMethod(input, init)
       const rawUrl = getFetchUrl(input)
@@ -161,7 +164,7 @@ function captureFetch(emit: Emit, options: NetworkCaptureOptions): Stop {
         const response = await callOriginal.call(this, input, init)
         if (isActive()) {
           safeEmit(
-            emit,
+            emitRequest,
             CustomTag.Network,
             createNetworkPayload({
               method,
@@ -178,7 +181,7 @@ function captureFetch(emit: Emit, options: NetworkCaptureOptions): Stop {
       } catch (error) {
         if (isActive()) {
           safeEmit(
-            emit,
+            emitRequest,
             CustomTag.Network,
             createNetworkPayload({
               method,
@@ -248,6 +251,7 @@ function captureXhr(emit: Emit, options: NetworkCaptureOptions): Stop {
               return originalSend.apply(this, args)
             }
 
+            const emitRequest = options.emitterForRequest?.() ?? emit
             state.startedAt = options.now()
             state.reqBytes = sizeOfBody(body)
 
@@ -264,7 +268,7 @@ function captureXhr(emit: Emit, options: NetworkCaptureOptions): Stop {
               this.removeEventListener('timeout', markFailed)
               if (isActive()) {
                 safeEmit(
-                  emit,
+                  emitRequest,
                   CustomTag.Network,
                   createNetworkPayload({
                     method: state.method,
@@ -294,7 +298,7 @@ function captureXhr(emit: Emit, options: NetworkCaptureOptions): Stop {
               this.removeEventListener('loadend', finalize)
               if (isActive()) {
                 safeEmit(
-                  emit,
+                  emitRequest,
                   CustomTag.Network,
                   createNetworkPayload({
                     method: state.method,

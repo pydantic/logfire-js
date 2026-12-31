@@ -174,6 +174,8 @@ export class ReplayTransport {
   private readonly onPermanentRejection: (() => void) | undefined
   private permanentlyRejected = false
   private withdrawn = false
+  private credentialReads = 0
+  private addingWithoutFlush = false
 
   constructor(
     config: ResolvedSessionReplayConfig,
@@ -311,7 +313,8 @@ export class ReplayTransport {
 
     if (this.mode === 'full' && this.pendingBytes >= this.config.maxBufferBytes && event.type !== EventType.Meta) {
       this.flushAndReport()
-    } else {
+    } else if (!this.addingWithoutFlush || event.type !== EventType.Custom) {
+      // Adding an event can also restart the recording for a new user, and that snapshot is not held back.
       this.scheduleFlush()
     }
   }
@@ -604,6 +607,24 @@ export class ReplayTransport {
     this.flushInternal().catch((error: unknown) => {
       safeReportError(this.config.onError, error)
     })
+  }
+
+  isReadingCredentials(): boolean {
+    return this.credentialReads > 0
+  }
+
+  /**
+   * Add custom events that go with the next upload but do not cause one. A credential callback can record
+   * events, such as its own token request, and an upload for these would call the callback again.
+   */
+  addWithoutFlush(add: () => void): void {
+    const previous = this.addingWithoutFlush
+    this.addingWithoutFlush = true
+    try {
+      add()
+    } finally {
+      this.addingWithoutFlush = previous
+    }
   }
 
   private scheduleFlush(): void {
@@ -1462,7 +1483,14 @@ export class ReplayTransport {
     try {
       const url = `${this.config.replayUrl.replace(/\/+$/u, '')}/${encodeURIComponent(upload.sessionId)}?seq=${String(upload.seq)}`
       // A stalled header or token callback would otherwise hold the queue head forever.
-      const headers = await raceAbort(this.getUploadHeaders(), controller.signal)
+      // Counted until the wait ends, so a callback that never settles does not hold back later events.
+      this.credentialReads++
+      let headers: Record<string, string>
+      try {
+        headers = await raceAbort(this.getUploadHeaders(), controller.signal)
+      } finally {
+        this.credentialReads--
+      }
       // The callbacks return the current credentials, and the user can change while they resolve.
       const resolvesCredentials = this.config.headers !== undefined || typeof this.config.token === 'function'
       const userChanged = resolvesCredentials && isOtherOwner(upload.owner, this.ownerOf(this.readUser().identity))
