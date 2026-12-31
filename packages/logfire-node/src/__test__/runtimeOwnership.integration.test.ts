@@ -2,7 +2,7 @@
 import type { Instrumentation } from '@opentelemetry/instrumentation'
 import type { SpanProcessor } from '@opentelemetry/sdk-trace-base'
 
-import { context, metrics, propagation, ROOT_CONTEXT, trace } from '@opentelemetry/api'
+import { context, createNoopMeter, metrics, propagation, ROOT_CONTEXT, trace } from '@opentelemetry/api'
 import { logs } from '@opentelemetry/api-logs'
 import { suppressTracing } from '@opentelemetry/core'
 import { getEvalsSpanProcessor } from 'logfire/evals'
@@ -110,6 +110,87 @@ describe('ownership of a configuration', () => {
     expect(old.ended).toEqual(['queued span'])
   })
 
+  it('reports no measurement made after configure() returned', async () => {
+    configure(sendingTo(first))
+    const meter = metrics.getMeter('app')
+    const sum = meter.createCounter('app.sum')
+    const level = meter.createUpDownCounter('app.level')
+    const size = meter.createHistogram('app.size')
+    const gauge = meter.createGauge('app.gauge')
+    // The last collection waits for it before it reads the other instruments.
+    meter.createObservableGauge('app.slow').addCallback(async (result) => {
+      await delay(200)
+      result.observe(1, { when: 'observed-point' })
+    })
+    const measure = (when: string) => {
+      sum.add(1, { when })
+      level.add(1, { when })
+      size.record(1, { when })
+      gauge.record(1, { when })
+      metrics.getMeter('app').createCounter('app.sum').add(1, { when })
+    }
+    measure('early-point')
+
+    configure(local)
+    measure('late-point')
+    meter.createCounter('app.new').add(1, { when: 'late-point' })
+    await Promise.resolve()
+    measure('late-point')
+    await delay(50)
+    measure('late-point')
+    await vi.waitFor(() => {
+      expect(first.received('/v1/metrics', 'observed-point')).toBe(true)
+    })
+
+    expect(first.received('/v1/metrics', 'early-point')).toBe(true)
+    expect(first.received('/v1/metrics', 'late-point')).toBe(false)
+  })
+
+  it('reports measurements of the current configuration after a replacement', async () => {
+    configure(sendingTo(first))
+    configure(sendingTo(second))
+    metrics.getMeter('app').createCounter('app.jobs').add(2, { when: 'current-point' })
+    await forceFlush()
+
+    expect(second.received('/v1/metrics', 'current-point')).toBe(true)
+  })
+
+  it.each([{ flush: true }, { flush: false }])('reports no measurement made after the flush of shutdown(%j)', async (options) => {
+    const old = lifecycleProcessor()
+    configure({ ...sendingTo(first), additionalSpanProcessors: [old.processor] })
+    const counter = metrics.getMeter('app').createCounter('app.jobs')
+    counter.add(1, { when: 'early-point' })
+    old.processor.shutdown = async () => {
+      counter.add(1, { when: 'late-point' })
+      return Promise.resolve()
+    }
+    await shutdown(options)
+
+    expect(first.received('/v1/metrics', 'early-point')).toBe(true)
+    expect(first.received('/v1/metrics', 'late-point')).toBe(false)
+  })
+
+  it('leaves the no-op meter alone that a meter provider returns after its shutdown', async () => {
+    const noop = createNoopMeter()
+    const counter = noop.createCounter('any')
+    configure(sendingTo(first))
+    const provider = metrics.getMeterProvider() as unknown as { shutdown: () => Promise<void> } & typeof metrics
+    await provider.shutdown()
+
+    expect(provider.getMeter('app')).toBe(noop)
+    provider.getMeter('app').createCounter('app.jobs').add(1)
+    expect([Object.keys(noop), Object.keys(counter)]).toEqual([[], []])
+  })
+
+  it('leaves a meter provider that the application registered alone', () => {
+    const getMeter = vi.fn<typeof metrics.getMeter>(() => createNoopMeter())
+    const own = { getMeter }
+    metrics.setGlobalMeterProvider(own)
+    configure(local)
+
+    expect(own.getMeter).toBe(getMeter)
+  })
+
   it('sends the last data of a replaced configuration with the credentials it already had', async () => {
     let account = 'acme'
     const token = async () => Promise.resolve(`${account}-token`)
@@ -145,6 +226,44 @@ describe('ownership of a configuration', () => {
 
     expect(token).not.toHaveBeenCalled()
     expect(first.requests).toEqual([])
+  })
+
+  it.each(['before', 'after'])(
+    'retries with the earlier credentials when the account changes %s configure() after shutdown() timed out',
+    async (when) => {
+      let account = 'acme'
+      const token = async () => Promise.resolve(`${account}-token`)
+      configure({ ...sendingTo(first), metrics: false, token })
+      first.refuse()
+      info('refused batch')
+      await expect(shutdown({ timeoutMillis: 200 })).rejects.toThrow('shutdown failed')
+      const attempts = first.requests.length
+
+      account = 'globex'
+      if (when === 'after') {
+        configure({ ...sendingTo(second), metrics: false, token })
+      }
+      await vi.waitFor(
+        () => {
+          expect(first.requests.length).toBeGreaterThan(attempts)
+        },
+        { timeout: 4000 }
+      )
+
+      expect(new Set(first.requests.map((request) => request.headers.authorization))).toEqual(new Set(['acme-token']))
+    }
+  )
+
+  it('still asks the token provider while shutdown() sends the last data', async () => {
+    let issued = 0
+    const token = () => `token-${String(++issued)}`
+    configure({ ...sendingTo(first), metrics: false, token })
+    info('first batch')
+    await forceFlush()
+    info('last batch')
+    await shutdown()
+
+    expect(first.requests.map((request) => request.headers.authorization)).toEqual(['token-1', 'token-2'])
   })
 
   it('does not trace the export work of a replaced configuration', async () => {

@@ -60,6 +60,16 @@ describe('node datasets API client helper', () => {
     expect(calls[0]?.headers.get('Authorization')).toBe('bearer lf-explicit-api-key')
   })
 
+  it.each(['', '  '])('treats blank options (%j) as unset', async (blank) => {
+    process.env['LOGFIRE_API_KEY'] = 'lf-env-api-key'
+    process.env['LOGFIRE_BASE_URL'] = 'https://env.example.com'
+    const calls: CapturedRequest[] = []
+    await createLogfireAPIClient({ apiKey: blank, baseUrl: blank, fetch: fetchSequence(calls) }).listDatasets()
+
+    expect(calls[0]?.url).toBe('https://env.example.com/v1/datasets/')
+    expect(calls[0]?.headers.get('Authorization')).toBe('bearer lf-env-api-key')
+  })
+
   it('throws a clear error when no API key is available', () => {
     expect(() => createLogfireAPIClient()).toThrow('requires an API key')
   })
