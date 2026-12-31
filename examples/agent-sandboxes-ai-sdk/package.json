@@ -21,7 +21,7 @@
   },
   "devDependencies": {
     "@ai-sdk/provider": "^4.0.0",
-    "@grpc/grpc-js": "^1.14.5",
+    "@grpc/grpc-js": "^1.14.6",
     "@opentelemetry/sdk-trace-base": "catalog:",
     "@tsconfig/node22": "^22.0.0",
     "@types/node": "^22.5.1",
