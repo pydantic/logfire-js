@@ -14,6 +14,7 @@ import { resolveConsoleOptions } from './consoleOptions'
 import { readLocalProjectCredentials, resolveCredentialsDir } from './credentials'
 import type { FleetOptions } from './fleet'
 import { start } from './sdk'
+import { readOptions, withOwnProperties } from './utils'
 
 export type { ConsoleConfig, ConsoleOptions } from './consoleOptions'
 
@@ -269,7 +270,14 @@ function resolveNodeAutoInstrumentations(
   config: InstrumentationConfigMap | undefined,
   passedInstances: Instrumentation[]
 ): InstrumentationConfigMap {
-  const resolved = config ?? DEFAULT_AUTO_INSTRUMENTATION_CONFIG
+  const passed = withOwnProperties(config ?? DEFAULT_AUTO_INSTRUMENTATION_CONFIG)
+  // OpenTelemetry copies the settings of each instrumentation.
+  const resolved = Object.fromEntries(
+    Object.entries(passed).map(([name, settings]) => [
+      name,
+      settings && typeof settings === 'object' ? withOwnProperties(settings) : settings,
+    ])
+  ) as InstrumentationConfigMap
   const mysql2Config = resolved[MYSQL2_INSTRUMENTATION]
   const result = {
     ...resolved,
@@ -414,8 +422,83 @@ const DEFAULT_LOGFIRE_CONFIG: LogfireConfig = {
 
 export const logfireConfig: LogfireConfig = DEFAULT_LOGFIRE_CONFIG
 
+// The type makes the list complete.
+const OPTION_NAMES = Object.keys({
+  additionalSpanProcessors: true,
+  apiKey: true,
+  advanced: true,
+  baggage: true,
+  codeSource: true,
+  console: true,
+  diagLogLevel: true,
+  distributedTracing: true,
+  dataDir: true,
+  enableSourceMaps: true,
+  fleet: true,
+  environment: true,
+  errorFingerprinting: true,
+  jsonSchema: true,
+  instrumentations: true,
+  minLevel: true,
+  metrics: true,
+  nodeAutoInstrumentations: true,
+  otelScope: true,
+  resourceAttributes: true,
+  sampling: true,
+  scrubbing: true,
+  sendToLogfire: true,
+  serviceName: true,
+  serviceVersion: true,
+  token: true,
+  variables: true,
+} satisfies Record<keyof LogfireConfigOptions, true>) as (keyof LogfireConfigOptions)[]
+
+type OptionNames<T> = Record<T extends unknown ? keyof T : never, true>
+type VariablesOptions = Exclude<VariablesConfigOptions, false | undefined>
+
+const FLEET_OPTION_NAMES = Object.keys({
+  client: true,
+  endpoint: true,
+  headers: true,
+  heartbeatIntervalMs: true,
+  stateDir: true,
+} satisfies OptionNames<FleetOptions>) as (keyof FleetOptions)[]
+const SAMPLING_OPTION_NAMES = Object.keys({ head: true, tail: true } satisfies OptionNames<SamplingOptions>) as (keyof SamplingOptions)[]
+const SCRUBBING_OPTION_NAMES = Object.keys({
+  callback: true,
+  extraPatterns: true,
+  safeKeyPrefixes: true,
+  safeKeys: true,
+} satisfies OptionNames<logfireApi.ScrubbingOptions>) as (keyof logfireApi.ScrubbingOptions)[]
+const VARIABLES_OPTION_NAMES = Object.keys({
+  apiKey: true,
+  baseUrl: true,
+  blockBeforeFirstResolve: true,
+  config: true,
+  fetch: true,
+  includeBaggageInContext: true,
+  includeResourceAttributesInContext: true,
+  instrument: true,
+  polling: true,
+  pollingInterval: true,
+  sse: true,
+  templateMismatchPolicy: true,
+  timeoutMs: true,
+} satisfies OptionNames<VariablesOptions>) as (keyof VariablesOptions)[]
+
 export function configure(config: LogfireConfigOptions = {}): void {
-  const { baggage, errorFingerprinting, jsonSchema, minLevel, otelScope, sampling, scrubbing, ...cnf } = config
+  const {
+    baggage,
+    errorFingerprinting,
+    jsonSchema,
+    minLevel,
+    otelScope,
+    sampling,
+    scrubbing: passedScrubbing,
+    ...cnf
+  } = readOptions(config, OPTION_NAMES)
+  const scrubbing =
+    passedScrubbing === undefined || passedScrubbing === false ? passedScrubbing : readOptions(passedScrubbing, SCRUBBING_OPTION_NAMES)
 
   const env = process.env
   const envMinLevel = readNonEmptyEnv(env, 'LOGFIRE_MIN_LEVEL')
@@ -469,7 +552,7 @@ export function configure(config: LogfireConfigOptions = {}): void {
   const dataDir = resolveCredentialsDir(cnf.dataDir, env)
   const localCredentials = usesLocalCredentials && cnf.sendToLogfire !== false ? readLocalProjectCredentials(dataDir) : undefined
   const token = codeToken ?? envToken?.trim() ?? localCredentials?.token.trim()
-  const variables = cnf.variables
+  const variables = ownVariablesOptions(cnf.variables)
   const remoteVariables = variables !== undefined && variables !== false && !hasLocalConfig(variables) ? variables : undefined
   const apiKey = trimNonEmpty(remoteVariables?.apiKey) ?? trimNonEmpty(cnf.apiKey) ?? trimNonEmpty(env['LOGFIRE_API_KEY'])
   const sendToLogfire = resolveSendToLogfire(cnf.sendToLogfire, token)
@@ -499,7 +582,7 @@ export function configure(config: LogfireConfigOptions = {}): void {
 
   Object.assign(logfireConfig, {
     additionalSpanProcessors: cnf.additionalSpanProcessors ?? [],
-    fleet: fleet === true ? {} : fleet === false ? undefined : fleet,
+    fleet: fleet === true ? {} : fleet === false ? undefined : readOptions(fleet, FLEET_OPTION_NAMES),
     apiKey,
     authorizationHeaders: resolveAuthorizationHeaders(token),
     baggage: baggage !== undefined ? { spanAttributes: [...(baggage.spanAttributes ?? [])] } : logfireConfig.baggage,
@@ -521,13 +604,13 @@ export function configure(config: LogfireConfigOptions = {}): void {
     minLevel: logfireConfig.minLevel,
     nodeAutoInstrumentations: resolveNodeAutoInstrumentations(cnf.nodeAutoInstrumentations, (cnf.instrumentations ?? []).flat()),
     resourceAttributes: cnf.resourceAttributes ?? {},
-    sampling: resolveSampling(sampling),
+    sampling: resolveSampling(sampling && readOptions(sampling, SAMPLING_OPTION_NAMES)),
     sendToLogfire,
     serviceName,
     serviceVersion,
     token,
     traceExporterUrl: `${baseUrl}/${TRACE_ENDPOINT_PATH}`,
-    variables: withoutBlankBaseUrl(cnf.variables),
+    variables: withoutBlankBaseUrl(variables),
     variablesBaseUrl,
   })
 
@@ -541,6 +624,10 @@ export function configure(config: LogfireConfigOptions = {}): void {
 /** An undefined `config` counts as absent, as it does for the variables runtime, which then fetches remotely. */
 function hasLocalConfig(variables: Exclude<VariablesConfigOptions, false | undefined>): variables is LocalVariablesOptions {
   return 'config' in variables && (variables as { config?: unknown }).config !== undefined
+}
+
+function ownVariablesOptions(variables: VariablesConfigOptions): VariablesConfigOptions {
+  return variables === undefined || variables === false ? variables : readOptions(variables, VARIABLES_OPTION_NAMES)
 }
 
 /** The variables runtime uses the resolved URL only when the options have none. */
