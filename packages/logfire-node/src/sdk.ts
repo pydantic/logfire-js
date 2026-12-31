@@ -42,6 +42,10 @@ import { removeEmptyKeys } from './utils'
 const DEFAULT_LIFECYCLE_TIMEOUT_MILLIS = 30_000
 const PROCESS_HOOK_LIFECYCLE_TIMEOUT_MILLIS = 3_000
 
+// Constant, as in the browser package: the error's own details belong in the exception attributes and event, where scrubbing applies.
+const UNCAUGHT_ERROR_MESSAGE = 'Uncaught error'
+const UNHANDLED_REJECTION_MESSAGE = 'Unhandled promise rejection'
+
 export interface LogfireFlushOptions {
   timeoutMillis?: number
 }
@@ -236,15 +240,6 @@ function runProcessHookBestEffort(operation: () => Promise<void>, errorMessage: 
     })
   } catch (e: unknown) {
     diag.warn(errorMessage, e)
-  }
-}
-
-function crashReportMessage(value: unknown, fallback: string): string {
-  try {
-    const message: unknown = value instanceof Error ? value.message : undefined
-    return typeof message === 'string' && message !== '' ? message : fallback
-  } catch {
-    return fallback
   }
 }
 
@@ -566,10 +561,9 @@ export function start(): void {
     },
     uncaughtExceptionMonitor: (error: unknown) => {
       try {
-        const message = crashReportMessage(error, 'Uncaught error')
-        diag.info('logfire: caught uncaught exception', message)
+        diag.info('logfire: caught uncaught exception')
         try {
-          reportError(message, error, {})
+          reportError(UNCAUGHT_ERROR_MESSAGE, error, {})
         } catch (err: unknown) {
           diag.warn('logfire: failed to report error', err)
         }
@@ -583,10 +577,10 @@ export function start(): void {
     },
     unhandledRejection: (reason: unknown) => {
       try {
-        diag.error('unhandled rejection', reason)
+        diag.error('logfire: caught unhandled rejection')
 
         try {
-          reportError(crashReportMessage(reason, 'Unhandled promise rejection'), reason, {})
+          reportError(UNHANDLED_REJECTION_MESSAGE, reason, {})
         } catch (err: unknown) {
           diag.warn('logfire: failed to report error', err)
         }

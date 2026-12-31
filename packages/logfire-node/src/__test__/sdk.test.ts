@@ -1209,7 +1209,7 @@ describe('sdk lifecycle helpers', () => {
     expect(mocks.logForceFlushCalls).toBe(1)
     expect(mocks.metricReaderForceFlushCalls).toBe(1)
     expect(mocks.reportErrorCalls).toHaveLength(1)
-    expect(mocks.reportErrorCalls[0]?.[0]).toBe('boom')
+    expect(mocks.reportErrorCalls[0]?.[0]).toBe('Unhandled promise rejection')
     expect(mocks.reportErrorCalls[0]?.[1]).toBeInstanceOf(Error)
   })
 
@@ -1271,7 +1271,7 @@ describe('sdk lifecycle helpers', () => {
     expect(mocks.logForceFlushCalls).toBe(1)
     expect(mocks.metricReaderForceFlushCalls).toBe(1)
     expect(mocks.reportErrorCalls).toHaveLength(1)
-    expect(mocks.reportErrorCalls[0]?.[0]).toBe('boom')
+    expect(mocks.reportErrorCalls[0]?.[0]).toBe('Uncaught error')
     expect(mocks.reportErrorCalls[0]?.[1]).toBeInstanceOf(Error)
   })
 
@@ -1291,7 +1291,7 @@ describe('sdk lifecycle helpers', () => {
     expect(warnSpy).toHaveBeenCalledWith('logfire SDK: error handling uncaughtExceptionMonitor', handlerError)
   })
 
-  it('reports thrown values that are not usable errors under a fallback message', () => {
+  it('reports every thrown value under the constant title of its hook', () => {
     start()
     const brokenMessage = new Error('hidden')
     Object.defineProperty(brokenMessage, 'message', {
@@ -1299,7 +1299,7 @@ describe('sdk lifecycle helpers', () => {
         throw new Error('message getter failed')
       },
     })
-    const values = ['boom', null, new Error(''), brokenMessage]
+    const values = [new Error('boom'), 'boom', { reason: 'boom' }, undefined, null, new Error(''), brokenMessage]
 
     const uncaught = getLatestProcessListener('uncaughtExceptionMonitor')
     const rejection = getLatestProcessListener('unhandledRejection')
