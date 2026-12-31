@@ -54,8 +54,7 @@ const MAX_DROPPED_TRACES = 1000
 
 /**
  * Run both lifecycle calls in order and report the first failure. Awaiting them in sequence would
- * skip the second one whenever the first rejects, which is exactly when the deferred processor
- * still needs the call.
+ * skip the second one whenever the first rejects, and it still needs the call.
  */
 async function runBoth(first: () => Promise<void>, second: () => Promise<void>): Promise<void> {
   // A separate flag, not the rejection value, decides whether to rethrow: a promise can reject
@@ -97,6 +96,7 @@ export class TailSamplingProcessor implements SpanProcessor {
   private readonly deferredProcessor: SpanProcessor | undefined
   private readonly tail: TailCallback
   private readonly wrapped: SpanProcessor
+  private inTailCallback = false
 
   constructor(wrapped: SpanProcessor, tail: TailCallback, options: TailSamplingProcessorOptions = {}) {
     this.wrapped = wrapped
@@ -106,11 +106,11 @@ export class TailSamplingProcessor implements SpanProcessor {
 
   async forceFlush(): Promise<void> {
     // The deferred processor is owned by this one, so nothing else will flush it. Both run even
-    // if the first rejects, since a wrapped processor that fails to flush is exactly when the
-    // deferred one still needs to.
+    // if the first rejects.
+    // The deferred one goes first, because it can still hand spans to the wrapped one.
     await runBoth(
-      async () => this.wrapped.forceFlush(),
-      async () => this.deferredProcessor?.forceFlush()
+      async () => this.deferredProcessor?.forceFlush(),
+      async () => this.wrapped.forceFlush()
     )
   }
 
@@ -206,8 +206,8 @@ export class TailSamplingProcessor implements SpanProcessor {
     // Same ownership, and the same reason to run both: without this the deferred processor is
     // never shut down at all.
     await runBoth(
-      async () => this.wrapped.shutdown(),
-      async () => this.deferredProcessor?.shutdown()
+      async () => this.deferredProcessor?.shutdown(),
+      async () => this.wrapped.shutdown()
     )
   }
 
@@ -246,6 +246,11 @@ export class TailSamplingProcessor implements SpanProcessor {
     if (span.attributes[ATTRIBUTES_SPAN_TYPE_KEY] === 'pending_span') {
       return false
     }
+    // A callback that logs starts a span that would run the callback again, without end. Such a span
+    // is kept or dropped with its trace, but it does not decide.
+    if (this.inTailCallback) {
+      return false
+    }
 
     // Match Python logfire: duration runs from the trace start to the start or end of this span,
     // depending on which event is being checked.
@@ -255,11 +260,14 @@ export class TailSamplingProcessor implements SpanProcessor {
 
     const info: TailSamplingSpanInfo = { context, duration, event, level, span }
     let rate: number
+    this.inTailCallback = true
     try {
       rate = this.tail(info)
     } catch (error) {
       diag.error('logfire: tail sampling callback failed', error)
       return false
+    } finally {
+      this.inTailCallback = false
     }
 
     if (rate >= 1.0 || (rate > 0.0 && checkTraceIdRatio(span.spanContext().traceId, rate))) {
@@ -280,15 +288,23 @@ export class TailSamplingProcessor implements SpanProcessor {
           throw new Error('missing buffered span start event')
         }
         const { context, span } = started
-        this.wrapped.onStart(span, context)
-        this.deferredProcessor?.onStart(span, context)
+        this.replay(() => {
+          this.wrapped.onStart(span, context)
+        })
+        this.replay(() => {
+          this.deferredProcessor?.onStart(span, context)
+        })
       } else {
         const span = buffer.ended[event.index]
         if (span === undefined) {
           throw new Error('missing buffered span end event')
         }
-        this.wrapped.onEnd(span)
-        this.deferredProcessor?.onEnd(span)
+        this.replay(() => {
+          this.wrapped.onEnd(span)
+        })
+        this.replay(() => {
+          this.deferredProcessor?.onEnd(span)
+        })
       }
     }
 
@@ -297,5 +313,14 @@ export class TailSamplingProcessor implements SpanProcessor {
     buffer.ended = []
     buffer.events = []
     buffer.started = []
+  }
+
+  /** A failure on one buffered span must not reach the unrelated span whose start or end triggered the replay. */
+  private replay(call: () => void): void {
+    try {
+      call()
+    } catch (error) {
+      diag.error('logfire: processing a buffered span failed', error)
+    }
   }
 }

@@ -422,6 +422,17 @@ describe('offline evals — span attribute parity', () => {
     expect(messages.map((message) => message.replace(/^\[\d\/2\] /u, '')).sort()).toEqual(['one', 'two'])
   })
 
+  it('prints control characters in case names as escapes', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      const dataset = new Dataset({ cases: [new Case({ inputs: 1, name: 'one\n\u001b[2J' })], name: 'd' })
+      await withMemoryExporter(async () => dataset.evaluate((n) => n, { progress: true }))
+      expect(error.mock.calls).toEqual([['[1/1] one\\n\\u001b[2J']])
+    } finally {
+      error.mockRestore()
+    }
+  })
+
   it('keeps evaluating when the progress callback throws', async () => {
     class CountCases extends ReportEvaluator {
       static override evaluatorName = 'CountCases'
