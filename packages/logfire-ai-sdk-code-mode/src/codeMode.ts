@@ -18,7 +18,7 @@ import {
 } from '@pydantic/monty'
 import { jsonSchema, tool } from 'ai'
 import * as logfire from 'logfire'
-import { setTimeout as sleep } from 'node:timers/promises'
+import { setImmediate as nextLoopTurn, setTimeout as sleep } from 'node:timers/promises'
 
 import type { ApprovalDecision, CodeModeApproval } from './approval'
 import type { CodeModeLimits, ResolvedLimits } from './limits'
@@ -269,8 +269,11 @@ async function whenAborted(signal: AbortSignal): Promise<'stopped'> {
   })
 }
 
+// One tool starts per turn of the event loop. A tool that blocks the loop would otherwise start the next waiting call
+// before the deadline timer, an abort or close() could run, until no call is left.
 class Slots {
   private free: number
+  private lastStart: Promise<unknown> = Promise.resolve()
   private readonly waiting: (() => void)[] = []
 
   constructor(size: number) {
@@ -281,8 +284,20 @@ class Slots {
     signal.throwIfAborted()
     if (this.free > 0) {
       this.free -= 1
-      return
+    } else {
+      await this.waitForSlot(signal)
     }
+    const start = this.lastStart.then(async () => nextLoopTurn())
+    this.lastStart = start
+    try {
+      await untilAborted(start, signal)
+    } catch (error) {
+      this.release()
+      throw error
+    }
+  }
+
+  private async waitForSlot(signal: AbortSignal): Promise<void> {
     let wake: () => void = () => undefined
     const turn = new Promise<void>((resolve) => {
       wake = resolve
@@ -365,6 +380,7 @@ class Snippet {
   printed: PrintCapture
   deadline = Number.POSITIVE_INFINITY
   callCount = 0
+  pendingSleeps = 0
   budgetExhausted = false
   stopped: StopReason | undefined
   private readonly controller = new AbortController()
@@ -418,6 +434,10 @@ class Snippet {
 
 // pydantic-ai's `_OS_POLICY`: no clock or randomness, and sleeps on the host, where the snippet deadline bounds them.
 const DEFAULT_OS_POLICY: OsPolicy = { datetime: 'call_host', sleep: 'call_host', randomStart: 'call_host' }
+
+// Monty's client watches every pending call again each time the code waits, so many pending sleeps take host memory and
+// time out of proportion to the code that starts them.
+const MAX_PENDING_SLEEPS = 100
 
 const SUSPENSION_LIMIT = /^suspension limit [0-9]+ exceeded$/u
 const SANDBOX_LIMIT_MARKERS = ['time limit exceeded', 'memory limit exceeded', 'suspension limit ']
@@ -500,7 +520,9 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
       throw new RangeError(`idleTimeout must be a positive number of milliseconds or Infinity, not ${String(idleTimeout)}.`)
     }
     this.limits = resolveLimits(options.limits)
-    this.osPolicy = { ...DEFAULT_OS_POLICY, ...options.osPolicy }
+    // Monty reads a missing key as 'system', so an undefined one must not replace the default.
+    const osPolicy = Object.fromEntries(Object.entries(options.osPolicy ?? {}).filter(([, value]) => value !== undefined)) as OsPolicy
+    this.osPolicy = { ...DEFAULT_OS_POLICY, ...osPolicy }
     this.slots = new Slots(this.limits.concurrentToolCalls)
     this.idleTimeout = idleTimeout
 
@@ -898,7 +920,19 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
           `sleeping ${String(seconds)}s would exceed the ${timeoutSeconds(this.limits)}s this code may run; ${left.toFixed(1)}s left`
         )
       }
-      await untilAborted(sleep(seconds * 1000, undefined, { ref: false }), snippet.signal)
+      if (snippet.pendingSleeps >= MAX_PENDING_SLEEPS) {
+        throw pythonError(
+          'RuntimeError',
+          `Code mode allows ${String(MAX_PENDING_SLEEPS)} sleeps to wait at the same time and this snippet asked for more. ` +
+            'Wait for some of them before starting others.'
+        )
+      }
+      snippet.pendingSleeps += 1
+      try {
+        await untilAborted(sleep(seconds * 1000, undefined, { ref: false }), snippet.signal)
+      } finally {
+        snippet.pendingSleeps -= 1
+      }
       return null
     }
   }
@@ -1126,11 +1160,19 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
   }
 
   private async session(signal: AbortSignal): Promise<MontySession> {
-    this.sessionPromise ??= this.checkout(signal)
+    // Calls run one at a time, so a checkout that an earlier call left here has finished.
+    if (this.sessionPromise !== undefined) {
+      return this.sessionPromise
+    }
+    const checkout = this.checkout(signal)
+    this.sessionPromise = checkout
     try {
-      return await this.sessionPromise
+      // A pool with no free sandbox can hold a checkout for as long as other runs use theirs.
+      return await untilAborted(checkout, signal)
     } catch (error) {
       this.sessionPromise = undefined
+      // Nobody waits for the sandbox any more, so it goes back when it arrives.
+      checkout.then(async (session) => session.close()).catch(() => undefined)
       throw error
     }
   }

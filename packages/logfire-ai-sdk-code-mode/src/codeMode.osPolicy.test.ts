@@ -1,3 +1,5 @@
+import type { OsPolicy } from '@pydantic/monty'
+
 import { Monty } from '@pydantic/monty'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 
@@ -39,6 +41,16 @@ describe('osPolicy', () => {
     await runCode(code, { code: '1' })
     expect(counted.checkouts[0]?.osPolicy).toEqual({ datetime: 'call_host', sleep: 'call_host', randomStart: 'call_host' })
     expect(counted.checkouts[0]?.limits?.maxTotalSleepSecs).toBeUndefined()
+  })
+
+  test('keeps the default of a key passed as undefined', async () => {
+    const counted = new CountingSandboxes(pool)
+    const unset = { sleep: undefined, datetime: undefined, randomStart: undefined } as unknown as OsPolicy
+    await using code = codeMode({ tools: {}, sandboxes: counted, osPolicy: unset })
+
+    expect(descriptionLines(code.tools.run_code.description)).toEqual([NO_CLOCK_LINE])
+    await runCode(code, { code: '1' })
+    expect(counted.checkouts[0]?.osPolicy).toEqual({ datetime: 'call_host', sleep: 'call_host', randomStart: 'call_host' })
   })
 
   test('fails clock and random calls by default', async () => {
