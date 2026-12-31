@@ -1,22 +1,48 @@
+import type { Attributes } from '@opentelemetry/api'
+import { context as api_context } from '@opentelemetry/api'
+import { suppressTracing } from '@opentelemetry/core'
 import type { SpanProcessor } from '@opentelemetry/sdk-trace-base'
+import { SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
+import { settledInTime } from '../deadline.js'
+import { exportQueueFor } from '../exportqueue.js'
+import { BatchTraceSpanProcessor } from '../spanprocessor.js'
+import type { ResolvedTraceConfig } from '../types.js'
 import { passthroughGet, wrap } from '../wrap.js'
 
 type ContextAndTracker = { ctx: ExecutionContext; tracker: PromiseTracker }
 type WaitUntilFn = ExecutionContext['waitUntil']
 
 export class PromiseTracker {
-  outstandingPromises: Promise<unknown>[] = []
+  private readonly outstandingPromises = new Set<Promise<unknown>>()
+  private settled: Promise<void> | undefined
 
   get outstandingPromiseCount(): number {
-    return this.outstandingPromises.length
+    return this.outstandingPromises.size
   }
 
+  // Settled promises are removed because a Durable Object keeps one tracker for its whole life.
   track(promise: Promise<unknown>): void {
-    this.outstandingPromises.push(promise)
+    const outstanding = Promise.resolve(promise)
+    this.outstandingPromises.add(outstanding)
+    const remove = () => {
+      this.outstandingPromises.delete(outstanding)
+    }
+    outstanding.then(remove, remove)
   }
 
+  /** Resolves once no promise is outstanding, including those added while waiting. */
   async wait(): Promise<void> {
-    await allSettledMutable(this.outstandingPromises)
+    this.settled ??= this.waitForAll().finally(() => {
+      this.settled = undefined
+    })
+    return this.settled
+  }
+
+  private async waitForAll(): Promise<void> {
+    while (this.outstandingPromises.size > 0) {
+      // eslint-disable-next-line no-await-in-loop -- a settled promise may have added another one
+      await Promise.allSettled(this.outstandingPromises)
+    }
   }
 }
 
@@ -45,31 +71,106 @@ export function proxyExecutionContext(context: ExecutionContext): ContextAndTrac
   return { ctx, tracker }
 }
 
-/**
- * Runs after the handler's context has been exited, so the config's span processors must be
- * passed in explicitly rather than read from the active context.
- */
-export async function exportSpans(spanProcessors: SpanProcessor[], tracker?: PromiseTracker): Promise<void> {
-  await scheduler.wait(1)
-  if (tracker) {
-    await tracker.wait()
-  }
-  const promises = spanProcessors.map(async (spanProcessor) => {
-    await spanProcessor.forceFlush()
-  })
-  await Promise.allSettled(promises)
+interface SharedFlush {
+  next?: Promise<void>
+  running: Promise<void>
 }
 
-/** Like `Promise.allSettled`, but handles modifications to the promises array */
-async function allSettledMutable(promises: Promise<unknown>[]): Promise<PromiseSettledResult<unknown>[]> {
-  let values: PromiseSettledResult<unknown>[]
-  // when the length of the array changes, there has been a nested call to waitUntil
-  // and we should await the promises again
-  do {
-    // eslint-disable-next-line no-await-in-loop
-    values = await Promise.allSettled(promises)
-  } while (values.length !== promises.length)
-  return values
+const sharedFlushes = new WeakMap<SpanProcessor, SharedFlush>()
+
+/**
+ * `SimpleSpanProcessor.forceFlush()` waits on every export in flight, whichever invocation started
+ * it. Overlapping invocations that share a processor share the flush too, because one flush each
+ * would make the work grow with the square of their number.
+ */
+async function flushShared(processor: SpanProcessor, wait: WaitFn): Promise<void> {
+  const release = (flush: SharedFlush) => {
+    if (sharedFlushes.get(processor) === flush) {
+      sharedFlushes.delete(processor)
+    }
+  }
+  const current = sharedFlushes.get(processor)
+  if (current === undefined) {
+    const flush: SharedFlush = { running: processor.forceFlush() }
+    sharedFlushes.set(processor, flush)
+    await wait(flush.running)
+    release(flush)
+    return
+  }
+  // The running flush may have started before this invocation's last span ended.
+  current.next ??= wait(current.running).then(async () => {
+    release(current)
+    return flushShared(processor, wait)
+  })
+  await wait(current.next)
+  // The invocation that ran the flush may have been cancelled before it could release it.
+  release(current)
+}
+
+type WaitFn = (promise: Promise<unknown>) => Promise<unknown>
+
+const waitUntilSettled: WaitFn = async (promise) => Promise.allSettled([promise])
+
+async function flushProcessors(configs: ResolvedTraceConfig[], wait: WaitFn): Promise<void> {
+  const processors = new Set(configs.flatMap((config) => config.spanProcessors))
+  await Promise.allSettled(
+    [...processors]
+      .filter((processor) => !exportsThroughQueue(processor))
+      .map(async (processor) => (processor instanceof SimpleSpanProcessor ? flushShared(processor, wait) : wait(processor.forceFlush())))
+  )
+}
+
+// These export through the queue of the invocation, which is flushed by itself. Their own
+// `forceFlush()` would also wait for exports of other invocations.
+function exportsThroughQueue(processor: SpanProcessor): boolean {
+  return processor.forceFlush === BatchTraceSpanProcessor.prototype.forceFlush
+}
+
+/**
+ * Runs after the handler's context has been exited, so the config whose spans to flush must be
+ * passed in explicitly rather than read from the active context. Never rejects.
+ */
+export async function exportSpans(config: ResolvedTraceConfig, tracker: PromiseTracker): Promise<void> {
+  try {
+    // Work that the handler started without waiting for it may still end a span.
+    await scheduler.wait(1)
+  } catch {
+    // The runtime limits active timers, and the application may have reached that limit.
+  }
+  await tracker.wait()
+  const queue = exportQueueFor(config)
+  await api_context.with(suppressTracing(api_context.active()), async () => {
+    const flushed = flushProcessors([config], settledInTime)
+    while (queue.busy) {
+      // eslint-disable-next-line no-await-in-loop -- spans may end while earlier ones are sent
+      await queue.flush()
+    }
+    await flushed
+  })
+}
+
+/**
+ * Like `exportSpans`, for calls of a Durable Object. It uses no timers, see `ExportQueue`, and needs
+ * no deadline: exports of one object share its I/O context, so no other request can cancel them.
+ */
+export async function exportObjectSpans(configs: ResolvedTraceConfig[], tracker: PromiseTracker): Promise<void> {
+  await tracker.wait()
+  const queues = new Set(configs.map(exportQueueFor))
+  await api_context.with(suppressTracing(api_context.active()), async () =>
+    Promise.all([flushProcessors(configs, waitUntilSettled), ...[...queues].map(async (queue) => queue.flush())])
+  )
+}
+
+/**
+ * Attributes describe a call that the application makes anyway. Arguments that the runtime accepts
+ * and this code does not expect must not make the call fail.
+ */
+export function collectAttributes(collect: () => Attributes): Attributes {
+  try {
+    return collect()
+  } catch {
+    return {}
+  }
 }
 
 /** Overloads extracts up to 4 overloads for the given function. */

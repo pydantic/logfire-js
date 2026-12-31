@@ -13,6 +13,13 @@ const LevelLabels = {
   21: 'fatal',
 } as const
 
+type SpanContext = ReturnType<ReadableSpan['spanContext']>
+
+// Trace state holds opaque values of other tracing vendors, repeated for every span of a trace.
+function withoutTraceState({ isRemote, spanId, traceFlags, traceId }: SpanContext): SpanContext {
+  return { spanId, traceFlags, traceId, ...(isRemote === undefined ? {} : { isRemote }) }
+}
+
 /**
  * Prints spans in the terminal, using the respective color sequences.
  */
@@ -41,16 +48,15 @@ export class LogfireCloudflareConsoleSpanExporter implements SpanExporter {
       id: span.spanContext().spanId,
       instrumentationScope: span.instrumentationScope,
       kind: span.kind,
-      links: span.links,
+      links: span.links.map((link) => ({ ...link, context: withoutTraceState(link.context) })),
       name: span.name,
-      parentSpanContext: span.parentSpanContext,
+      parentSpanContext: span.parentSpanContext === undefined ? undefined : withoutTraceState(span.parentSpanContext),
       resource: {
         attributes: span.resource.attributes,
       },
       status: span.status,
       timestamp: hrTimeToMicroseconds(span.startTime),
       traceId: span.spanContext().traceId,
-      traceState: span.spanContext().traceState?.serialize(),
     }
   }
 

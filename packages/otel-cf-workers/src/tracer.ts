@@ -1,7 +1,7 @@
 import type { Attributes, Context, Span, SpanOptions, Tracer } from '@opentelemetry/api'
 import { INVALID_SPAN_CONTEXT, SpanKind, TraceFlags, context as api_context, trace } from '@opentelemetry/api'
-import { sanitizeAttributes } from '@opentelemetry/core'
-import type { ReadableSpan } from '@opentelemetry/sdk-trace-base'
+import { isTracingSuppressed, sanitizeAttributes, suppressTracing } from '@opentelemetry/core'
+import type { ReadableSpan, SpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { SamplingDecision } from '@opentelemetry/sdk-trace-base'
 
 import { getConfig } from './config.js'
@@ -10,8 +10,32 @@ import { SpanImpl } from './span.js'
 let withNextSpanAttributes: Attributes
 let warnedMissingConfig = false
 
+/**
+ * Exporting must not create spans: a traced export request would itself be exported, without end.
+ * Every processor runs before an error from one of them is thrown, so that the error cannot keep a
+ * finished trace from being exported.
+ */
+function endSpan(spanProcessors: SpanProcessor[], span: ReadableSpan): void {
+  const errors: unknown[] = []
+  api_context.with(suppressTracing(api_context.active()), () => {
+    for (const processor of spanProcessors) {
+      try {
+        processor.onEnd(span)
+      } catch (error) {
+        errors.push(error)
+      }
+    }
+  })
+  if (errors.length > 0) {
+    throw errors[0]
+  }
+}
+
 export class WorkerTracer implements Tracer {
   startSpan(name: string, options: SpanOptions = {}, context: Context = api_context.active()): Span {
+    if (isTracingSuppressed(context)) {
+      return trace.wrapSpanContext(INVALID_SPAN_CONTEXT)
+    }
     const config = getConfig(context)
     if (!config) {
       // Code that is not wrapped by `instrument` or `instrumentDO`, such as a Durable Object class
@@ -19,7 +43,7 @@ export class WorkerTracer implements Tracer {
       if (!warnedMissingConfig) {
         warnedMissingConfig = true
         console.warn(
-          `Logfire: span "${name}" was dropped because it started outside an instrumented handler. Wrap the Worker handler with instrument() and each Durable Object class with instrumentDO().`
+          'Logfire: a span was dropped because it started outside an instrumented handler. Wrap the Worker handler with instrument() and each Durable Object class with instrumentDO().'
         )
       }
       return trace.wrapSpanContext(INVALID_SPAN_CONTEXT)
@@ -54,9 +78,7 @@ export class WorkerTracer implements Tracer {
       attributes,
       name,
       onEnd: (span) => {
-        spanProcessors.forEach((sp) => {
-          sp.onEnd(span as unknown as ReadableSpan)
-        })
+        endSpan(spanProcessors, span as unknown as ReadableSpan)
       },
       resource,
       scope,

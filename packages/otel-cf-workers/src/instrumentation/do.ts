@@ -3,10 +3,10 @@ import { context as api_context, SpanKind, SpanStatusCode, trace } from '@opente
 import type { Initialiser } from '../config.js'
 import { getActiveConfig, setConfig } from '../config.js'
 import { ATTR_FAAS_COLDSTART, ATTR_FAAS_TRIGGER } from '../semconv.js'
-import type { SpanProcessor } from '@opentelemetry/sdk-trace-base'
+import { ExportQueue, shareExportQueue } from '../exportqueue.js'
 import type { DOConstructorTrigger, ResolvedTraceConfig } from '../types.js'
 import { passthroughGet, unwrap, wrap } from '../wrap.js'
-import { exportSpans, PromiseTracker } from './common.js'
+import { exportObjectSpans, PromiseTracker } from './common.js'
 import { instrumentStorage } from './do-storage.js'
 import { instrumentEnv } from './env.js'
 import {
@@ -153,12 +153,6 @@ export async function executeDOAlarm(alarmFn: NonNullable<AlarmFn>, id: DurableO
   return promise
 }
 
-// Spans started while constructing the object belong to the constructor's config and still
-// need flushing alongside the ones from the current fetch or alarm.
-function processorsToFlush(constructorConfig: ResolvedTraceConfig, config: ResolvedTraceConfig): SpanProcessor[] {
-  return [...new Set([...constructorConfig.spanProcessors, ...config.spanProcessors])]
-}
-
 function instrumentFetchFn(
   fetchFn: FetchFn,
   initialiser: Initialiser,
@@ -177,11 +171,7 @@ function instrumentFetchFn(
         const bound = target.bind(unwrap(thisArg))
         return await api_context.with(context, executeDOFetch, undefined, bound, request, state.id)
       } finally {
-        rawState.waitUntil(
-          exportSpans(processorsToFlush(constructorConfig, config), tracker).catch((error: unknown) => {
-            console.error('Error exporting Durable Object fetch spans:', error)
-          })
-        )
+        rawState.waitUntil(exportObjectSpans([constructorConfig, config], tracker))
       }
     },
   }
@@ -209,11 +199,7 @@ function instrumentAlarmFn(
         const bound = target.bind(unwrap(thisArg))
         await api_context.with(context, executeDOAlarm, undefined, bound, state.id)
       } finally {
-        rawState.waitUntil(
-          exportSpans(processorsToFlush(constructorConfig, config), tracker).catch((error: unknown) => {
-            console.error('Error exporting Durable Object alarm spans:', error)
-          })
-        )
+        rawState.waitUntil(exportObjectSpans([constructorConfig, config], tracker))
       }
     },
   }
@@ -283,11 +269,7 @@ function instrumentMethod(
       const config = initialiser(env, trigger)
       const context = setConfig(config)
       const flush = () => {
-        rawState.waitUntil(
-          exportSpans(processorsToFlush(constructorConfig, config), tracker).catch((error: unknown) => {
-            console.error(`Error exporting Durable Object ${method} spans:`, error)
-          })
-        )
+        rawState.waitUntil(exportObjectSpans([constructorConfig, config], tracker))
       }
       const bound = (): unknown => Reflect.apply(target, doObj, argArray)
       let result: unknown
@@ -364,12 +346,16 @@ function extendsNativeClass(doClass: Function): boolean {
 }
 
 // The base constructor stores the raw state and env as `ctx` and `env`; replacing them lets the
-// object's own methods reach the instrumented storage and bindings.
+// object's own methods reach the instrumented storage and bindings. A class may store something
+// else there, such as an env it parsed or narrowed, which must stay in place.
 function exposeInstrumented(doObj: object, state: DurableObjectState, env: Env): void {
   for (const [key, value] of [
     ['ctx', state],
     ['env', env],
   ] as const) {
+    if (Reflect.get(doObj, key) !== unwrap(value)) {
+      continue
+    }
     try {
       Object.defineProperty(doObj, key, { configurable: true, enumerable: true, value, writable: true })
     } catch {
@@ -386,7 +372,13 @@ export function instrumentDOClass<Env = Record<string, unknown>>(doClass: DOClas
         id: orig_state.id.toString(),
         ...(orig_state.id.name !== undefined ? { name: orig_state.id.name } : {}),
       }
-      const constructorConfig = initialiser(orig_env as Record<string, unknown>, trigger)
+      const exportQueue = new ExportQueue()
+      const objectInitialiser: Initialiser = (...args) => {
+        const config = initialiser(...args)
+        shareExportQueue(config, exportQueue)
+        return config
+      }
+      const constructorConfig = objectInitialiser(orig_env as Record<string, unknown>, trigger)
       const context = setConfig(constructorConfig)
       const tracker = new PromiseTracker()
       const state = instrumentState(orig_state, tracker)
@@ -402,7 +394,7 @@ export function instrumentDOClass<Env = Record<string, unknown>>(doClass: DOClas
       }
       const doObj = api_context.with(context, createDO)
 
-      return instrumentDurableObject(doObj, initialiser, env, state, orig_state, tracker, constructorConfig)
+      return instrumentDurableObject(doObj, objectInitialiser, env, state, orig_state, tracker, constructorConfig)
     },
   }
   return wrap(doClass, classHandler)

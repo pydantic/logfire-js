@@ -2,6 +2,7 @@ import type { Attributes, Exception, SpanOptions } from '@opentelemetry/api'
 import { SpanKind, SpanStatusCode, trace } from '@opentelemetry/api'
 import { ATTR_DB_NAMESPACE, ATTR_DB_OPERATION_NAME, ATTR_DB_QUERY_TEXT, ATTR_DB_SYSTEM_NAME } from '@opentelemetry/semantic-conventions'
 import { wrap } from '../wrap.js'
+import { collectAttributes } from './common.js'
 
 type ExtraAttributeFn = (argArray: any[], result: any) => Attributes
 
@@ -16,7 +17,7 @@ export const KVAttributes: Record<string | symbol, ExtraAttributeFn> = {
     const opts = argArray[1]
     if (typeof opts === 'string') {
       attrs['db.cf.kv.type'] = opts
-    } else if (typeof opts === 'object') {
+    } else if (typeof opts === 'object' && opts !== null) {
       attrs['db.cf.kv.type'] = opts.type
       attrs['db.cf.kv.cache_ttl'] = opts.cacheTtl
     }
@@ -27,7 +28,7 @@ export const KVAttributes: Record<string | symbol, ExtraAttributeFn> = {
     const opts = argArray[1]
     if (typeof opts === 'string') {
       attrs['db.cf.kv.type'] = opts
-    } else if (typeof opts === 'object') {
+    } else if (typeof opts === 'object' && opts !== null) {
       attrs['db.cf.kv.type'] = opts.type
       attrs['db.cf.kv.cache_ttl'] = opts.cacheTtl
     }
@@ -86,15 +87,16 @@ function instrumentKVFn(fn: Function, name: string, operation: string) {
         try {
           const result = await Reflect.apply(target, thisArg, argArray)
           const extraAttrsFn = KVAttributes[operation]
-          const extraAttrs = extraAttrsFn ? extraAttrsFn(argArray, result) : {}
+          const extraAttrs = extraAttrsFn ? collectAttributes(() => extraAttrsFn(argArray, result)) : {}
           span.setAttributes(extraAttrs)
           if (operation === 'list') {
             const opts: KVNamespaceListOptions = argArray[0] || {}
             const { prefix } = opts
             span.setAttribute(ATTR_DB_QUERY_TEXT, `${operation} ${prefix || undefined}`)
           } else {
-            span.setAttribute(ATTR_DB_QUERY_TEXT, `${operation} ${argArray[0]}`)
-            span.setAttribute('db.cf.kv.key', argArray[0])
+            span.setAttributes(
+              collectAttributes(() => ({ [ATTR_DB_QUERY_TEXT]: `${operation} ${argArray[0]}`, 'db.cf.kv.key': argArray[0] }))
+            )
           }
           if (operation === 'getWithMetadata') {
             const hasResults = !!result && !!(result as KVNamespaceGetWithMetadataResult<string, unknown>).value

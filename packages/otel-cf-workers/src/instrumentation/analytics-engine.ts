@@ -2,6 +2,7 @@ import type { Attributes, Exception, SpanOptions } from '@opentelemetry/api'
 import { SpanKind, SpanStatusCode, trace } from '@opentelemetry/api'
 import { ATTR_DB_NAMESPACE, ATTR_DB_OPERATION_NAME, ATTR_DB_QUERY_TEXT, ATTR_DB_SYSTEM_NAME } from '@opentelemetry/semantic-conventions'
 import { wrap } from '../wrap.js'
+import { collectAttributes } from './common.js'
 
 type ExtraAttributeFn = (argArray: any[], result: any) => Attributes
 
@@ -42,9 +43,9 @@ function instrumentAEFn(fn: Function, name: string, operation: string) {
         try {
           const result = await Reflect.apply(target, thisArg, argArray)
           const extraAttrsFn = AEAttributes[operation]
-          const extraAttrs = extraAttrsFn ? extraAttrsFn(argArray, result) : {}
+          const extraAttrs = extraAttrsFn ? collectAttributes(() => extraAttrsFn(argArray, result)) : {}
           span.setAttributes(extraAttrs)
-          span.setAttribute(ATTR_DB_QUERY_TEXT, `${operation} ${argArray[0]}`)
+          span.setAttributes(collectAttributes(() => ({ [ATTR_DB_QUERY_TEXT]: `${operation} ${argArray[0]}` })))
           return result
         } catch (error) {
           span.recordException(error as Exception)

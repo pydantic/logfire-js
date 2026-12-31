@@ -180,6 +180,8 @@ const fetchConf = (request: Request): boolean => {
 }
 ```
 
+This option does not apply to calls through Durable Object stubs and service bindings, which always include the TraceContext. An mTLS certificate binding cannot be told apart from a service binding at runtime, so its requests include the TraceContext too.
+
 Request and response headers are not captured as span attributes by default.
 Capture the headers you need with `captureHeaders.request` and
 `captureHeaders.response`. Header names are matched case-insensitively, and
@@ -249,6 +251,23 @@ const handlers = {
 }
 ```
 
+#### Email Handler
+
+Message headers are not captured by default. Select the ones to record as
+`email.header.<name>` attributes with `handlers.email.captureHeaders`, which
+accepts the same selectors:
+
+```typescript
+const handlers = {
+  email: {
+    captureHeaders: ['subject', 'x-ticket-id'],
+  },
+}
+```
+
+Email headers can hold personal data, signatures, and reply tokens, so set the
+selector to `true` only when you intentionally want all of them.
+
 ### PostProcessor
 
 The PostProcessor function is called just before exporting the spans and allows you to make any changes to the spans before sending this. For example to remove entire spans, or to remove or redact security or privacy sensitive data.
@@ -257,10 +276,26 @@ Example:
 
 ```typescript
 const postProcessor = (spans: ReadableSpan[]): ReadableSpan[] => {
-  spans[0].attributes['http.url'] = 'REDACTED'
+  for (const span of spans) {
+    if (span.attributes['url.full'] !== undefined) {
+      span.attributes['url.full'] = 'REDACTED'
+      span.attributes['url.path'] = '/REDACTED'
+      span.attributes['url.query'] = ''
+    }
+  }
   return spans
 }
 ```
+
+The span of a `fetch` handler is named after its `url.path` attribute, such as `fetchHandler GET /users`. The name follows a path that the PostProcessor, or a span processor that runs before the export, changes or removes. A name set with `updateName()` in the handler is kept.
+
+Processors in `additionalSpanProcessors` receive each span before it is exported, so edits they make in `onEnd` are part of the export.
+
+### Export requests
+
+Spans are sent when the trace they belong to completes, one request at a time for each destination. Traces that complete while a request is in flight, such as logs written in `ctx.waitUntil()` or by several calls of one Durable Object, are sent together in the next one. If more than 10,000 spans are waiting, new traces are dropped with a warning once per isolate.
+
+The exporter configured with a `url` splits large traces into requests of at most 512 spans and about 4 MB. It does not follow redirects, so configure the final URL of the endpoint.
 
 ### Sampling
 
@@ -333,6 +368,8 @@ const config: ResolveConfigFn = (env: Env, _trigger) => {
   }
 }
 ```
+
+Code that runs outside the context of an invocation, such as a listener of a non-hibernated WebSocket, uses the propagator of the first invocation in the isolate. If your configuration function returns different propagators, call the intended one directly there instead of `propagation.extract()`.
 
 ## Distributed Tracing
 

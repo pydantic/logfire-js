@@ -1,7 +1,9 @@
 import type { SpanOptions, Attributes, Exception, Context } from '@opentelemetry/api'
 import { trace, SpanKind, propagation, context as api_context, SpanStatusCode } from '@opentelemetry/api'
+import { isTracingSuppressed } from '@opentelemetry/core'
 import type { Initialiser } from '../config.js'
 import { getActiveConfig, setConfig } from '../config.js'
+import { nameAfterPath } from '../pathname.js'
 import { wrap } from '../wrap.js'
 import { instrumentEnv } from './env.js'
 import { exportSpans, proxyExecutionContext } from './common.js'
@@ -62,8 +64,12 @@ type FetchHandlerArgs = Parameters<FetchHandler>
 
 const netKeysFromCF = new Set(['colo', 'country', 'request_priority', 'tls_cipher', 'tls_version', 'asn', 'tcp_rtt'])
 
+// Keeps an acronym, with an optional plural `s`, as one word, so that `userJWT` becomes `user_jwt`.
 const camelToSnakeCase = (s: string): string => {
-  return s.replace(/[A-Z]/gu, (letter) => `_${letter.toLowerCase()}`)
+  return s
+    .replace(/([a-z\d])([A-Z])/gu, '$1_$2')
+    .replace(/([A-Z])([A-Z](?!s(?![a-z]))[a-z])/gu, '$1_$2')
+    .toLowerCase()
 }
 
 const gatherOutgoingCfAttributes = (cf: RequestInitCfProperties): Attributes => {
@@ -82,7 +88,7 @@ const gatherOutgoingCfAttributes = (cf: RequestInitCfProperties): Attributes => 
   return attrs
 }
 
-function shouldCaptureHeader(selector: HeaderCaptureSelector | undefined, name: string, value: string): boolean {
+export function shouldCaptureHeader(selector: HeaderCaptureSelector | undefined, name: string, value: string): boolean {
   if (selector === undefined || selector === false) {
     return false
   }
@@ -104,15 +110,20 @@ function gatherHeaderAttributes(
   prefix: 'http.request.header' | 'http.response.header',
   selector?: HeaderCaptureSelector
 ): void {
+  const captured = new Map<string, string[]>()
   for (const [rawKey, value] of headers.entries()) {
     const key = rawKey.toLowerCase()
     if (shouldCaptureHeader(selector, key, value)) {
       const attrKey = `${prefix}.${key}`
-      const existingValue = attrs[attrKey]
-      const existingValues = Array.isArray(existingValue) ? existingValue.filter((item): item is string => typeof item === 'string') : []
-      attrs[attrKey] = [...existingValues, value]
+      const values = captured.get(attrKey)
+      if (values === undefined) {
+        captured.set(attrKey, [value])
+      } else {
+        values.push(value)
+      }
     }
   }
+  Object.assign(attrs, Object.fromEntries(captured))
 }
 
 export function gatherRequestAttributes(request: Request, captureHeaders?: HeaderCaptureSelector): Attributes {
@@ -240,7 +251,8 @@ export async function executeFetchHandler(fetchFn: FetchHandler, [request, env, 
   }
 
   const method = request.method.toUpperCase()
-  const promise = tracer.startActiveSpan(`fetchHandler ${method}`, options, spanContext, async (span) => {
+  const initialName = `fetchHandler ${method}`
+  const promise = tracer.startActiveSpan(initialName, options, spanContext, async (span) => {
     const readable = span as unknown as ReadableSpan
     try {
       const response = await fetchFn(request, env, ctx)
@@ -252,10 +264,13 @@ export async function executeFetchHandler(fetchFn: FetchHandler, [request, env, 
       span.setStatus({ code: SpanStatusCode.ERROR })
       throw error
     } finally {
-      if (readable.attributes['http.route']) {
-        span.updateName(`fetchHandler ${method} ${readable.attributes['http.route']}`)
-      } else if (readable.attributes['url.path']) {
-        span.updateName(`fetchHandler ${method} ${readable.attributes['url.path']}`)
+      // A different name was set by the application.
+      if (readable.name === initialName) {
+        if (readable.attributes['http.route']) {
+          span.updateName(`${initialName} ${readable.attributes['http.route']}`)
+        } else if (readable.attributes['url.path']) {
+          nameAfterPath(span, initialName, readable.attributes['url.path'])
+        }
       }
       span.end()
     }
@@ -276,7 +291,7 @@ export function createFetchHandler(fetchFn: FetchHandler, initialiser: Initialis
         const args: FetchHandlerArgs = [request, env, ctx]
         return await api_context.with(context, executeFetchHandler, undefined, target, args)
       } finally {
-        orig_ctx.waitUntil(exportSpans(config.spanProcessors, tracker))
+        orig_ctx.waitUntil(exportSpans(config, tracker))
       }
     },
   }
@@ -284,9 +299,21 @@ export function createFetchHandler(fetchFn: FetchHandler, initialiser: Initialis
 }
 
 type getFetchConfig = (config: ResolvedTraceConfig) => FetcherConfig
+/**
+ * `encodeResponseBody` is not part of `Request`: workerd reads it only from the second argument of
+ * `fetch`. The other options are already in the request, which may have received more headers since.
+ */
+function fetchArguments(request: Request, init?: RequestInit): [Request, RequestInit?] {
+  const encodeResponseBody = init?.encodeResponseBody
+  return encodeResponseBody === undefined ? [request] : [request, { encodeResponseBody }]
+}
+
 export function instrumentClientFetch(fetchFn: Fetcher['fetch'], configFn: getFetchConfig, attrs?: Attributes): Fetcher['fetch'] {
   const handler: ProxyHandler<Fetcher['fetch']> = {
     apply: (target, thisArg, argArray): Response | Promise<Response> => {
+      if (isTracingSuppressed(api_context.active())) {
+        return Reflect.apply(target, thisArg, argArray)
+      }
       const request = new Request(argArray[0], argArray[1])
       if (!request.url.startsWith('http')) {
         return Reflect.apply(target, thisArg, argArray)
@@ -294,7 +321,7 @@ export function instrumentClientFetch(fetchFn: Fetcher['fetch'], configFn: getFe
 
       const workerConfig = getActiveConfig()
       if (!workerConfig) {
-        return Reflect.apply(target, thisArg, [request])
+        return Reflect.apply(target, thisArg, fetchArguments(request, argArray[1]))
       }
       const config = configFn(workerConfig)
 
@@ -319,7 +346,7 @@ export function instrumentClientFetch(fetchFn: Fetcher['fetch'], configFn: getFe
           if (request.cf) {
             span.setAttributes(gatherOutgoingCfAttributes(request.cf))
           }
-          const response = await Reflect.apply(target, thisArg, [request])
+          const response = await Reflect.apply(target, thisArg, fetchArguments(request, argArray[1]))
           span.setAttributes(gatherResponseAttributes(response, config.captureHeaders?.response))
           return response
         } catch (error) {

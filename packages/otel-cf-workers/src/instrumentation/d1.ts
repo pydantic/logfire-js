@@ -2,6 +2,7 @@ import type { Attributes, Exception, SpanOptions } from '@opentelemetry/api'
 import { SpanKind, SpanStatusCode, trace } from '@opentelemetry/api'
 import { ATTR_DB_NAMESPACE, ATTR_DB_OPERATION_NAME, ATTR_DB_QUERY_TEXT, ATTR_DB_SYSTEM_NAME } from '@opentelemetry/semantic-conventions'
 import { wrap } from '../wrap.js'
+import { collectAttributes } from './common.js'
 
 const dbSystem = 'Cloudflare D1'
 
@@ -53,7 +54,7 @@ function instrumentD1StatementFn(fn: Function, dbName: string, operation: string
         try {
           const result = await Reflect.apply(target, thisArg, argArray)
           if (operation === 'all' || operation === 'run') {
-            span.setAttributes(metaAttributes((result as D1Result).meta))
+            span.setAttributes(collectAttributes(() => metaAttributes((result as D1Result).meta)))
           }
           span.setStatus({ code: SpanStatusCode.OK })
           return result
@@ -119,7 +120,7 @@ export function instrumentD1Fn(fn: Function, dbName: string, operation: string):
 
           try {
             const result: D1Result[] = await Reflect.apply(target, thisArg, argArray)
-            result.forEach((r: D1Result, i: number) => subSpans[i]?.setAttributes(metaAttributes(r.meta)))
+            result.forEach((r: D1Result, i: number) => subSpans[i]?.setAttributes(collectAttributes(() => metaAttributes(r.meta))))
             span.setStatus({ code: SpanStatusCode.OK })
             return result
           } catch (error) {
