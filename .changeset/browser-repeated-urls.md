@@ -4,7 +4,7 @@
 
 Apply the URL policy of `configureFrontend()` to more copies of a URL. Query strings, fragments, and credentials are also removed from:
 
-- a message that repeats such a URL. The message then shows its template, such as `opened {url.full}`, and the attribute has the sanitized URL. Messages with a URL that has nothing to remove do not change.
+- a message whose template has a field with such a URL, such as `opened {url.full}`. The message then shows its template, and the attribute has the sanitized URL. Messages with a URL that has nothing to remove do not change.
 - `http.url`, `url.full`, `http.target`, and `http.referrer` inside a recorded object, where `url.query` and `url.fragment` are left out. Incomplete JSON text that contains one of these keys is redacted as a whole.
 - the messages and stack traces of failed report evaluators
 

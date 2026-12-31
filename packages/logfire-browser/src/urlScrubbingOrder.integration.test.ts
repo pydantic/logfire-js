@@ -419,3 +419,26 @@ it('scrubs only the matching members of JSON text in a message attribute or a st
   expect(request?.attributes['message']).toBe(scrubbed)
   expect(request?.status.message).toBe(scrubbed)
 })
+
+it('redacts JSON text that a custom processor edits when the recorded text would be scrubbed', async () => {
+  start({
+    spanProcessors: [
+      onEndProcessor((span) => {
+        for (const key of ['sensitive', 'plain']) {
+          span.attributes[key] = `${String(span.attributes[key])} edited`
+        }
+      }),
+    ],
+  })
+  const span = trace.getTracer('instrumentation').startSpan('request')
+  span.setAttribute('sensitive', JSON.stringify({ body: 'correct horse', 'http.url': 'https://example.test/?password=x' }))
+  span.setAttribute('plain', JSON.stringify({ body: 'kept', 'http.url': 'https://example.test/?page=2' }))
+  span.end()
+
+  const [request] = await finish()
+  expect(request?.attributes).toMatchObject({
+    plain: '{"body":"kept","http.url":"https://example.test/"} edited',
+    sensitive: '[REDACTED]',
+  })
+  expect(request?.attributes).not.toHaveProperty(['logfire.scrubbed'])
+})

@@ -247,7 +247,15 @@ interface RestoredValue extends Rewrite {
   target: Record<string, unknown>
 }
 
-function restoreOriginals(target: object | undefined, path: readonly unknown[], isStatus = false): RestoredValue[] {
+type Scrub = (span: ReadableSpan) => void
+
+function isScrubbed(key: string, original: string, scrub: Scrub): boolean {
+  const attributes: Attributes = { [key]: original }
+  scrub({ attributes, events: [], links: [], status: {} } as unknown as ReadableSpan)
+  return attributes[key] !== original
+}
+
+function restoreOriginals(target: object | undefined, path: readonly unknown[], scrub: Scrub, isStatus = false): RestoredValue[] {
   const known = target === undefined ? undefined : rewrites.get(target)
   if (known === undefined) {
     return []
@@ -261,6 +269,14 @@ function restoreOriginals(target: object | undefined, path: readonly unknown[], 
     if (record[key] === sanitized) {
       record[key] = original
       restored.push({ key, original, path: isStatus ? path : [...path, key], sanitized, target: record })
+    } else if (
+      !isStatus &&
+      record[key] !== undefined &&
+      urlPolicy(key, original) === sanitizeNestedUrls &&
+      isScrubbed(key, original, scrub)
+    ) {
+      // The edited JSON text no longer has the query that marked its other members as sensitive.
+      record[key] = REDACTED
     }
   }
   return restored
@@ -388,15 +404,15 @@ function reapplyUrlPolicy({ key, original, path, sanitized, target }: RestoredVa
  * Run the export scrubbing on the values as they were before `BrowserUrlSpanProcessor` changed them,
  * then apply the URL policy again to whatever the scrubbing kept.
  */
-export function scrubOriginalValues(span: ReadableSpan, scrub: () => void): void {
+export function scrubOriginalValues(span: ReadableSpan, scrub: Scrub): void {
   const restored = [
-    ...restoreOriginals(span.attributes, ['attributes']),
-    ...restoreOriginals(span.status, STATUS_MESSAGE_PATH, true),
-    ...span.events.flatMap(({ attributes }, index) => restoreOriginals(attributes, ['otel_events', index, 'attributes'])),
-    ...span.links.flatMap(({ attributes }, index) => restoreOriginals(attributes, ['links', index, 'attributes'])),
+    ...restoreOriginals(span.attributes, ['attributes'], scrub),
+    ...restoreOriginals(span.status, STATUS_MESSAGE_PATH, scrub, true),
+    ...span.events.flatMap(({ attributes }, index) => restoreOriginals(attributes, ['otel_events', index, 'attributes'], scrub)),
+    ...span.links.flatMap(({ attributes }, index) => restoreOriginals(attributes, ['links', index, 'attributes'], scrub)),
   ]
   try {
-    scrub()
+    scrub(span)
   } finally {
     if (restored.length > 0) {
       maskRemovedMatches(span, restored)

@@ -380,8 +380,8 @@ export class LogfireSpanProcessor implements SpanProcessor {
     // instrumentation spans, attributes set after creation, events, and links.
     const recordedXPath = span.attributes[ATTR_TARGET_XPATH]
     const recordedEventType = span.attributes[ATTR_EVENT_TYPE]
-    scrubOriginalValues(span, () => {
-      scrubSpanForExport(span, {
+    scrubOriginalValues(span, (target) => {
+      scrubSpanForExport(target, {
         isSafeKey: (key) => isBrowserSafeAttribute(span, key),
         namespacePrefixes: BROWSER_SESSION_ATTRIBUTE_PREFIXES,
       })
