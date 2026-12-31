@@ -457,6 +457,12 @@ describe('recorded error text', () => {
     }
   )
 
+  it('can be very long without a space', async () => {
+    const message = `https://${'a'.repeat(5_000_000)}`
+
+    expect((await recorded(message)) === message).toBe(true)
+  })
+
   it.each([null, 42, new Error('failed')])('does not throw when the status message is %s', async (message) => {
     const handler = instrument(
       {

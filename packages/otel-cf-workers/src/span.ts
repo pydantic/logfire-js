@@ -52,13 +52,21 @@ function transformExceptionAttributes(exception: Exception): Attributes {
   return attributes
 }
 
-// Error messages can contain complete URLs, and `url.full` leaves the credentials out too. The match ends where one
-// quoted value ends and another starts, so that it does not run from a URL in JSON to a later email address. A single
-// quote or bracket does not end it, because a password can contain one.
-const URL_CREDENTIALS = /:\/\/(?:(?!(["'])[\\,:;[\]{}()]+\1|>[,;]?<)[^\s/?#])*@/gu
+// Where one quoted value ends and another starts. A quote or bracket alone can be part of a password.
+const VALUE_END = /(["'])[\\,:;[\]{}()]+\1|>[,;]?</u
 
+// Error messages can contain complete URLs, and `url.full` leaves the credentials out too. The search ends with the
+// quoted value, so that it does not run from a URL in JSON to a later email address. It is not part of the first
+// pattern, because a repeated group overflows the stack on a very long text.
 function withoutUrlCredentials(text: string): string {
-  return text.replace(URL_CREDENTIALS, '://')
+  // eslint-disable-next-line require-unicode-regexp -- with the flag, very long text outside the BMP overflows the stack
+  return text.replace(/(?<=:\/\/)[^\s/?#]+/g, (authority) => {
+    const end = authority.search(VALUE_END)
+    if (end === 0) {
+      return authority
+    }
+    return authority.slice(authority.lastIndexOf('@', end === -1 ? authority.length : end - 1) + 1)
+  })
 }
 
 function millisToHr(millis: number): HrTime {
