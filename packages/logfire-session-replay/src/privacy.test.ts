@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vite-plus/test'
 
 import {
+  cleanStylesheetUrl,
   cutText,
   isElementIdReference,
   matchesUrlPatterns,
@@ -28,6 +29,10 @@ describe('redactUrl', () => {
   it('keeps only the scheme of malformed URLs, whose host cannot be told from userinfo or a number', () => {
     const urls = ['https://[invalid]?token=secret#details', 'https://alice:demo', 'tel://+1 555 0100', 'sms://alice 0100', '//alice:demo']
     expect(urls.map((url) => redactUrl(url, [/.+/u], baseUrl))).toEqual(['https:', 'https:', 'tel:', 'sms:', '[REDACTED]'])
+  })
+
+  it('limits the length of a path that only looks like a data URL', () => {
+    expect(cleanStylesheetUrl(`\u00a0data:${'a'.repeat(5_000)}`, [/.+/u], baseUrl, undefined)).toBe('[REDACTED]')
   })
 
   it('redacts a URL that a pattern is unable to check', () => {

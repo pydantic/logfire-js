@@ -28,7 +28,7 @@ export function redactUrl(url: string, patterns: readonly RegExp[], baseUrl: str
 
 // Embedded content is not an address, so no length limit applies to it.
 function isTooLong(url: string): boolean {
-  return url.length > MAX_URL_LENGTH && !/^\s*data:/iu.test(url)
+  return url.length > MAX_URL_LENGTH && !/^[\0- ]*data:/iu.test(url)
 }
 
 /** Keeps the scheme of a URL whose other parts cannot be told apart. */

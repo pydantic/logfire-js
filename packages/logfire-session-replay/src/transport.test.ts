@@ -777,6 +777,90 @@ describe('ReplayTransport full mode', () => {
       }
     })
 
+    it.each([
+      ['same user', 'user-a', [2, 3]],
+      ['another user', 'user-b', []],
+    ])('ends with the events of one user when reading the user stops the recording: %s', async (_name, nextUser, expected) => {
+      const { calls, fetchImpl } = recordingFetch()
+      const onError = vi.fn()
+      let id = 'user-a'
+      let stopped: Promise<void> | undefined
+      let stopOnRead = false
+      const transport: ReplayTransport = new ReplayTransport(
+        {
+          ...makeConfig(fetchImpl),
+          getUser: () => {
+            if (stopOnRead) {
+              stopOnRead = false
+              id = nextUser
+              stopped = transport.shutdown()
+            }
+            return { id }
+          },
+          onError,
+        },
+        'sess-stop-in-callback',
+        'full',
+        null,
+        immediateCompression()
+      )
+      transport.add(fullSnapshot)
+      transport.add(click)
+      stopOnRead = true
+      await transport.flush()
+      await stopped
+      expect(calls.flatMap((call) => decodeBody(call.init.body).events.map((event) => event.type))).toEqual(expected)
+      expect(onError).not.toHaveBeenCalled()
+    })
+
+    it('sends nothing when reading the user discards the recording', async () => {
+      const { calls, fetchImpl } = recordingFetch()
+      const transport: ReplayTransport = new ReplayTransport(
+        {
+          ...makeConfig(fetchImpl),
+          getUser: () => {
+            if (discards) {
+              transport.discard()
+            }
+            return { id: 'user-a' }
+          },
+        },
+        'sess-discard-in-callback',
+        'full',
+        null,
+        immediateCompression()
+      )
+      let discards = false
+      transport.add(fullSnapshot)
+      discards = true
+      await transport.flush()
+      expect(calls).toEqual([])
+    })
+
+    it('reads the user once when that read checks for another user', () => {
+      const { fetchImpl } = recordingFetch()
+      let reads = 0
+      const transport: ReplayTransport = new ReplayTransport(
+        {
+          ...makeConfig(fetchImpl),
+          getUser: () => {
+            reads++
+            transport.discardOtherUser(true)
+            return { id: 'user-a' }
+          },
+        },
+        'sess-check-in-callback',
+        'full',
+        null,
+        immediateCompression()
+      )
+      transport.add(fullSnapshot)
+      reads = 0
+      expect(transport.discardOtherUser(true)).toBe(false)
+      expect(reads).toBe(1)
+      transport.discard()
+    })
+
     it('sends a full buffer once when reading the user records an event', async () => {
       const { calls, fetchImpl } = recordingFetch()
       const onError = vi.fn()

@@ -45,7 +45,7 @@ const URL_LIKE_PATTERN =
   /:\/{2,3}[^\s/]|^(?:https?|blob|file):[/\\]*[^\s/\\]|^\.{0,2}[/\\]+[^\s/\\]|\?[^\s=?]*=|\.(?:apng|avif|bmp|gif|ico|jfif|jpe?g|png|svg|webp)(?:[#?'")\s]|$)|url\s*\(\s*[^\s)]|image-set\s*\(|src\s*[=(]\s*[^\s)]/iu
 // A relative path without an extension, or a query without a value. Ordinary text such as `km/h` has
 // this form too, so it only counts where a value can become an image URL.
-const RELATIVE_URL_PATTERN = /[^\s/]\/[^\s/]|\?\S/u
+const RELATIVE_URL_PATTERN = /[^\s/]\/[^\s/]|\?[^\s\w?]*[\p{L}\p{N}_]/u
 const IMAGE_EXTENSION_PATTERN = /^(?:apng|avif|bmp|gif|ico|jfif|jpe?g|png|svg|webp)$/iu
 // Embedded images and fonts load nothing. Other `data:` types, such as `text/css`, can.
 const EMBEDDED_DATA_PATTERN = /^data:(?:(?:image|font)\/|application\/(?:x-)?(?:font|octet-stream|vnd\.ms-fontobject))/iu

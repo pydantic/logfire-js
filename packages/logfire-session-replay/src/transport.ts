@@ -110,6 +110,13 @@ export interface SequenceRecordBinding {
 
 const DEFAULT_COMPRESSION: Compression = { gzip: gzipNative, gzipSync }
 
+interface FlushOptions {
+  keepalive?: boolean
+  background?: boolean
+  /** Set by a stop, after which no other flush can send the events. */
+  final?: boolean
+}
+
 export class ReplayTransport {
   private buffer: RrwebEvent[] = []
   private bufferHasFullSnapshot = false
@@ -131,7 +138,8 @@ export class ReplayTransport {
   // The user whose events the buffer holds, as an opaque key. Undefined while nobody is known.
   private bufferOwner: string | undefined
   private samplingOwner = false
-  private capturingIdentity = false
+  private readingUser = false
+  private capturingIdentity: 'flush' | 'final' | undefined
   private mode: 'full' | 'buffer'
   private readonly queue: QueuedUpload[] = []
   private retainedBytes = 0
@@ -371,7 +379,7 @@ export class ReplayTransport {
     return this.flush()
   }
 
-  async flush(options: { keepalive?: boolean; background?: boolean } = {}): Promise<void> {
+  async flush(options: FlushOptions = {}): Promise<void> {
     if (this.closed) {
       return
     }
@@ -417,8 +425,11 @@ export class ReplayTransport {
     })
   }
 
-  private async flushInternal(options: { keepalive?: boolean; background?: boolean } = {}): Promise<void> {
-    if (this.closed || this.capturingIdentity || this.mode === 'buffer' || this.held || this.awaitingBinding || this.buffer.length === 0) {
+  private async flushInternal(options: FlushOptions = {}): Promise<void> {
+    const outerCapture = this.capturingIdentity
+    // A stop closes the transport before the flush in progress goes on, so it cannot leave the events to it.
+    const isNested = outerCapture === 'final' || (outerCapture === 'flush' && options.final !== true)
+    if (this.closed || isNested || this.mode === 'buffer' || this.held || this.awaitingBinding || this.buffer.length === 0) {
       return
     }
     if (!this.minimumDurationReached()) {
@@ -428,12 +439,17 @@ export class ReplayTransport {
     // Queued uploads can wait behind earlier ones, so identity is captured with
     // the events it describes rather than when the upload is finally sent.
     // The callbacks can record events. The buffer is still full then, and the flush in progress takes them.
-    this.capturingIdentity = true
+    this.capturingIdentity = options.final === true ? 'final' : 'flush'
     let identity: ChunkIdentity
     try {
       identity = this.snapshotIdentity()
     } finally {
-      this.capturingIdentity = false
+      this.capturingIdentity = outerCapture
+    }
+    // The callbacks can also stop or discard the recording.
+    // eslint-disable-next-line typescript/no-unnecessary-condition -- the callbacks can change it since the check above.
+    if (this.closed || this.buffer.length === 0) {
+      return
     }
     if (this.discardOtherUser(false, identity)) {
       return
@@ -501,7 +517,7 @@ export class ReplayTransport {
       return
     }
     if (options.keepalive === true) {
-      await this.flush(options)
+      await this.flush({ ...options, final: true })
       this.closed = true
       this.clearResyncTimer()
       await this.settleWithinDeadline([])
@@ -509,7 +525,7 @@ export class ReplayTransport {
     }
     // Admission runs synchronously, so the caller may stop the recorder right
     // after this call without losing the buffered tail.
-    const finalFlush = this.flushInternal()
+    const finalFlush = this.flushInternal({ final: true })
     this.closed = true
     this.shuttingDown = true
     this.clearResyncTimer()
@@ -661,6 +677,10 @@ export class ReplayTransport {
       }
       return false
     }
+    // The callback that reads the user can report an error, which asks for the user again.
+    if (identity === undefined && this.readingUser) {
+      return false
+    }
     const owner = this.currentOwner(identity)
     if (!isOtherOwner(this.bufferOwner, owner)) {
       if (this.bufferOwner === undefined || owner?.startsWith(USER_OWNER_PREFIX) === true) {
@@ -766,6 +786,16 @@ export class ReplayTransport {
   }
 
   private snapshotIdentity(): ChunkIdentity {
+    const outerRead = this.readingUser
+    this.readingUser = true
+    try {
+      return this.readIdentity()
+    } finally {
+      this.readingUser = outerRead
+    }
+  }
+
+  private readIdentity(): ChunkIdentity {
     const user = this.snapshotUser()
     let distinctId = this.config.distinctId
     if (this.config.getDistinctId !== undefined) {
