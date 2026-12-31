@@ -1,26 +1,65 @@
-import { mayReferenceCssUrl } from './privacy'
-
-// Functions whose string arguments are image URLs, as `url()` is. `src()` also takes a string.
-const STRING_URL_FUNCTIONS = new Set(['-webkit-image-set', 'image-set', 'src'])
-// The browser puts the fallback of these functions in their place, so a string in a fallback is an
+// The browser puts the value of these functions in their place, so a string in one of them is an
 // argument of the function around them.
-const SUBSTITUTION_FUNCTIONS = new Set(['attr', 'env', 'var'])
-// A string that a custom property holds can become an image URL through `var()` in a rule that the
-// recorder does not see. So a custom property string that looks like a URL is masked: an absolute
-// URL, a path, or a value with a query or an image file extension. A bare `/` names no resource.
-const URL_LIKE_STRING_PATTERN =
-  /^(?:(?:https?|blob):\S*|\.{0,2}\/\S+)$|^[^\s"']*(?:\?|\.(?:apng|avif|bmp|gif|ico|jpe?g|png|svg|webp)(?:[#?]|$))/iu
-const FONT_FACE_PRELUDE_PATTERN = /^\s*@font-face\s*$/iu
-// `@import` and `@namespace` load a stylesheet or name a namespace. Neither loads an image.
-const NON_IMAGE_AT_RULE_PATTERN = /^\s*@(?:import|namespace)(?![\w-])/iu
-const DATA_URL_PATTERN = /^data:/iu
-const COMMENT_PATTERN = /\/\*[\s\S]*?(?:\*\/|$)/gu
-const HEX_DIGIT_PATTERN = /[\da-f]/iu
-const WHITESPACE_PATTERN = /[\t\n\f\r ]/u
+const SUBSTITUTION_FUNCTIONS = new Set(['attr', 'env', 'first-valid', 'if', 'inherit', 'random-item', 'toggle', 'var'])
+// Functions whose strings are never image URLs. A string in any other function can be one, as in
+// `image-set()`, so it is masked.
+const TEXT_FUNCTIONS = new Set([
+  '-moz-any',
+  '-webkit-any',
+  'counter',
+  'counters',
+  'cue',
+  'dir',
+  'format',
+  'has',
+  'host',
+  'host-context',
+  'is',
+  'lang',
+  'layer',
+  'leader',
+  'local',
+  'matches',
+  'media',
+  'not',
+  'nth-child',
+  'nth-last-child',
+  'part',
+  'path',
+  'selector',
+  'slotted',
+  'string',
+  'style',
+  'supports',
+  'symbols',
+  'tech',
+  'type',
+  'where',
+])
+// These descriptors of `@property` and `@function` hold a value that `var()` or a call can turn into
+// an image URL, as a custom property does.
+const VALUE_DESCRIPTORS = new Set(['initial-value', 'result'])
+// Text that names a resource: an absolute URL, a path, or a value with a query or an image file
+// extension. A bare `/` or `https://` names none.
+const URL_LIKE_PATTERN =
+  /:\/{2,3}[^\s/]|^(?:https?|blob|file):[/\\]*[^\s/\\]|^\.{0,2}[/\\]+[^\s/\\]|\?[^\s=?]*=|\.(?:apng|avif|bmp|gif|ico|jfif|jpe?g|png|svg|webp)(?:[#?'")\s]|$)|url\s*\(\s*[^\s)]|image-set\s*\(|src\s*[=(]\s*[^\s)]/iu
+// A relative path without an extension. Ordinary text such as `km/h` has this form too, so it only
+// counts where a value can become an image URL.
+const RELATIVE_PATH_PATTERN = /[^\s/]\/[^\s/]/u
+const IMAGE_EXTENSION_PATTERN = /^(?:apng|avif|bmp|gif|ico|jfif|jpe?g|png|svg|webp)$/iu
+// Embedded images and fonts load nothing. Other `data:` types, such as `text/css`, can.
+const EMBEDDED_DATA_PATTERN = /^data:(?:(?:image|font)\/|application\/(?:x-)?(?:font|octet-stream|vnd\.ms-fontobject))/iu
+// rrweb joins the text nodes of a `<style>` element with this marker, also in the middle of a token.
+const SPLIT_MARKER = '/* rr_split */'
+const MAY_HOLD_URL_PATTERN = /["'\\]|url|image-set|src\(|\/\*|:\/\//iu
 
-interface Block {
-  fontFace: boolean
-}
+const PLAIN_RUN = /[\t\n\f\r ]+/uy
+const NAME_RUN = /[-\w\u{80}-\u{10ffff}]+/uy
+const DOUBLE_QUOTED_RUN = /[^"\\\n\r\f]+/uy
+const SINGLE_QUOTED_RUN = /[^'\\\n\r\f]+/uy
+const UNQUOTED_URL_RUN = /[^\\)"'(\t\n\f\r ]+/uy
+const BAD_URL_RUN = /[^\\)]+/uy
+const HEX_ESCAPE = /[\da-f]{1,6}(?:\r\n|[\t\n\f\r ])?/iuy
 
 /**
  * Returns the `#id` form of a URL that names an element of the recorded page, such as the target of
@@ -28,413 +67,624 @@ interface Block {
  */
 export type ElementReference = (url: string) => string | undefined
 
-/**
- * Replace each image URL in stylesheet text with `placeholder`. Image URLs are the values of
- * `url()`, and the strings in `image-set()` and `src()`. The text keeps `@font-face` sources,
- * `@import` and `@namespace` URLs, and `data:` URLs. An element reference such as `url(#gradient)`
- * becomes its `#id` form, which playback resolves in the replayed document.
- * Returns `css` itself when it has no image URL.
- */
-export function maskCssImageUrls(css: string, placeholder: string, elementReference: ElementReference): string {
-  return applyCssReplacements(css, findCssReplacements(css, placeholder, elementReference))
+export interface CssUrlRules {
+  /** Replaces each image URL. When undefined, image URLs stay and are only cleaned. */
+  placeholder: string | undefined
+  elementReference: ElementReference
+  /** Removes private parts from a URL that stays, and returns the same text when it has none. */
+  cleanUrl?: (url: string) => string
 }
 
 /** A range of stylesheet text, from `start` up to `end`, and the text that replaces it. */
-export interface CssReplacement {
+interface CssReplacement {
   start: number
   end: number
   text: string
+  comment: boolean
 }
 
-/** The replacements that `maskCssImageUrls()` applies to `css`, in text order. */
-export function findCssReplacements(css: string, placeholder: string, elementReference: ElementReference): CssReplacement[] {
-  return mayHoldCssImageUrl(css) ? new CssImageUrlScanner(css, placeholder, elementReference).scan() : []
+/**
+ * Replace each image URL in stylesheet text with `placeholder`. Image URLs are the values of
+ * `url()`, strings in functions such as `image-set()`, and strings elsewhere that look like a URL.
+ * The text keeps `@font-face` sources, `@import` and `@namespace` URLs, and embedded `data:` images
+ * and fonts. An element reference such as `url(#gradient)` becomes its `#id` form, which playback
+ * resolves in the replayed document. Comments are emptied, and a statement that the browser discards
+ * as malformed is discarded here too, because its text cannot be read reliably.
+ * Returns `css` itself when nothing changes.
+ */
+export function maskCssImageUrls(css: string, placeholder: string, elementReference: ElementReference): string {
+  return rewriteCssUrls(css, { elementReference, placeholder })
 }
 
-/** Replace each image URL in the value of one declaration, such as a `style.setProperty()` change. */
-export function maskCssDeclarationValue(property: string, value: string, placeholder: string, elementReference: ElementReference): string {
-  const prefix = `${property}:`
-  return maskCssImageUrls(prefix + value, placeholder, elementReference).slice(prefix.length)
-}
-
-/** Whether CSS text could hold an image URL: a URL token, or a string in a custom property. */
-export function mayHoldCssImageUrl(css: string): boolean {
-  return mayReferenceCssUrl(css) || (css.includes('--') && (css.includes('"') || css.includes("'")))
-}
-
-function applyCssReplacements(css: string, replacements: readonly CssReplacement[]): string {
-  if (replacements.length === 0) {
+export function rewriteCssUrls(css: string, rules: CssUrlRules): string {
+  if (!mayHoldCssUrl(css)) {
     return css
   }
-  let result = ''
-  let copiedUntil = 0
-  for (const { start, end, text } of replacements) {
-    result += css.slice(copiedUntil, start) + text
-    copiedUntil = end
+  if (!css.includes(SPLIT_MARKER)) {
+    return applyReplacements([css], css, new CssUrlScanner(css, rules).scan())[0] ?? css
   }
-  return result + css.slice(copiedUntil)
+  const parts = css.split(SPLIT_MARKER)
+  return rewriteCssParts(parts, rules).join(SPLIT_MARKER)
 }
 
-// A small CSS tokenizer after CSS Syntax Level 3. It knows strings, comments, escapes, blocks, and
-// function nesting, which is enough to find every token that loads a URL. A keep rule applies only
-// to a context that it identifies exactly. Text that it cannot classify, such as an unterminated
-// `url(` or an escaped at-rule name, is masked.
-class CssImageUrlScanner {
-  private readonly replacements: CssReplacement[] = []
-  private position = 0
-  private readonly blocks: Block[] = []
-  private readonly functions: string[] = []
-  // The start of the current rule prelude or declaration, after the last `{`, `}`, or `;`.
-  private statementStart = 0
-  private declarationName: string | undefined
-  private readonly css: string
-  private readonly placeholder: string
-  private readonly elementReference: ElementReference
+/**
+ * Rewrite stylesheet text that is split into parts, such as the text nodes of a `<style>` element. A
+ * token can start in one part and end in a later one. The part where a replacement starts holds its
+ * text, and the later parts leave out the rest of the token. An unchanged part is returned as is.
+ */
+export function rewriteCssParts(parts: readonly string[], rules: CssUrlRules): string[] {
+  const css = parts.join('')
+  return mayHoldCssUrl(css) ? applyReplacements(parts, css, new CssUrlScanner(css, rules).scan()) : [...parts]
+}
 
-  constructor(css: string, placeholder: string, elementReference: ElementReference) {
+/** Rewrite the value of one declaration, such as a `style.setProperty()` change. */
+export function rewriteCssDeclarationValue(property: string, value: string, rules: CssUrlRules): string {
+  if (!mayHoldCssUrl(value)) {
+    return value
+  }
+  return applyReplacements([value], value, new CssUrlScanner(value, rules, property).scan())[0] ?? value
+}
+
+export function maskCssDeclarationValue(property: string, value: string, placeholder: string, elementReference: ElementReference): string {
+  return rewriteCssDeclarationValue(property, value, { elementReference, placeholder })
+}
+
+/**
+ * Rewrite an inline `style`, or the value of one property of it. Returns undefined when more than its
+ * comments would change.
+ */
+export function rewriteInlineStyle(css: string, rules: CssUrlRules, property?: string): string | undefined {
+  if (!mayHoldCssUrl(css)) {
+    return css
+  }
+  const replacements = new CssUrlScanner(css, rules, property).scan()
+  return replacements.every(({ comment }) => comment) ? applyReplacements([css], css, replacements)[0] : undefined
+}
+
+function mayHoldCssUrl(css: string): boolean {
+  return MAY_HOLD_URL_PATTERN.test(css)
+}
+
+function applyReplacements(parts: readonly string[], css: string, replacements: readonly CssReplacement[]): string[] {
+  let index = 0
+  let copiedUntil = 0
+  let partStart = 0
+  return parts.map((part) => {
+    const partEnd = partStart + part.length
+    if (copiedUntil <= partStart && (replacements[index]?.start ?? css.length) >= partEnd) {
+      copiedUntil = partEnd
+      partStart = partEnd
+      return part
+    }
+    let result = ''
+    for (;;) {
+      const replacement = replacements[index]
+      if (replacement === undefined || replacement.start >= partEnd) {
+        break
+      }
+      result += css.slice(copiedUntil, replacement.start) + replacement.text
+      copiedUntil = replacement.end
+      index++
+    }
+    if (copiedUntil < partEnd) {
+      result += css.slice(copiedUntil, partEnd)
+      copiedUntil = partEnd
+    }
+    partStart = partEnd
+    return result
+  })
+}
+
+/** How a string is read: by what it looks like, as a URL, or as a value that can become a URL. */
+type StringContext = 'text' | 'url' | 'value'
+
+interface Frame {
+  close: string
+  context: StringContext
+  /** Whether the frame holds declarations and rules, rather than part of a value or a prelude. */
+  rules: boolean
+  fontFace: boolean
+}
+
+// A CSS tokenizer after CSS Syntax Level 3, with one stack for blocks and functions. Each character is
+// read once, and each token is judged from the state at that point. A URL stays only in a context
+// that the scanner identifies exactly.
+class CssUrlScanner {
+  private readonly replacements: CssReplacement[] = []
+  private readonly frames: Frame[] = []
+  private position = 0
+
+  // The current declaration, at-rule, or rule prelude.
+  private statementStart = 0
+  private firstReplacement = 0
+  private tokens = 0
+  private firstName: string | undefined
+  private atRule: { name: string; end: number } | undefined
+  // The property name, or '' when the text before the colon is not one name.
+  private property: string | undefined
+  private valueStart = 0
+  private malformed = false
+  // Text outside strings and `url()` that looks like part of a URL.
+  private holdsPath = false
+  private holdsSlash = false
+
+  private readonly css: string
+  private readonly rules: CssUrlRules
+  private readonly singleValue: boolean
+
+  constructor(css: string, rules: CssUrlRules, property?: string) {
     this.css = css
-    this.placeholder = placeholder
-    this.elementReference = elementReference
+    this.rules = rules
+    this.singleValue = property !== undefined
+    this.property = property?.toLowerCase()
   }
 
   scan(): CssReplacement[] {
     const { css } = this
     while (this.position < css.length) {
       const char = css[this.position] ?? ''
+      if (this.skip(PLAIN_RUN)) {
+        continue
+      }
       if (char === '/' && css[this.position + 1] === '*') {
         this.scanComment()
       } else if (char === '"' || char === "'") {
         this.scanString()
-      } else if (char === '\\' || isNameStart(char) || (char === '-' && this.startsIdentifierAt(this.position + 1))) {
-        this.scanIdentifier()
+        this.tokens++
+      } else if (char === '#' || char === '@') {
+        this.scanPrefixedName(char)
+        this.tokens++
+      } else if (this.startsName(this.position)) {
+        this.scanName()
+        this.tokens++
+      } else if (char >= '0' && char <= '9') {
+        this.consumeName()
+        this.rejectCall()
+        this.tokens++
       } else {
         this.scanPunctuation(char)
-        this.position++
       }
     }
+    this.endStatement(css.length)
     return this.replacements
   }
 
   private scanPunctuation(char: string): void {
-    if (char === '{') {
-      const prelude = this.statementText()
-      this.blocks.push({ fontFace: FONT_FACE_PRELUDE_PATTERN.test(prelude) })
-      this.functions.length = 0
-      this.startStatement(this.position + 1)
-    } else if (char === '}') {
-      this.blocks.pop()
-      this.functions.length = 0
-      this.startStatement(this.position + 1)
-    } else if (char === ';') {
-      // An unclosed parenthesis must not carry a `src` or `@import` keep into the next statement.
-      this.functions.length = 0
-      this.startStatement(this.position + 1)
-    } else if (char === ':' && this.functions.length === 0 && this.declarationName === undefined) {
-      this.declarationName = this.statementText().trim().toLowerCase()
-    } else if (char === '(') {
-      this.functions.push('')
-    } else if (char === ')') {
-      this.functions.pop()
-    }
-  }
-
-  private enclosingFunction(): string | undefined {
-    for (let index = this.functions.length - 1; index >= 0; index--) {
-      const name = this.functions[index] ?? ''
-      if (!SUBSTITUTION_FUNCTIONS.has(name)) {
-        return name
+    const frame = this.frames.at(-1)
+    const start = this.position
+    this.position++
+    if (char === '(' || char === '[') {
+      this.push(char === '(' ? ')' : ']', this.context())
+    } else if (char === '{') {
+      const inValue = this.singleValue || (frame !== undefined && !frame.rules) || this.property?.startsWith('--') === true
+      if (inValue) {
+        this.push('}', this.context())
+      } else {
+        const fontFace = this.atRule?.name === 'font-face' && this.tokens === 1
+        this.endPrelude(start)
+        this.frames.push({ close: '}', context: 'text', fontFace, rules: true })
+        this.startStatement()
+        return
       }
+    } else if (char === ';' && (frame === undefined || frame.rules)) {
+      if (this.singleValue) {
+        this.malformed = true
+      } else {
+        this.endStatement(start)
+        this.startStatement()
+        return
+      }
+    } else if (char === '}' && !this.singleValue && (frame === undefined || frame.rules)) {
+      this.endStatement(start)
+      this.frames.pop()
+      this.startStatement()
+      return
+    } else if (char === ')' || char === ']' || char === '}') {
+      // An unmatched bracket makes the browser discard the statement. One that closes a different
+      // bracket is part of the open one.
+      if (frame?.close === char) {
+        this.frames.pop()
+      } else if (frame === undefined || frame.rules) {
+        this.malformed = true
+      }
+    } else if (char === ':') {
+      if (this.property === undefined && this.atRule === undefined && (frame === undefined || frame.rules)) {
+        this.property = this.tokens === 1 ? (this.firstName ?? '') : ''
+        this.valueStart = this.position
+      }
+      // Only a URL has this form outside strings, and no browser reads one there.
+      if (this.css.startsWith('//', this.position)) {
+        this.malformed ||= this.masks()
+      }
+    } else if (char === '/') {
+      this.holdsSlash = true
     }
-    return undefined
+    this.tokens++
   }
 
-  private startStatement(position: number): void {
-    this.statementStart = position
-    this.declarationName = undefined
+  private push(close: string, context: StringContext): void {
+    this.frames.push({ close, context, fontFace: false, rules: false })
   }
 
-  private statementText(): string {
-    return this.css.slice(this.statementStart, this.position).replace(COMMENT_PATTERN, '')
+  // Each frame stores its context when it opens, so a deep nesting is not searched for each string.
+  private context(): StringContext {
+    const frame = this.frames.at(-1)
+    if (frame !== undefined && !frame.rules) {
+      return frame.context
+    }
+    return this.holdsValue() ? 'value' : 'text'
   }
 
-  // A comment loads nothing, but its text is stored, so a comment that could hold a URL is emptied.
-  // rrweb's own `/* rr_split */` markers hold none, and playback needs them.
+  /** Whether `var()` can turn the declaration's value into an image URL in a rule the scanner does not see. */
+  private holdsValue(): boolean {
+    const { property } = this
+    return property !== undefined && (property === '' || property.startsWith('--') || VALUE_DESCRIPTORS.has(property))
+  }
+
+  private masks(): boolean {
+    return this.rules.placeholder !== undefined
+  }
+
+  private startStatement(): void {
+    this.statementStart = this.position
+    this.firstReplacement = this.replacements.length
+    this.tokens = 0
+    this.firstName = undefined
+    this.atRule = undefined
+    this.property = undefined
+    this.malformed = false
+    this.holdsPath = false
+    this.holdsSlash = false
+  }
+
+  private endStatement(end: number): void {
+    const isUnnamed = this.property === undefined || this.property === ''
+    if (!this.malformed && !this.holdsPath && !(isUnnamed && this.hasLooseSlash())) {
+      return
+    }
+    if (isUnnamed) {
+      this.discard(this.atRule?.end ?? this.statementStart, end, '')
+    } else {
+      // The browser ignores a declaration with an invalid value, and keeps an earlier valid one. An
+      // empty value would replace the earlier one, because it is valid in a custom property.
+      this.discard(this.valueStart, end, '!')
+    }
+  }
+
+  private endPrelude(end: number): void {
+    // A class can have the name of an image extension, so a path only counts in an at-rule.
+    if (this.malformed || (this.holdsPath && this.atRule !== undefined) || this.hasLooseSlash()) {
+      // The browser keeps a media rule with an unreadable query, and later changes address rules by
+      // index, so the rule has to stay.
+      this.discard(this.atRule?.end ?? this.statementStart, end, this.atRule?.name === 'media' ? ' not all' : '')
+    }
+  }
+
+  // No selector or declaration name holds a slash. After an unmatched quote, the text of a string is
+  // read as such a statement.
+  private hasLooseSlash(): boolean {
+    return this.holdsSlash && this.atRule === undefined && this.masks()
+  }
+
+  private discard(start: number, end: number, text: string): void {
+    // A comment before `start` is not part of what is discarded, so it stays emptied.
+    while (this.replacements.length > this.firstReplacement && (this.replacements.at(-1)?.end ?? 0) > start) {
+      this.replacements.pop()
+    }
+    this.replace(start, end, text)
+  }
+
   private scanComment(): void {
     const start = this.position
     const end = this.css.indexOf('*/', start + 2)
     this.position = end === -1 ? this.css.length : end + 2
-    if (mayReferenceCssUrl(this.css.slice(start + 2, end === -1 ? this.css.length : end))) {
-      this.replace(start, this.position, '/**/')
+    this.emptyComment(start, this.position)
+  }
+
+  // A comment loads nothing, but its text is stored, and playback does not need it.
+  private emptyComment(start: number, end: number): void {
+    const text = this.css.slice(start, end)
+    if (text !== '/**/' && (this.masks() || /[?@]/u.test(text))) {
+      this.replacements.push({ comment: true, end, start, text: '/**/' })
     }
   }
 
   private scanString(): void {
     const start = this.position
-    const value = this.consumeString()
-    const enclosing = this.enclosingFunction()
-    const isUrlArgument = enclosing !== undefined && STRING_URL_FUNCTIONS.has(enclosing)
-    const isCustomPropertyUrl =
-      this.declarationName?.startsWith('--') === true && URL_LIKE_STRING_PATTERN.test(trimUrlWhitespace(value.text))
-    if (!isUrlArgument && !isCustomPropertyUrl) {
+    const keeps = this.keepsUrl()
+    const { closed, text } = this.consumeString()
+    if (!closed) {
+      this.malformed = true
       return
     }
-    const kept = this.keptUrl(value.text, value.terminated)
-    if (kept !== value.text) {
-      this.replace(start, this.position, JSON.stringify(kept ?? this.placeholder))
+    const context = this.context()
+    if (context !== 'url' && !keeps && !isUrlLike(text, context === 'value')) {
+      return
+    }
+    // rrweb also resolves `url()` in the text of a string, so that can hold the page address.
+    const holdsFunction = context === 'text' && !keeps && /url\s*\(/iu.test(text)
+    const kept = holdsFunction && (this.masks() || /[?@]/u.test(text)) ? undefined : this.keptUrl(text, keeps)
+    if (kept === text) {
+      return
+    }
+    // A placeholder keeps a value usable as an image. Elsewhere the page would show it as text, and a
+    // relative path in a custom property can also be text, such as `km/h`.
+    const isText = context === 'text' || (context === 'value' && !isUrlLike(text, false))
+    const masked = isText && !keeps ? '' : (this.rules.placeholder ?? '')
+    this.replace(start, this.position, quoteCss(kept ?? masked))
+  }
+
+  private scanPrefixedName(prefix: string): void {
+    const start = this.position
+    this.position++
+    if (prefix === '#') {
+      this.consumeName()
+      this.rejectCall()
+      return
+    }
+    if (!this.startsName(this.position)) {
+      return
+    }
+    const name = this.consumeName()
+    if (this.tokens === 0 && this.property === undefined) {
+      const isEscaped = this.css.slice(start + 1, this.position) !== name
+      this.atRule = { end: this.position, name: isEscaped ? '' : name.toLowerCase() }
     }
   }
 
-  private scanIdentifier(): void {
+  // A number or a hash cannot start a function, so what follows is not a value the browser reads.
+  private rejectCall(): void {
+    this.malformed ||= this.css[this.position] === '('
+  }
+
+  private scanName(): void {
     const start = this.position
     const name = this.consumeName().toLowerCase()
-    // A backslash before a newline is not an escape, so it starts no name.
-    if (this.position === start) {
-      this.position++
-      return
-    }
     if (this.css[this.position] !== '(') {
+      if (this.tokens === 0) {
+        this.firstName = name
+      }
+      if (this.masks()) {
+        const isExtension = this.css[start - 1] === '.' && IMAGE_EXTENSION_PATTERN.test(name)
+        this.holdsPath ||= isExtension || (this.property !== undefined && name.length > 4 && URL_LIKE_PATTERN.test(name))
+      }
       return
     }
     this.position++
     if (name === 'url') {
       this.scanUrl(start)
-    } else {
-      this.functions.push(name)
+      return
     }
+    if (name.endsWith('url')) {
+      // An escape or a missing space can join a word with `url`, which leaves an unquoted URL as text.
+      this.malformed ||= this.masks()
+    }
+    this.push(')', this.functionContext(name))
+  }
+
+  private functionContext(name: string): StringContext {
+    if (SUBSTITUTION_FUNCTIONS.has(name)) {
+      return this.context()
+    }
+    if (TEXT_FUNCTIONS.has(name)) {
+      return 'text'
+    }
+    return name.startsWith('--') ? 'value' : 'url'
   }
 
   // `url(` holds either a quoted string followed by optional modifiers, or an unquoted URL.
   private scanUrl(start: number): void {
-    this.skipWhitespace()
+    const keeps = this.keepsUrl()
+    this.skip(PLAIN_RUN)
     const quote = this.css[this.position]
-    let value: string
-    let terminated: boolean
-    const urlComments: [start: number, end: number][] = []
+    const firstComment = this.replacements.length
+    let url: string | undefined
     if (quote === '"' || quote === "'") {
-      const string = this.consumeString()
-      value = string.text
-      terminated = string.terminated && this.skipToClosingParenthesis(urlComments)
+      const { closed, text } = this.consumeString()
+      url = closed && !this.startsName(this.position) && this.skipUrlModifiers() ? text : undefined
     } else {
-      const unquoted = this.consumeUnquotedUrl()
-      value = trimCssWhitespace(unquoted.text)
-      terminated = unquoted.terminated
+      url = this.consumeUnquotedUrl()
     }
-    const kept = this.keptUrl(value, terminated)
-    if (kept !== value) {
-      this.replace(start, this.position, `url(${JSON.stringify(kept ?? this.placeholder)})`)
+    if (url === undefined) {
+      this.malformed = true
       return
     }
-    for (const [commentStart, commentEnd] of urlComments) {
-      this.replace(commentStart, commentEnd, '/**/')
+    const kept = this.keptUrl(url, keeps)
+    if (kept !== url) {
+      this.replacements.length = firstComment
+      this.replace(start, this.position, `url(${quoteCss(kept ?? this.rules.placeholder ?? '')})`)
     }
   }
 
-  // Returns the URL to record in place of `value`: `value` itself, its `#id` form, or undefined for
-  // the placeholder.
-  private keptUrl(value: string, terminated: boolean): string | undefined {
-    if (!terminated) {
-      return undefined
+  /** Whether a URL at this point loads a font or a stylesheet, or names a namespace. */
+  private keepsUrl(): boolean {
+    const frame = this.frames.at(-1)
+    if (frame !== undefined) {
+      return frame.fontFace && this.property === 'src'
     }
+    const name = this.atRule?.name
+    return (name === 'import' && this.tokens === 1) || (name === 'namespace' && this.tokens <= 2)
+  }
+
+  // Returns the URL to record in place of `url`, or undefined for the placeholder.
+  private keptUrl(url: string, keeps: boolean): string | undefined {
     // CSS reads U+0000 as U+FFFD, so a NUL before `data:` makes a relative path.
-    if (DATA_URL_PATTERN.test(trimUrlWhitespace(value.split('\0').join('\uFFFD')))) {
-      return value
+    if (EMBEDDED_DATA_PATTERN.test(trimUrlWhitespace(url.split('\0').join('\uFFFD')))) {
+      return url
     }
-    const reference = this.elementReference(value)
+    const reference = this.masks() ? this.rules.elementReference(url) : undefined
     if (reference !== undefined) {
       return reference
     }
-    const keeps =
-      this.blocks.at(-1)?.fontFace === true ? this.declarationName === 'src' : NON_IMAGE_AT_RULE_PATTERN.test(this.statementText())
-    return keeps ? value : undefined
+    if (this.masks() && (!keeps || (this.atRule !== undefined && /^\s*data:/iu.test(url)))) {
+      return undefined
+    }
+    return this.rules.cleanUrl === undefined ? url : this.rules.cleanUrl(url)
   }
 
-  private consumeString(): { text: string; terminated: boolean } {
+  private consumeString(): { closed: boolean; text: string } {
     const { css } = this
     const quote = css[this.position]
+    const run = quote === '"' ? DOUBLE_QUOTED_RUN : SINGLE_QUOTED_RUN
     this.position++
     let text = ''
-    while (this.position < css.length) {
-      const char = css[this.position] ?? ''
+    for (;;) {
+      const start = this.position
+      this.skip(run)
+      text += css.slice(start, this.position)
+      const char = css[this.position]
       if (char === quote) {
         this.position++
-        return { text, terminated: true }
+        return { closed: true, text }
       }
-      // An unescaped newline ends a string as a bad string, which the browser drops.
-      if (char === '\n' || char === '\r' || char === '\f') {
-        return { text, terminated: false }
+      if (char !== '\\') {
+        // A newline or the end of the text. The browser discards the first, and accepts the second,
+        // where the quote that opened this string can be the one that should have closed another.
+        return { closed: false, text }
       }
-      if (char === '\\') {
-        const next = css[this.position + 1]
-        if (next === '\n' || next === '\r' || next === '\f') {
-          this.position += 1 + this.newlineLength(this.position + 1)
-          continue
-        }
+      if (isNewline(css[this.position + 1])) {
+        this.position += css.startsWith('\r\n', this.position + 1) ? 3 : 2
+      } else {
         text += this.consumeEscape()
-        continue
       }
-      text += char
-      this.position++
     }
-    return { text, terminated: false }
   }
 
-  private consumeUnquotedUrl(): { text: string; terminated: boolean } {
+  private consumeUnquotedUrl(): string | undefined {
     const { css } = this
     let text = ''
     while (this.position < css.length) {
-      const char = css[this.position] ?? ''
+      const start = this.position
+      this.skip(UNQUOTED_URL_RUN)
+      text += css.slice(start, this.position)
+      const char = css[this.position]
       if (char === ')') {
         this.position++
-        return { text, terminated: true }
+        return text
       }
-      if (char === '\\') {
+      if (char === '\\' && !isNewline(css[this.position + 1])) {
         text += this.consumeEscape()
-        continue
+      } else if (this.skip(PLAIN_RUN)) {
+        if (css[this.position] !== ')') {
+          break
+        }
+      } else {
+        break
       }
-      text += char
-      this.position++
     }
-    return { text, terminated: false }
+    // The browser skips a URL that it cannot read up to the next closing parenthesis.
+    while (this.position < css.length && css[this.position] !== ')') {
+      if (!this.skip(BAD_URL_RUN)) {
+        this.position += 2
+      }
+    }
+    this.position = Math.min(css.length, this.position + 1)
+    return undefined
   }
 
-  // Skips the modifiers after a quoted `url()` string, with their own strings and parentheses. A kept
-  // `url()` is recorded as written, so the comments among its modifiers that could hold a URL are
-  // added to `urlComments` for the caller to empty.
-  private skipToClosingParenthesis(urlComments: [start: number, end: number][]): boolean {
+  // Skips the modifiers after a quoted URL, and returns whether the function is closed.
+  private skipUrlModifiers(): boolean {
     const { css } = this
     let depth = 0
     while (this.position < css.length) {
       const char = css[this.position] ?? ''
       if (char === '/' && css[this.position + 1] === '*') {
-        const commentStart = this.position
-        const end = css.indexOf('*/', commentStart + 2)
-        if (end === -1) {
-          return false
-        }
-        this.position = end + 2
-        if (mayReferenceCssUrl(css.slice(commentStart + 2, end))) {
-          urlComments.push([commentStart, this.position])
-        }
-        continue
-      }
-      if (char === '"' || char === "'") {
-        if (!this.consumeString().terminated) {
-          return false
-        }
-        continue
-      }
-      if (char === '\\') {
+        this.scanComment()
+      } else if (char === '"' || char === "'") {
+        return false
+      } else if (char === '\\') {
         this.consumeEscape()
-        continue
-      }
-      this.position++
-      if (char === '(') {
-        depth++
-      } else if (char === ')') {
-        if (depth === 0) {
-          return true
+      } else {
+        this.position++
+        if (char === '(') {
+          depth++
+        } else if (char === ')') {
+          if (depth === 0) {
+            return true
+          }
+          depth--
+        } else if (char === ':' || char === ';' || char === '{' || char === '}') {
+          return false
         }
-        depth--
       }
     }
     return false
   }
 
+  private startsName(position: number): boolean {
+    const { css } = this
+    const char = css[position] ?? ''
+    if (char === '-') {
+      const next = css[position + 1] ?? ''
+      return next === '-' || isNameStart(next) || (next === '\\' && !isNewline(css[position + 2]))
+    }
+    return isNameStart(char) || (char === '\\' && !isNewline(css[position + 1]))
+  }
+
   private consumeName(): string {
     const { css } = this
     let name = ''
-    let runStart = this.position
-    while (this.position < css.length) {
-      const char = css[this.position] ?? ''
-      if (char === '\\') {
-        if (isNewline(css[this.position + 1])) {
-          break
-        }
-        name += css.slice(runStart, this.position) + this.consumeEscape()
-        runStart = this.position
-      } else if (isNameChar(char)) {
-        this.position++
-      } else {
-        break
+    for (;;) {
+      const start = this.position
+      this.skip(NAME_RUN)
+      name += css.slice(start, this.position)
+      if (css[this.position] !== '\\' || isNewline(css[this.position + 1])) {
+        return name
       }
+      name += this.consumeEscape()
     }
-    return name + css.slice(runStart, this.position)
   }
 
   // Decodes the escape at the current backslash: up to six hex digits and one whitespace, or one
   // literal character.
   private consumeEscape(): string {
     const { css } = this
-    this.position++
-    let hex = ''
-    while (hex.length < 6 && HEX_DIGIT_PATTERN.test(css[this.position] ?? '')) {
-      hex += css[this.position] ?? ''
-      this.position++
-    }
-    if (hex === '') {
-      const char = css[this.position] ?? ''
+    const start = ++this.position
+    if (!this.skip(HEX_ESCAPE)) {
+      const codePoint = css.codePointAt(start)
+      const char = codePoint === undefined ? '' : String.fromCodePoint(codePoint)
       this.position += char.length
       return char
     }
-    if (WHITESPACE_PATTERN.test(css[this.position] ?? '')) {
-      this.position += this.newlineLength(this.position) || 1
-    }
-    const codePoint = Number.parseInt(hex, 16)
-    return codePoint === 0 || codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff) ? '�' : String.fromCodePoint(codePoint)
+    const codePoint = Number.parseInt(css.slice(start, this.position), 16)
+    return codePoint === 0 || codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)
+      ? '\uFFFD'
+      : String.fromCodePoint(codePoint)
   }
 
-  private startsIdentifierAt(position: number): boolean {
-    const char = this.css[position] ?? ''
-    return isNameStart(char) || char === '-' || (char === '\\' && !isNewline(this.css[position + 1]))
-  }
-
-  // CSS reads CRLF as one newline, so an escape that ends in a newline consumes both characters.
-  private newlineLength(position: number): number {
-    const char = this.css[position]
-    if (char === '\r') {
-      return this.css[position + 1] === '\n' ? 2 : 1
+  private skip(run: RegExp): boolean {
+    run.lastIndex = this.position
+    if (!run.test(this.css)) {
+      return false
     }
-    return isNewline(char) ? 1 : 0
-  }
-
-  private skipWhitespace(): void {
-    while (WHITESPACE_PATTERN.test(this.css[this.position] ?? '')) {
-      this.position++
-    }
+    this.position = run.lastIndex
+    return true
   }
 
   private replace(start: number, end: number, text: string): void {
-    this.replacements.push({ start, end, text })
+    this.replacements.push({ comment: false, end, start, text })
   }
 }
 
-// Character code checks, because the scanner runs over every character of a full snapshot.
+function isUrlLike(text: string, canBecomeUrl: boolean): boolean {
+  // The URL parser removes tabs and newlines anywhere, and C0 controls and spaces around a URL.
+  const url = trimUrlWhitespace(text.replace(/[\t\n\r]/gu, ''))
+  return /^data:/iu.test(url) || URL_LIKE_PATTERN.test(url) || (canBecomeUrl && RELATIVE_PATH_PATTERN.test(url))
+}
+
+// JSON writes control characters as `\u0001`, which CSS reads as the letter `u` and digits.
+function quoteCss(text: string): string {
+  // eslint-disable-next-line no-control-regex -- control characters are what has to be escaped here.
+  const escaped = text.replace(/["\\]/gu, '\\$&').replace(/[\0-\x1f\x7f]/gu, (char) => `\\${char.charCodeAt(0).toString(16)} `)
+  return `"${escaped}"`
+}
+
 function isNameStart(char: string): boolean {
-  const code = char.charCodeAt(0)
-  return (code >= 0x61 && code <= 0x7a) || (code >= 0x41 && code <= 0x5a) || code === 0x5f || code >= 0x80
+  return /^[_a-z\u{80}-\u{10ffff}]/iu.test(char)
 }
 
-function isNameChar(char: string): boolean {
-  const code = char.charCodeAt(0)
-  return isNameStart(char) || (code >= 0x30 && code <= 0x39) || code === 0x2d
-}
-
-// CSS removes only its own whitespace around an unquoted URL. `String.prototype.trim()` also
-// removes Unicode spaces such as U+00A0, which are part of the URL.
-function trimCssWhitespace(text: string): string {
-  let start = 0
-  let end = text.length
-  while (start < end && WHITESPACE_PATTERN.test(text[start] ?? '')) {
-    start++
-  }
-  while (end > start && WHITESPACE_PATTERN.test(text[end - 1] ?? '')) {
-    end--
-  }
-  return text.slice(start, end)
-}
-
-// The URL parser removes C0 controls and spaces around a URL, and nothing else. So `\a0 data:` is a
-// relative path, not a `data:` URL.
+// Unlike `String.prototype.trim()`, this keeps Unicode spaces such as U+00A0, as the URL parser does.
+// So `\a0 data:` is a relative path, not a `data:` URL.
 function trimUrlWhitespace(text: string): string {
   let start = 0
   let end = text.length

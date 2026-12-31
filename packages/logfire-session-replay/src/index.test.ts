@@ -778,6 +778,150 @@ describe('startSessionReplay full mode', () => {
     expect(getSessionAttributes).toHaveBeenCalledTimes(2)
   })
 
+  it('stays stopped when a callback calls stop() while a new session starts', async () => {
+    vi.useFakeTimers()
+    const { calls, fetchImpl } = recordingFetch()
+    let sessionId = 'session-a'
+    const stops: Promise<void>[] = []
+    const replay: ReturnType<typeof startSessionReplay> = startSessionReplay(
+      baseConfig(fetchImpl, {
+        getSessionAttributes: () => {
+          if (sessionId === 'session-b') {
+            stops.push(replay.stop({ discard: true }))
+          }
+          return {}
+        },
+        getSessionId: () => sessionId,
+      })
+    )
+    sessionId = 'session-b'
+    await vi.advanceTimersByTimeAsync(1_000)
+    await Promise.all(stops)
+
+    expect(stops).toHaveLength(1)
+    expect(replay.recording).toBe(false)
+    expect(handles.map((item) => item.stop.mock.calls.length)).toEqual(handles.map(() => 1))
+    emitActivity(fullSnapshot)
+    emitActivity(click)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(calls).toHaveLength(0)
+  })
+
+  it('scrubs session attributes and redacts the URLs in them', async () => {
+    const { calls, fetchImpl } = recordingFetch()
+    const replay = startSessionReplay(
+      baseConfig(fetchImpl, {
+        getSessionAttributes: () => ({
+          account_tier: 'pro',
+          api_key: 'marker',
+          authenticated: true,
+          landing_page: 'https://app.example.com/join?code=marker',
+          note: 'password=marker',
+          seats: 3,
+        }),
+      })
+    )
+    emit(fullSnapshot)
+    await replay.flush()
+    expect(decodeBody(calls[0]!.init.body).meta.sessionAttributes).toEqual({
+      account_tier: 'pro',
+      api_key: '[Scrubbed]',
+      authenticated: true,
+      landing_page: 'https://app.example.com/join',
+      note: '[Scrubbed]',
+      seats: 3,
+    })
+    await replay.stop()
+  })
+
+  it('returns the last session id after stop() without starting a session', async () => {
+    const { fetchImpl } = recordingFetch()
+    let now = 1_000
+    const replay = startSessionReplay(baseConfig(fetchImpl, { now: () => now }))
+    const sessionId = replay.getSessionId()
+    await replay.stop()
+    const stored = JSON.stringify(Object.entries(sessionStorage))
+    now += 24 * 60 * 60 * 1_000
+
+    expect(replay.getSessionId()).toBe(sessionId)
+    expect(JSON.stringify(Object.entries(sessionStorage))).toBe(stored)
+  })
+
+  it('starts a new recording before an error when the user has changed', async () => {
+    const { calls, fetchImpl } = recordingFetch()
+    let user = { id: 'user-a' }
+    const replay = startSessionReplay(baseConfig(fetchImpl, { getUser: () => user, onErrorSampleRate: 1, sessionSampleRate: 0 }))
+    handle.takeFullSnapshot.mockImplementation(() => {
+      emit({ ...fullSnapshot, timestamp: 100 })
+    })
+    handle.addCustomEvent.mockImplementation((tag, payload) => {
+      emit({ type: EventType.Custom, data: { tag, payload }, timestamp: 101 })
+    })
+    emit(fullSnapshot)
+    emit(click)
+    user = { id: 'user-b' }
+    replay.captureError(new Error('failed'))
+    await replay.flush()
+
+    const bodies = calls.map((call) => decodeBody(call.init.body))
+    expect(bodies.map((body) => [body.meta.user?.id, body.events.map((event) => event.timestamp)])).toEqual([['user-b', [100, 101]]])
+    await replay.stop()
+  })
+
+  it('does not call onError for errors that occur while it runs', async () => {
+    const { fetchImpl } = recordingFetch()
+    const onError = vi.fn(() => {
+      handle.addCustomEvent.getMockImplementation()?.('from onError', {})
+    })
+    const replay = startSessionReplay(baseConfig(fetchImpl, { getSessionId: () => 'session', onError }))
+    let failures = 0
+    handle.addCustomEvent.mockImplementation(() => {
+      failures++
+      captured.onError?.(new Error(`failure ${String(failures)}`))
+    })
+    captured.onError?.(new Error('first'))
+    expect(onError).toHaveBeenCalledTimes(1)
+    await replay.stop()
+  })
+
+  it('handles the rejection of an async onError', async () => {
+    const { fetchImpl } = recordingFetch()
+    const onError = vi.fn(async () => Promise.reject(new Error('reporting failed')))
+    const replay = startSessionReplay(baseConfig(fetchImpl, { onError: onError as unknown as (error: unknown) => void }))
+    const unhandled = vi.fn<() => void>()
+    process.on('unhandledRejection', unhandled)
+    try {
+      captured.onError?.(new Error('first'))
+      await new Promise((resolve) => {
+        setTimeout(resolve, 5)
+      })
+      expect(onError).toHaveBeenCalledTimes(1)
+      expect(unhandled).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', unhandled)
+      await replay.stop()
+    }
+  })
+
+  it('reports a repeated error at most once a minute, and few distinct ones', async () => {
+    const { fetchImpl } = recordingFetch()
+    let now = 1_000
+    const onError = vi.fn<(error: unknown) => void>()
+    const replay = startSessionReplay(baseConfig(fetchImpl, { now: () => now, onError }))
+    for (let index = 0; index < 100; index++) {
+      captured.onError?.(new Error('same'))
+    }
+    expect(onError).toHaveBeenCalledTimes(1)
+    for (let index = 0; index < 100; index++) {
+      captured.onError?.(new Error(`distinct ${String(index)}`))
+    }
+    expect(onError).toHaveBeenCalledTimes(10)
+    now += 60_000
+    captured.onError?.(new Error('same'))
+    expect(onError).toHaveBeenCalledTimes(11)
+    await replay.stop()
+  })
+
   it('does not upload rotation-only sessions during 24 hours of inactivity', async () => {
     vi.useFakeTimers()
     let now = 0

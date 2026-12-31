@@ -119,9 +119,13 @@ booleans, finite numbers, or strings no longer than 200 Unicode code points.
 Invalid entries are omitted, and callback failures are reported through
 `onError` without stopping replay. The optional `meta.sessionAttributes` field
 is omitted when the snapshot is empty. Keep these dimensions low-cardinality
-and free of personal or sensitive data.
+and free of personal or sensitive data. String values pass through the
+`scrubber` and URL redaction. When the key or the value matches a sensitive
+pattern, such as the key `auth_provider`, the value is `[Scrubbed]`. Numbers and
+booleans are kept.
 
-`getUser` is called once for every chunk. The optional `meta.user` field keeps
+`getUser` is called when replay starts to buffer events, once a second while it
+records, and when a chunk is sent, so it must be cheap. The optional `meta.user` field keeps
 only a non-empty `id`, `name`, and `email` from its result; name and email are
 optional personal data, so return them only when replay viewers need them.
 `meta.user` is omitted when the callback is absent, returns no user, or throws;
@@ -129,6 +133,23 @@ failures are reported through `onError`. Without `getDistinctId`, the same
 snapshot's `id` is also sent as `meta.distinctId`. With `getDistinctId`, the
 two values are reported independently. Receivers that do not recognize
 `meta.user` can ignore it; the envelope version is unchanged.
+
+Buffered events are sent with the user at the time of sending. When the user
+changes from one known user to another, replay drops the buffered events and takes
+a new full snapshot. If `headers` or `token` is a function, replay also drops
+queued chunks and retries of the earlier user, because the function can return the
+credentials of the new user. A sign-in from an anonymous visit
+and a sign-out keep the events. With `getDistinctId` and no `getUser`, replay
+cannot tell an anonymous ID from a user, so every change of the ID counts as a
+change of user. To keep the last events of a user who
+signs out, call `await replay.flush()` before you change the user or the
+credentials.
+
+## Startup Errors
+
+`startSessionReplay()` throws when the recorder cannot start on the page.
+Wrap the call in `try`/`catch` if code after it must run. The browser SDK
+integration already does this. Later errors go to `onError`.
 
 ## Consent
 
@@ -159,6 +180,10 @@ uploading. The replay's own identifiers (recording id, sampling mode, sequence
 record) stay in `sessionStorage` and `localStorage`; they hold no recorded
 content.
 
+`stop({ discard: true })` also leaves a mark in `sessionStorage`. A replay that was never started leaves it only if the tab has recorded before. The browser can restore an earlier page of the tab when the user
+goes back. That page finds the mark and does not resume its recording. The mark
+does not reach other tabs, so stop the replay in each open tab.
+
 ## Direct Token Escape Hatch
 
 For trusted runtimes or explicitly accepted advanced browser usage, you can
@@ -176,6 +201,13 @@ Use `replayUrl + headers` with a backend proxy when possible.
 
 ## Lifecycle Delivery
 
+`flush()` resolves when the buffered events and the chunks already queued are
+sent, or after 30 seconds. Retries continue in the background after that.
+
+`onError` is called at most once a minute for each distinct message, and for at
+most ten distinct messages a minute. Upload errors are always reported. Errors
+that occur while `onError` runs are not reported.
+
 Replay events use the configured `flushIntervalMs` while the user is active (5
 seconds by default). After 30 seconds without recorded pointer, input, touch,
 scroll, media, resize, drag, or selection activity, background events use the
@@ -185,7 +217,10 @@ the greater of `flushIntervalMs` and five minutes. After the replay reaches its
 minimum duration, reaching `maxBufferBytes` still flushes immediately.
 
 Normal recording takes a full-DOM checkpoint on the first recorded incremental
-event after five minutes since the previous full snapshot. Each checkpoint
+event after five minutes since the previous full snapshot. The checkpoint runs
+right after that event, outside the page's own call. When a page cannot be
+serialized, replay tries again after one second, and then waits up to a minute
+between attempts. Each checkpoint
 starts a new upload chunk with its `Meta` and `FullSnapshot` pair. This does not
 change the upload cadence. Error-buffered recording retains its two-minute
 checkpoint interval. If `minSessionDurationMs` exceeds five minutes, normal
@@ -320,20 +355,23 @@ Network and navigation capture remain on, but query strings and fragments are
 removed from rrweb page metadata, captured network/navigation URLs, and URL
 attributes (`href`, `src`, `srcset`, `poster`, `data`, `xlink:href`, and
 similar) by the default `redactUrlPatterns` value. URLs with an opaque scheme,
-such as `mailto:`, `tel:`, `data:`, and `blob:`, keep only the scheme. An
+such as `mailto:`, `tel:`, `data:`, and `blob:`, keep only the scheme. So do
+malformed URLs, and URLs longer than 4,096 characters other than `data:` URLs. An
 `href` or `xlink:href` that points to a plain element id in the same page,
 such as SVG `<use href="#icon">` or `<a href="#section">`, keeps that fragment,
 when the recording holds the element with that id, because it loads nothing
 and reveals no more than the recorded DOM does. A reference to a missing
 element, or to one inside `blockSelector` or `rr-block` content, is redacted.
 An anchor is recorded as the page URL, with its query removed, plus the
-fragment. Fragments with `/`, `?`, `=`, or other characters, such as hash
+fragment, whatever query the anchor itself has. Fragments with `/`, `?`, `=`, or other characters, such as hash
 routes, are still redacted. `transformUrl` runs on the result, fragment
 included. An inline
 `style` value that could reference a URL, because it contains `url`,
 `image-set`, `src(`, or a backslash escape, is removed whole, so such elements
 can lose background images or other styling in replays. This also applies when
-only `transformUrl` is set, and not with `redactUrlPatterns: []` alone. Replay envelope `meta.urls` contains those same sanitized captured
+only `transformUrl` is set, and not with `redactUrlPatterns: []` alone. A snapshot leaves out `<meta>` elements such as
+descriptions and social tags. When a script adds one
+later, its `content` is emptied. Replay envelope `meta.urls` contains those same sanitized captured
 URLs. Error messages and stacks in replay error events are limited to 1,024 and
 8,192 characters.
 
@@ -381,8 +419,9 @@ of nesting, or serialize to more than 1,024 UTF-16 code units appear as
 `maskAllImages` defaults to the value of `maskAllText`, so images are masked by
 default. Before upload, the recorder replaces the image sources of `img`
 (`src`), `input type="image"` (`src`), SVG `<image>` and `<feImage>` (`href` and
-`xlink:href`), and `link rel="preload" as="image"` (`href`) with a gray `data:`
-placeholder, and empties `srcset`, `imagesrcset`, `poster`, and `background`.
+`xlink:href`, with any namespace prefix), and links that can load an image, such
+as `rel="icon"`, `rel="prefetch"`, and `rel="preload" as="image"` (`href`), with a
+gray `data:` placeholder, and empties `srcset`, `imagesrcset`, `poster`, and `background`.
 Every recorded `img` gets a placeholder `src`, also one whose source came from
 `srcset` or a `<picture>` source alone. This applies to full snapshots, added
 nodes, and attribute mutations. An attribute mutation finds its element through
@@ -403,16 +442,20 @@ whole, as described below, even with `redactUrlPatterns: []`.
 
 In stylesheets, the recorder replaces each image URL with the gray PNG
 placeholder and keeps the rest of the rule, so its other declarations still
-apply in playback. An image URL is a `url()` value, or a string in
-`image-set()` or `src()`. This covers `<style>` elements, linked stylesheets
+apply in playback. An image URL is a `url()` value, or a string in a function
+that can take one, such as `image-set()`. Any other string that looks like a URL,
+a path, or an image file name is emptied, for example in `content` or in an
+attribute selector. This covers `<style>` elements, linked stylesheets
 that rrweb can read and inline, and rules that a script changes through the
 CSSOM: `insertRule()`, `replace()`, `replaceSync()`, `style.setProperty()`,
 and adopted stylesheets. Stylesheets keep `@font-face` sources and `@import`
-and `@namespace` URLs, which load no image, and `data:` URLs, which load
-nothing from the network. A reference to an element of the page, such as
+and `@namespace` URLs, which load no image, and `data:` images and fonts, which
+load nothing from the network. A reference to an element of the page, such as
 `url(#blur)`, is recorded as `#blur`. In a linked stylesheet, rrweb resolves
-such a reference against the stylesheet address, so the recorder masks it. A
-comment that could hold a URL is emptied. The recorder reads the text nodes of one
+such a reference against the stylesheet address, so the recorder masks it.
+Comments are emptied. A declaration that the browser ignores as malformed gets the
+invalid value `!`, so playback ignores it too. Class names are recorded as
+written, also when a utility class holds a URL. The recorder reads the text nodes of one
 `<style>` element as one stylesheet, so an image URL split across two text
 nodes is still replaced. A linked stylesheet that rrweb cannot
 read, such as a cross-origin one without CORS, stays a link to its address,
@@ -423,8 +466,15 @@ file name is masked, in stylesheets and in inline styles.
 
 Not covered: `<video>`, `<audio>`, and `<source>` `src`, `<object>`, and
 `<embed>`; block them with `blockSelector` when their URLs are private. Set
-`maskAllImages: false` to keep image URLs (still subject to
-`redactUrlPatterns`) while text stays masked.
+`maskAllImages: false` to keep image URLs while text stays masked. Element
+attributes are then still subject to `redactUrlPatterns`.
+
+rrweb resolves relative URLs in a stylesheet against the page address. Where a
+pattern in `redactUrlPatterns` matches, the recorder removes the credentials and
+the query that such a URL takes over from the page. A query of the URL's own, such
+as `?v=4`, stays, because the font or stylesheet can depend on it. A query that
+holds a `/` is always removed, because replay cannot tell where it comes from. `transformUrl`
+also runs on the stylesheet URLs that are kept.
 
 Paths can also carry private values, such as reset tokens or email addresses.
 Use `transformUrl` to rewrite them. It runs after `redactUrlPatterns` on page
@@ -448,7 +498,8 @@ network, and navigation URLs. `captureNetwork` and `captureNavigation` can
 disable those capture classes completely.
 
 Text attribute masking applies only with `maskAllText: true`; a selective
-`maskTextSelector` masks text nodes only. Masking does not scrub other DOM
+`maskTextSelector` masks text nodes only. A selector or `rr-mask` class on a
+shadow host also masks the text in its shadow root. Masking does not scrub other DOM
 attributes, stylesheet content, or arbitrary custom-event payloads. Avoid
 placing secrets there, block affected subtrees, and sanitize custom events
 before recording them.

@@ -17,7 +17,8 @@ function hasAtMostCodePoints(value: string, maximum: number): boolean {
 
 export function snapshotSessionAttributes(
   getSessionAttributes: (() => SessionAttributesInput) | undefined,
-  reportError: (error: unknown) => void
+  reportError: (error: unknown) => void,
+  sanitize: (key: string, value: string) => string = (_key, value) => value
 ): SessionAttributes {
   if (getSessionAttributes === undefined) {
     return Object.freeze({})
@@ -83,7 +84,8 @@ export function snapshotSessionAttributes(
     Object.defineProperty(attributes, key, {
       configurable: true,
       enumerable: true,
-      value: attributeValue,
+      // As in spans, a sensitive key does not hide a number or a boolean.
+      value: typeof attributeValue === 'string' ? sanitize(key, attributeValue) : attributeValue,
       writable: true,
     })
     accepted += 1

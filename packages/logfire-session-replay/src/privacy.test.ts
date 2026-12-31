@@ -5,10 +5,10 @@ import {
   isElementIdReference,
   matchesUrlPatterns,
   mayReferenceCssUrl,
+  redactPageReference,
   redactSrcset,
   redactUrl,
   redactUrlsInText,
-  sameDocumentFragment,
   truncateText,
 } from './privacy'
 
@@ -25,8 +25,22 @@ describe('redactUrl', () => {
     expect(redactUrl('/orders?token=secret#details', [/.+/u], baseUrl)).toBe('https://app.example.test/orders')
   })
 
-  it('falls back to string stripping for malformed URLs', () => {
-    expect(redactUrl('https://[invalid]?token=secret#details', [/.+/u], baseUrl)).toBe('https://[invalid]')
+  it('keeps only the scheme of malformed URLs, whose host cannot be told from userinfo or a number', () => {
+    const urls = ['https://[invalid]?token=secret#details', 'https://alice:demo', 'tel://+1 555 0100', 'sms://alice 0100', '//alice:demo']
+    expect(urls.map((url) => redactUrl(url, [/.+/u], baseUrl))).toEqual(['https:', 'https:', 'tel:', 'sms:', '[REDACTED]'])
+  })
+
+  it('redacts a URL that a pattern is unable to check', () => {
+    const unusable = { flags: 'u', source: '(' } as RegExp
+    expect(redactUrl('data:text/plain,a', [unusable], baseUrl)).toBe('data:')
+  })
+
+  it('records only the scheme of a URL that is too long to parse for every link', () => {
+    const long = 'a'.repeat(5_000)
+    expect(redactUrl(`https://app.example.test/${long}`, [/.+/u], baseUrl)).toBe('https:')
+    expect(redactUrl(`/${long}`, [/.+/u], baseUrl)).toBe('[REDACTED]')
+    expect(redactUrl(`https://app.example.test/${long}`, [], baseUrl, (url) => url)).toBe('https:')
+    expect(redactUrl(`data:image/png;base64,${long}`, [/secret/u], baseUrl)).toBe(`data:image/png;base64,${long}`)
   })
 
   it('drops malformed authorities that could contain credentials', () => {
@@ -99,26 +113,36 @@ describe('isElementIdReference', () => {
   })
 })
 
-describe('sameDocumentFragment', () => {
+describe('redactPageReference', () => {
   const pageUrl = 'https://app.example.test/current/page?tab=1#top'
+  const page = 'https://app.example.test/current/page'
+  const reference = (url: string, transformUrl?: (url: string) => string) =>
+    redactPageReference(url, [/.+/u], pageUrl, transformUrl, (id) => id !== 'missing')
 
-  it('returns the element id fragment of a URL that points into the page', () => {
-    expect(sameDocumentFragment('https://app.example.test/current/page?tab=1#section-2', pageUrl)).toBe('#section-2')
-    expect(sameDocumentFragment('#section-2', pageUrl)).toBe('#section-2')
+  it('keeps the element id of a link into the page, whatever its query is', () => {
+    expect(reference(`${page}?tab=1#section-2`)).toBe(`${page}#section-2`)
+    expect(reference(`${page}?tab=2#section-2`)).toBe(`${page}#section-2`)
+    expect(reference('#section-2')).toBe('#section-2')
   })
 
-  it('returns nothing for other documents, route-like fragments, and no fragment', () => {
+  it('compares addresses as transformUrl records them', () => {
+    const transform = (url: string) => url.replace(/\/current\/\w+/u, '/current/:id')
+    expect(reference('https://app.example.test/current/other#section-2', transform)).toBe('https://app.example.test/current/:id#section-2')
+  })
+
+  it('returns nothing for other documents, route-like fragments, unknown elements, and no fragment', () => {
     const values = [
-      'https://app.example.test/current/page#section-2',
       'https://app.example.test/other#section-2',
       'https://other.example.test/current/page?tab=1#section-2',
-      'https://app.example.test/current/page?tab=1#/reset?token=secret',
-      'https://app.example.test/current/page?tab=1#access_token=secret',
-      'https://app.example.test/current/page?tab=1#',
-      'https://app.example.test/current/page?tab=1',
+      `${page}?tab=1#/reset?token=secret`,
+      `${page}?tab=1#access_token=secret`,
+      `${page}?tab=1#missing`,
+      '#missing',
+      `${page}?tab=1`,
+      `${page}?${'a'.repeat(5_000)}#section-2`,
       'https://[invalid]#section',
     ]
-    expect(values.map((value) => sameDocumentFragment(value, pageUrl))).toEqual(values.map(() => undefined))
+    expect(values.map((value) => reference(value))).toEqual(values.map(() => undefined))
   })
 })
 

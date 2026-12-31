@@ -1,3 +1,4 @@
+import { LogfireAttributeScrubber } from '../../logfire-api/src/AttributeScrubber'
 import { isUserActivityEvent } from './activity'
 import { captureConsole, captureNavigation, captureNetwork } from './capture'
 import { startRecording } from './recorder'
@@ -6,6 +7,7 @@ import { claimRecordingLock, RECORDING_LOCK_WAIT_MS, recordingLockManager } from
 import type { RecordingLock } from './recordingLock'
 import { decideSamplingMode } from './sampling'
 import { markSdkInternalError } from './sdkInternalError'
+import { sanitizeSessionAttribute } from './replayText'
 import { SequenceRecords, writableLocalStorage } from './sequenceRecord'
 import { snapshotSessionAttributes } from './sessionAttributes'
 import { safeSessionStorage, SessionManager } from './session'
@@ -13,6 +15,8 @@ import { ReplayTransport } from './transport'
 import type { SequenceRecordBinding } from './transport'
 import { CustomTag, DEFAULTS } from './types'
 import type { ResolvedSessionReplayConfig, SamplingMode, SessionReplayConfig } from './types'
+import { ReplayUploadError } from './uploadError'
+import { markWithdrawal, readWithdrawal } from './withdrawal'
 
 export type {
   ChunkEnvelope,
@@ -90,6 +94,9 @@ const NOOP: SessionReplay = {
 const SAMPLING_MODE_STORAGE_KEY = 'lf_session_replay_mode'
 const CONTROLLER_LEASE_KEY = Symbol.for('@pydantic/logfire-session-replay/controller')
 const SESSION_MONITOR_INTERVAL_MS = 1_000
+const FLUSH_LIMIT_MS = 30_000
+const REPEATED_ERROR_INTERVAL_MS = 60_000
+const MAX_DISTINCT_ERRORS = 10
 
 /** Web Locks and a shared sequence record, which together let one document at a time write a recording. */
 interface Coordination {
@@ -187,6 +194,9 @@ function createDeferredReplay(resolvedConfig: ResolvedSessionReplayConfig, relea
     },
     stop: async (options) => {
       stopped = true
+      if (options?.discard === true && controller === undefined) {
+        markWithdrawal(resolvedConfig.now)
+      }
       if (controller !== undefined) {
         return controller.stop(options)
       }
@@ -215,6 +225,7 @@ function startController(resolvedConfig: ResolvedSessionReplayConfig, releaseLea
       now: resolvedConfig.now,
     })
     let lastSessionId = internalSessions.getSession().id
+    let stopped = false
     const getSessionId = (touch: boolean): string => {
       let externalSessionId: string | undefined
       try {
@@ -227,11 +238,16 @@ function startController(resolvedConfig: ResolvedSessionReplayConfig, releaseLea
         lastSessionId = externalSessionId
         return externalSessionId
       }
+      // A stopped replay must not start a new session in storage.
+      if (stopped) {
+        return lastSessionId
+      }
       const sessionId = touch ? internalSessions.touch().id : internalSessions.getSession().id
       lastSessionId = sessionId
       return sessionId
     }
     const samplingModeStorage = safeSessionStorage()
+    const withdrawalAtStart = readWithdrawal()
     const recordingIdentity = new RecordingIdentity(samplingModeStorage, resolvedConfig.now, resolvedConfig.maxSessionDurationMs, () => {
       const opener = window.opener as Window | null
       return opener?.sessionStorage.getItem(RECORDING_STORAGE_KEY) ?? null
@@ -240,7 +256,6 @@ function startController(resolvedConfig: ResolvedSessionReplayConfig, releaseLea
     let currentSessionId = getSessionId(false)
     let currentRecordingId = recordingIdentity.get(currentSessionId)
     let runtime: ActiveRuntime | undefined
-    let stopped = false
     let suspended = false
     let lifecycleGeneration = 0
     let sequenceIsResumable = true
@@ -248,6 +263,7 @@ function startController(resolvedConfig: ResolvedSessionReplayConfig, releaseLea
     let pageShutdowns = Promise.resolve()
     let stopPromise: Promise<void> | undefined
     let discarding = false
+    let withdrawalMarked = false
     // Runtimes that a session change, a page hide, or a graceful stop is still shutting down, which a
     // discarding stop() withdraws too.
     const shuttingDown = new Set<ActiveRuntime>()
@@ -276,6 +292,9 @@ function startController(resolvedConfig: ResolvedSessionReplayConfig, releaseLea
       }
     }
 
+    // Read through a function: activate() calls the application, which TypeScript cannot see.
+    const isStopped = (): boolean => stopped
+
     const activate = (sessionId: string, initial: boolean, holdUntilActivity = !initial, awaitBinding = false): void => {
       const mode = resolveSamplingMode(resolvedConfig, sessionId, samplingModeStorage)
       if (mode === 'off' || stopped || suspended || runtime !== undefined || sessionId !== currentSessionId) {
@@ -284,7 +303,7 @@ function startController(resolvedConfig: ResolvedSessionReplayConfig, releaseLea
       try {
         runtimeResumed = awaitBinding && recordingIdentity.candidate(sessionId).resumed
         const recordingId = currentRecordingId
-        runtime = createActiveRuntime({
+        const created = createActiveRuntime({
           config: resolvedConfig,
           getSessionId,
           mode,
@@ -303,6 +322,13 @@ function startController(resolvedConfig: ResolvedSessionReplayConfig, releaseLea
             ignorePromise(stop(), resolvedConfig.onError)
           },
         })
+        // Building the runtime calls the application, which can stop the replay or change the
+        // session. Neither found this runtime, so it must not outlive the change.
+        if (isStopped() || currentSessionId !== sessionId || currentRecordingId !== recordingId) {
+          created.withdraw()
+          return
+        }
+        runtime = created
       } catch (error) {
         runtime = undefined
         if (initial) {
@@ -475,6 +501,11 @@ function startController(resolvedConfig: ResolvedSessionReplayConfig, releaseLea
       }
       sessionTimer = setInterval(() => {
         observeSession(getSessionId(false))
+        try {
+          runtime?.transport.discardOtherUser()
+        } catch (error) {
+          safeReportError(resolvedConfig.onError, error)
+        }
       }, SESSION_MONITOR_INTERVAL_MS)
     } catch (error) {
       runtime?.discard()
@@ -506,6 +537,15 @@ function startController(resolvedConfig: ResolvedSessionReplayConfig, releaseLea
     }
     const onPageShow = (event: PageTransitionEvent) => {
       if (!event.persisted || stopped) {
+        return
+      }
+      if (readWithdrawal() !== withdrawalAtStart) {
+        // The mark already names this withdrawal. A new one would also stop a page that the user
+        // allowed to record afterwards.
+        withdrawalMarked = true
+        const stopping = stop({ discard: true })
+        withdrawalMarked = false
+        ignorePromise(stopping, resolvedConfig.onError)
         return
       }
       // A cached document's old transport has a stale sequence and DOM mirror
@@ -559,6 +599,10 @@ function startController(resolvedConfig: ResolvedSessionReplayConfig, releaseLea
     window.addEventListener('pageshow', onPageShow)
 
     const stop = async (options?: StopReplayOptions): Promise<void> => {
+      if (options?.discard === true && !withdrawalMarked) {
+        withdrawalMarked = true
+        markWithdrawal(resolvedConfig.now, true)
+      }
       if (options?.discard === true && !discarding) {
         discarding = true
         for (const oldRuntime of shuttingDown) {
@@ -637,12 +681,15 @@ function startController(resolvedConfig: ResolvedSessionReplayConfig, releaseLea
         return recordingIdentity.isCurrent(runtime.recordingId, getSessionId(false)) ? runtime.recordingId : ''
       },
       flush: async () => {
-        try {
-          await transition
-          await runtime?.transport.flush()
-        } catch (error) {
-          safeReportError(resolvedConfig.onError, error)
-        }
+        // The transition can wait for another document or for the uploads of an earlier session.
+        await settleWithin(FLUSH_LIMIT_MS, async () => {
+          try {
+            await transition
+            await runtime?.transport.flush()
+          } catch (error) {
+            safeReportError(resolvedConfig.onError, error)
+          }
+        })
       },
       start: async () => Promise.resolve(),
       stop,
@@ -651,6 +698,15 @@ function startController(resolvedConfig: ResolvedSessionReplayConfig, releaseLea
     releaseLease()
     throw error
   }
+}
+
+async function settleWithin(milliseconds: number, run: () => Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const limit = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, milliseconds)
+  })
+  await Promise.race([run(), limit])
+  clearTimeout(timer)
 }
 
 function createActiveRuntime(options: {
@@ -679,9 +735,14 @@ function createActiveRuntime(options: {
     awaitBinding,
     onPermanentRejection,
   } = options
-  const sessionAttributes = snapshotSessionAttributes(config.getSessionAttributes, (error) => {
-    safeReportError(config.onError, error)
-  })
+  const scrubber = config.scrubber ?? new LogfireAttributeScrubber()
+  const sessionAttributes = snapshotSessionAttributes(
+    config.getSessionAttributes,
+    (error) => {
+      safeReportError(config.onError, error)
+    },
+    (key, value) => sanitizeSessionAttribute(key, value, { patterns: config.redactUrlPatterns, scrubber })
+  )
   let recorder: ReturnType<typeof startRecording>
   const transport = new ReplayTransport(config, recordingId, mode, undefined, undefined, sessionAttributes, {
     holdUntilActivity,
@@ -740,7 +801,7 @@ function createActiveRuntime(options: {
       blockSelector: config.blockSelector,
       // A periodic replacement anchor must not reset a longer minimum-duration gate.
       checkoutEveryNms: mode === 'buffer' ? 120_000 : Math.max(300_000, config.minSessionDurationMs),
-      scrubber: config.scrubber,
+      scrubber,
       redactUrlPatterns: config.redactUrlPatterns,
       transformUrl: config.transformUrl,
       onError: (error) => {
@@ -768,6 +829,8 @@ function createActiveRuntime(options: {
       transport.releaseHeld(() => {
         recorder.takeFullSnapshot()
       })
+      // The error uploads the buffer, which has to belong to the current user.
+      transport.discardOtherUser(true)
       addCustomEvent(CustomTag.Error, payload)
       if (!isRuntimeActive()) {
         return
@@ -910,6 +973,8 @@ function resolveConfig(config: SessionReplayConfig): ResolvedSessionReplayConfig
     throw markSdkInternalError(new Error('logfire session replay: no `fetch` available; pass `fetchImpl`'))
   }
 
+  const now = config.now ?? Date.now
+  const onError = limitRepeatedErrors(config.onError, now)
   const maskAllText = config.maskAllText ?? DEFAULTS.maskAllText
   return {
     replayUrl: config.replayUrl,
@@ -940,10 +1005,10 @@ function resolveConfig(config: SessionReplayConfig): ResolvedSessionReplayConfig
     ignoreUrlPatterns: config.ignoreUrlPatterns ?? [],
     scrubber: config.scrubber,
     redactUrlPatterns: config.redactUrlPatterns ?? [...DEFAULTS.redactUrlPatterns],
-    transformUrl: reportUrlTransformErrors(config.transformUrl, config.onError),
-    onError: config.onError,
+    transformUrl: reportUrlTransformErrors(config.transformUrl, onError),
+    onError,
     fetchImpl,
-    now: config.now ?? Date.now,
+    now,
     random: config.random ?? Math.random,
   }
 }
@@ -1068,6 +1133,47 @@ function reportUrlTransformErrors(
         safeReportError(onError, error)
       }
       throw error
+    }
+  }
+}
+
+/**
+ * Replay also records what an application does in `onError`, such as a request or a console message,
+ * so errors from recording that are not reported. Upload errors describe one chunk each and are
+ * already paced by the upload retries.
+ */
+function limitRepeatedErrors(
+  onError: ((error: unknown) => unknown) | undefined,
+  now: () => number
+): ((error: unknown) => unknown) | undefined {
+  if (onError === undefined) {
+    return undefined
+  }
+  const reportedAt = new Map<string, number>()
+  let reporting = false
+  return (error) => {
+    if (reporting) {
+      return undefined
+    }
+    if (!(error instanceof ReplayUploadError)) {
+      const time = now()
+      for (const [message, reported] of reportedAt) {
+        if (time - reported >= REPEATED_ERROR_INTERVAL_MS) {
+          reportedAt.delete(message)
+        }
+      }
+      const message = errorMessage(error)
+      if (reportedAt.has(message) || reportedAt.size >= MAX_DISTINCT_ERRORS) {
+        return undefined
+      }
+      reportedAt.set(message, time)
+    }
+    reporting = true
+    try {
+      // An async callback returns a promise, whose rejection the caller handles.
+      return onError(error)
+    } finally {
+      reporting = false
     }
   }
 }

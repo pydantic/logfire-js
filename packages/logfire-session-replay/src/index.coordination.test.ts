@@ -14,6 +14,7 @@ import { claimRecordingLock, RECORDING_LOCK_WAIT_MS } from './recordingLock'
 import { SEQ_STORAGE_KEY } from './transport'
 import { CustomTag, EventType, IncrementalSource, MouseInteractions } from './types'
 import type { ChunkEnvelope, RrwebEvent, SessionReplayConfig } from './types'
+import { markWithdrawal, readWithdrawal } from './withdrawal'
 
 let captured: recorderMod.RecorderOptions
 let handle: { stop: Mock<() => void>; addCustomEvent: Mock<(tag: string, payload: unknown) => void>; takeFullSnapshot: Mock<() => void> }
@@ -96,6 +97,101 @@ describe('coordinated replay recording', () => {
       outgoing.lock.release()
       await replay.stop()
     }
+  })
+
+  it('does not resume a cached page after a later page in the tab withdrew the recording', async () => {
+    const { calls, fetchImpl } = recordingFetch()
+    const cached = start(config(fetchImpl))
+    await cached.flush()
+    captured.emit(fullSnapshot)
+    await cached.flush()
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+    await drainMicrotasks()
+    const uploads = calls.length
+
+    // A later page has its own module state, so it does not share the controller lease.
+    markWithdrawal(() => 1_000)
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+    await drainMicrotasks()
+
+    expect(cached.recording).toBe(false)
+    expect(recorderMod.startRecording).toHaveBeenCalledTimes(1)
+    expect(calls).toHaveLength(uploads)
+  })
+
+  it('writes no second withdrawal mark when a cached page stops for the first', async () => {
+    const { fetchImpl } = recordingFetch()
+    const cached = start(config(fetchImpl))
+    await cached.flush()
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+    await drainMicrotasks()
+    sessionStorage.setItem('lf_session_replay_withdrawn', 'first')
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+    await drainMicrotasks()
+    expect(cached.recording).toBe(false)
+    expect(readWithdrawal()).toBe('first')
+    // The application can still withdraw from this page.
+    await cached.stop({ discard: true })
+    expect(readWithdrawal()).not.toBe('first')
+  })
+
+  it('resolves flush() after 30 seconds while the recording lock is not granted', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(locks, 'request').mockImplementation(
+      async (_name, options) =>
+        new Promise((_resolve, reject) => {
+          options.signal?.addEventListener('abort', () => {
+            reject(new DOMException('aborted', 'AbortError'))
+          })
+        })
+    )
+    const { fetchImpl } = recordingFetch()
+    const replay = start(config(fetchImpl))
+    const settled = vi.fn()
+    const flushed = replay.flush().then(settled)
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(settled).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(settled).toHaveBeenCalledTimes(1)
+    await flushed
+    await replay.stop({ discard: true })
+  })
+
+  it('stops a cached page for a withdrawal mark that the browser package wrote', async () => {
+    const { calls, fetchImpl } = recordingFetch()
+    const cached = start(config(fetchImpl))
+    await cached.flush()
+    captured.emit(fullSnapshot)
+    await cached.flush()
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+    await drainMicrotasks()
+    const uploads = calls.length
+
+    // The names and the free-form value are shared with the browser package.
+    expect(sessionStorage.getItem('lf_session_replay_recording')).not.toBe(null)
+    sessionStorage.setItem('lf_session_replay_withdrawn', 'any new value')
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+    await drainMicrotasks()
+
+    expect(cached.recording).toBe(false)
+    expect(recorderMod.startRecording).toHaveBeenCalledTimes(1)
+    expect(calls).toHaveLength(uploads)
+  })
+
+  it('leaves the withdrawal mark only in a tab that recorded', async () => {
+    const { fetchImpl } = recordingFetch()
+    markWithdrawal(() => 1_000)
+    expect(readWithdrawal()).toBe(null)
+    const replay = start(config(fetchImpl))
+    await replay.flush()
+    await replay.stop()
+    expect(readWithdrawal()).toBe(null)
+    const withdrawn = start(config(fetchImpl))
+    await withdrawn.flush()
+    // An application can clear its storage before it stops replay.
+    sessionStorage.clear()
+    await withdrawn.stop({ discard: true })
+    expect(readWithdrawal()).not.toBe(null)
   })
 
   it('waits for the outgoing writer before restoring a cached recording identity', async () => {

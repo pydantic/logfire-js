@@ -1,15 +1,55 @@
 import { replaceUrlsInText } from '../../../shared/browserUrlText'
 
 export function matchesUrlPatterns(url: string, patterns: readonly RegExp[]): boolean {
-  return patterns.some((pattern) => new RegExp(pattern.source, pattern.flags).test(url))
+  return patterns.some((pattern) => {
+    try {
+      return new RegExp(pattern.source, pattern.flags).test(url)
+    } catch {
+      // An engine can give up on a pattern. A URL that was not checked is redacted.
+      return true
+    }
+  })
 }
 
 /** Rewrites a URL after query and fragment removal, for example to replace tokens in its path. */
 export type UrlTransform = (url: string) => string
 
+// Keeps the work for one URL small. Servers do not accept addresses near this length.
+const MAX_URL_LENGTH = 4_096
+const SCHEME_PATTERN = /^[a-z][\d+.a-z-]*:/iu
+
 export function redactUrl(url: string, patterns: readonly RegExp[], baseUrl: string, transformUrl?: UrlTransform): string {
-  const redacted = matchesUrlPatterns(url, patterns) ? stripQueryAndFragment(url, baseUrl) : url
+  if (patterns.length === 0 && transformUrl === undefined) {
+    return url
+  }
+  // Embedded content is not an address, so only the patterns decide about it.
+  const isTooLong = url.length > MAX_URL_LENGTH && !/^\s*data:/iu.test(url)
+  const redacted = isTooLong ? withoutAddress(url) : matchesUrlPatterns(url, patterns) ? stripQueryAndFragment(url, baseUrl) : url
   return transformUrl === undefined ? redacted : applyUrlTransform(redacted, transformUrl)
+}
+
+/** Keeps the scheme of a URL whose other parts cannot be told apart. */
+function withoutAddress(url: string): string {
+  // The URL parser removes C0 controls and spaces around a URL, and tabs and newlines anywhere.
+  const start = url.slice(0, 64).replace(/^[\0- ]+|[\t\n\r]/gu, '')
+  return SCHEME_PATTERN.exec(start)?.[0].toLowerCase() ?? '[REDACTED]'
+}
+
+let parsedPage: { page: URL; url: string } | undefined
+
+/** Parses the page URL once for all URLs that are compared with it or resolved against it. */
+function parsePageUrl(url: string): URL {
+  if (parsedPage?.url !== url) {
+    const fragmentStart = url.indexOf('#')
+    parsedPage = { page: new URL(fragmentStart === -1 ? url : url.slice(0, fragmentStart)), url }
+  }
+  return parsedPage.page
+}
+
+/** The page address that relative URLs resolve against, without its query and fragment. */
+function pageBase(pageUrl: string): string {
+  const { origin, pathname } = parsePageUrl(pageUrl)
+  return `${origin}${pathname.length > MAX_URL_LENGTH ? '/' : pathname}`
 }
 
 // Hash-routed apps put paths and queries in the fragment, such as `#/reset?token=...`, so only a
@@ -26,17 +66,43 @@ export function isElementIdReference(value: string): boolean {
 }
 
 /**
- * The element id fragment of `url` when it points into the page at `pageUrl`. rrweb keeps `#icon`
- * as written only on SVG `<use>`; it resolves an anchor's `#section` against the page first.
+ * The recorded form of a link to an element of the page at `pageUrl`, with the element's id. A link
+ * counts as one to the page when both have the same address after redaction. The recording has no
+ * more detail than that.
  */
-export function sameDocumentFragment(url: string, pageUrl: string): string | undefined {
+export function redactPageReference(
+  url: string,
+  patterns: readonly RegExp[],
+  pageUrl: string,
+  transformUrl: UrlTransform | undefined,
+  recordsElementId: (elementId: string) => boolean
+): string | undefined {
+  const fragmentStart = url.indexOf('#')
+  const fragment = url.slice(fragmentStart)
+  if (fragmentStart === -1 || url.length > MAX_URL_LENGTH || !isElementIdReference(fragment)) {
+    return undefined
+  }
+  if (url === '#') {
+    return redactUrl(url, [], pageUrl, transformUrl)
+  }
+  if (fragment === '#' || !recordsElementId(fragment.slice(1))) {
+    return undefined
+  }
+  if (fragmentStart === 0) {
+    return redactUrl(url, [], pageUrl, transformUrl)
+  }
   try {
-    const target = new URL(url, pageUrl)
-    const page = new URL(pageUrl)
-    const fragment = target.hash
-    target.hash = ''
-    page.hash = ''
-    return fragment !== '' && target.href === page.href && isElementIdReference(fragment) ? fragment : undefined
+    const page = parsePageUrl(pageUrl)
+    const target = new URL(url.slice(0, fragmentStart), page).href
+    const address = redactUrl(target, patterns, pageUrl)
+    const pageAddress = redactUrl(page.href, patterns, pageUrl)
+    if (
+      address !== pageAddress &&
+      (transformUrl === undefined || applyUrlTransform(address, transformUrl) !== applyUrlTransform(pageAddress, transformUrl))
+    ) {
+      return undefined
+    }
+    return redactUrl(`${address}${fragment}`, [], pageUrl, transformUrl)
   } catch {
     return undefined
   }
@@ -51,15 +117,54 @@ export function cssElementReference(url: string, pageUrl: string): string | unde
   if (isElementIdReference(url)) {
     return url
   }
+  if (url.length > MAX_URL_LENGTH || !url.includes('#')) {
+    return undefined
+  }
   try {
-    const target = new URL(url, pageUrl)
-    const page = new URL(pageUrl)
+    const page = parsePageUrl(pageUrl)
+    const target = new URL(url, page)
     const pageDirectory = page.pathname.slice(0, page.pathname.lastIndexOf('/') + 1)
     const samePage = target.origin === page.origin && (target.pathname === page.pathname || target.pathname === pageDirectory)
     return samePage && target.hash !== '' && isElementIdReference(target.hash) ? target.hash : undefined
   } catch {
     return undefined
   }
+}
+
+/**
+ * Removes from a stylesheet URL what can come from the page address. rrweb resolves a relative URL
+ * against everything before the last `/` of that address, which keeps userinfo, and keeps the query
+ * when it holds a `/`. A query of the URL's own, such as `?v=4` or a font family, stays, because the
+ * stylesheet or font can depend on it.
+ */
+export function cleanStylesheetUrl(
+  url: string,
+  patterns: readonly RegExp[],
+  pageUrl: string,
+  transformUrl: UrlTransform | undefined
+): string {
+  let cleaned = url
+  if (url.length > MAX_URL_LENGTH) {
+    cleaned = withoutAddress(url)
+  } else if (/^\s*(?:[a-z][\d+.a-z-]*:)?[/\\]{2}/iu.test(url) && matchesUrlPatterns(url, patterns)) {
+    try {
+      const page = parsePageUrl(pageUrl)
+      const parsed = new URL(url, page)
+      const inheritsQuery = parsed.search.includes('/') || (parsed.origin === page.origin && page.search.startsWith(parsed.search))
+      const hasQuery = parsed.search !== '' && inheritsQuery
+      const hasFragment = parsed.hash !== '' && !isElementIdReference(parsed.hash)
+      if (hasQuery || hasFragment || parsed.username !== '' || parsed.password !== '') {
+        parsed.username = ''
+        parsed.password = ''
+        parsed.search = hasQuery ? '' : parsed.search
+        parsed.hash = hasFragment ? '' : parsed.hash
+        cleaned = parsed.href
+      }
+    } catch {
+      cleaned = withoutAddress(url)
+    }
+  }
+  return transformUrl === undefined ? cleaned : applyUrlTransform(cleaned, transformUrl)
 }
 
 // A failing transform keeps the built-in result, so a bug in it never restores a stripped query.
@@ -74,7 +179,8 @@ function applyUrlTransform(url: string, transformUrl: UrlTransform): string {
 
 function stripQueryAndFragment(url: string, baseUrl: string): string {
   try {
-    const parsed = new URL(url, baseUrl)
+    // A URL with a scheme and a host does not depend on the page, so the page is not read for it.
+    const parsed = /^[a-z][\d+.a-z-]*:\/\//iu.test(url) ? new URL(url) : new URL(url, pageBase(baseUrl))
     // Opaque URLs such as `mailto:` and `data:` hold their content in the path, and a `blob:` path
     // repeats its origin, so only the scheme is kept.
     if (parsed.origin === 'null' || parsed.protocol === 'blob:') {
@@ -82,6 +188,10 @@ function stripQueryAndFragment(url: string, baseUrl: string): string {
     }
     return `${parsed.origin}${parsed.pathname}`
   } catch {
+    // What follows a scheme or `//` can be userinfo or a phone number rather than a host.
+    if (!url.includes('@') && (withoutAddress(url) !== '[REDACTED]' || /^\s*[/\\]{2}/u.test(url))) {
+      return withoutAddress(url)
+    }
     const [withoutQuery = url] = url.split('?')
     const [withoutHash = withoutQuery] = withoutQuery.split('#')
     // Splitting nested URLs can leave an incomplete authority. Without a parsed host

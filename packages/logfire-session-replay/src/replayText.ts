@@ -157,6 +157,20 @@ export function sanitizeCustomEvent(event: RrwebEvent, data: Record<string, unkn
   return { ...event, data: { ...data, payload: sanitized } }
 }
 
+/** Applies scrubbing and URL redaction to a session attribute, and hides one that cannot be checked. */
+export function sanitizeSessionAttribute(key: string, value: string, { patterns, scrubber }: TextOptions): string {
+  try {
+    const path = [key]
+    if (scrubber.scrubText(path, key) !== key) {
+      return SCRUBBED
+    }
+    const scrubbed: unknown = scrubber.scrubText(path, value)
+    return typeof scrubbed === 'string' ? redactUrlsInText(scrubbed, patterns, window.location.origin) : SCRUBBED
+  } catch {
+    return SCRUBBED
+  }
+}
+
 // The recorder has already serialized and bounded each argument. Browser %c
 // consumes a style argument without adding visible text.
 function formatConsoleText(args: string[]): { text: string; consumed: number } {
