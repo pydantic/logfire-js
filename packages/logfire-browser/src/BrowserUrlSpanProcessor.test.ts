@@ -71,6 +71,8 @@ describe('BrowserUrlSpanProcessor', () => {
     const attributes = {
       request: JSON.stringify({ request, 'url.query': 'code=K7Q2' }),
       cut: '{"url.full":"https://a.example/?code=K7',
+      cutInEscape: '{"url.full":"https://a.example/\\u00',
+      escaped: '{"url.full":"https://a.example/p\\u003fcode=K7',
       other: '{ "id": 1 }',
     }
     const span = { attributes, events: [], links: [] } as unknown as ReadableSpan
@@ -79,6 +81,8 @@ describe('BrowserUrlSpanProcessor', () => {
       request: { headers: [{ 'http.referrer': 'https://a.example/' }], link: 'https://a.example/?q=1', 'url.full': '/a' },
     })
     expect(attributes.cut).toBe('{"url.full":"https://a.example/')
+    expect(attributes.cutInEscape).toBe('{"url.full":"[REDACTED]')
+    expect(attributes.escaped).toBe('{"url.full":"https://a.example/p')
     expect(attributes.other).toBe('{ "id": 1 }')
   })
 
@@ -105,6 +109,8 @@ describe('BrowserUrlSpanProcessor', () => {
       `go ${JSON.stringify('myapp:a\\b?code=K7Q2')}`,
       'go "[REDACTED]"',
     ],
+    ['a field that names itself', 'go {url.full=}', { 'url.full': '/a?x=1' }, 'go url.full=/a?x=1', 'go url.full=/a'],
+    ['another field with a longer name', 'go {url.fuller}', { 'url.full': '/a?x=1', 'url.fuller': '/a?x=1' }, 'go /a?x=1', 'go /a?x=1'],
     ['an empty quoted value', 'go {url.full} now', { 'url.full': '""' }, 'go  now', 'go  now'],
     ['a one-letter query', 'Q {url.query} items in queue', { 'url.query': 'e' }, 'Q e items in queue', 'Q [REDACTED] items in queue'],
     ['a short query', 'Q {url.query}, max=10 x=1', { 'url.query': 'x=1' }, 'Q x=1, max=10 x=1', 'Q [REDACTED], max=10 [REDACTED]'],

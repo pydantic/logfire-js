@@ -373,3 +373,15 @@ it('still strips URLs when scrubbing is off', async () => {
     'exception.stacktrace': `Error: ${SANITIZED_MESSAGE}\n    at save (https://app.example/app.js:10:5)`,
   })
 })
+
+it('scrubs incomplete JSON as it was recorded before the URL policy changed it', async () => {
+  start()
+  const span = trace.getTracer('instrumentation').startSpan('request')
+  span.setAttribute('sensitive', '{"http.url":"https://example.test/?password=x","body":"correct horse"')
+  span.setAttribute('plain', '{"http.url":"https://example.test/?page=2","body":"correct horse"')
+  span.end()
+
+  const [request] = await finish()
+  expect(request?.attributes['sensitive']).toBe("[Scrubbed due to 'password']")
+  expect(request?.attributes['plain']).toBe('{"http.url":"https://example.test/","body":"correct horse"')
+})
