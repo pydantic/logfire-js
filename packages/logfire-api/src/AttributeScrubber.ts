@@ -157,6 +157,8 @@ const MARKER_PATTERN = /^\[Scrubbed due to '([^']*)'\]$/u
 const FIELD_NAME_PATTERN = /^[\w.$[\]-]{1,100}$/u
 const URL_PATTERN = /^[a-z][\w+.-]*:\/\/\S*$/iu
 const COMMAND_LINE_FLAG_PATTERN = /^--?[\w.-]+$/u
+// A label with a digit can be a generated value, such as a token.
+const PLAIN_LABEL_PATTERN = /^[a-z.$_[\]-]{1,100}$/iu
 const HEADER_PAIR_KEYS = new Set(['rawHeaders', 'rawTrailers'])
 // Validation errors, header lists, and key-value lists keep a name and its value in separate members.
 const NAMING_MEMBERS = ['field', 'header', 'instancePath', 'key', 'label', 'loc', 'name', 'param', 'path', 'property']
@@ -488,7 +490,7 @@ export class LogfireAttributeScrubber implements BaseScrubber {
     let flag: Match | null = null
     for (const [index, item] of items.entries()) {
       const itemPath = [...path, keys?.[index] ?? index]
-      const pair = this.scrubNamedPair(itemPath, item, state)
+      const pair = this.scrubNamedPair(itemPath, item, state, depth + 1)
       if (pair !== undefined) {
         result.push(pair)
         continue
@@ -503,18 +505,30 @@ export class LogfireAttributeScrubber implements BaseScrubber {
       }
       flag = typeof item === 'string' && COMMAND_LINE_FLAG_PATTERN.test(item) ? this.findName(item) : null
       // The flag itself is only a name. Its value is the next item.
-      result.push(flag === null || index === items.length - 1 ? this.scrub(itemPath, item, state, depth + 1) : item)
+      result.push(
+        flag === null || index === items.length - 1
+          ? this.scrub(itemPath, item, state, depth + 1)
+          : this.scrubLabel(itemPath, String(item), state, depth + 1)
+      )
     }
     return result
   }
 
   /** An entry of a list such as `[...headers]`: a name and its value. */
-  private scrubNamedPair(path: JsonPath, item: unknown, state: ScrubState): unknown[] | undefined {
+  private scrubNamedPair(path: JsonPath, item: unknown, state: ScrubState, depth: number): unknown[] | undefined {
     if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== 'string' || !isTextOrObject(item[1])) {
       return undefined
     }
     const match = FIELD_NAME_PATTERN.test(item[0]) ? this.findName(item[0]) : null
-    return match === null ? undefined : [item[0], this.redact([...path, 1], item[1], match, state)]
+    return match === null
+      ? undefined
+      : [this.scrubLabel([...path, 0], item[0], state, depth + 1), this.redact([...path, 1], item[1], match, state)]
+  }
+
+  /** A sensitive name in a list stays readable, unless it can be a value itself. */
+  private scrubLabel(path: JsonPath, label: string, state: ScrubState, depth: number): unknown {
+    const isName = PLAIN_LABEL_PATTERN.test(label) && this.findMatch(label)?.label !== CUSTOM_PATTERN_LABEL
+    return isName ? label : this.scrubString(path, label, state, depth)
   }
 
   /** The match in the member that names the value of the member `key`, as in `{ loc: ['body', 'password'], input }`. */
@@ -531,8 +545,8 @@ export class LogfireAttributeScrubber implements BaseScrubber {
       if (match !== null) {
         return this.redact([...path, index], item, match, state)
       }
-      return index % 2 === 0 && typeof item === 'string' && this.findName(item) !== null
-        ? item
+      return index % 2 === 0 && typeof item === 'string'
+        ? this.scrubLabel([...path, index], item, state, depth + 1)
         : this.scrub([...path, index], item, state, depth + 1)
     })
   }

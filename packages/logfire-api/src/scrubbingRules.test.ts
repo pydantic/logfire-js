@@ -67,6 +67,27 @@ describe('a name and its value in separate members', () => {
     expect(result).toEqual(JSON.parse(JSON.stringify(value).replace('"get_password_policy"', `"${PASSWORD}"`)))
   })
 
+  test.each(['pylf_v1_abc123', 'user_1_password', 'cust_a'])('scrubs the label %j itself, and still redacts its value', (label) => {
+    const scrubber = new LogfireAttributeScrubber(['cust_\\w+'])
+    const [result] = scrubber.scrubValue([], {
+      flags: [`--${label}`, 'abc', 'x'],
+      pairs: [[label, 'abc']],
+      rawHeaders: [label, 'abc'],
+    })
+    expect(JSON.stringify(result)).not.toContain(label)
+    // A match of a custom pattern is a value, so it does not name the next one.
+    expect(JSON.stringify(result).includes('abc')).toBe(label === 'cust_a')
+  })
+
+  test.each(['password', 'x-api-key', 'Authorization', 'user.secret'])('keeps the label %j', (label) => {
+    const result = scrub({ flags: [`--${label}`, 'abc', 'x'], pairs: [[label, 'abc']], rawHeaders: [label, 'abc'] }) as Record<
+      string,
+      unknown[]
+    >
+    expect([result['flags']?.[0], (result['pairs']?.[0] as unknown[])[0], result['rawHeaders']?.[0]]).toEqual([`--${label}`, label, label])
+    expect(JSON.stringify(result)).not.toContain('abc')
+  })
+
   test('a callback decides about the value', () => {
     const callback = vi.fn<ScrubCallback>(({ value }) => value)
     const value = { name: 'password', value: 'abc' }

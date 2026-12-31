@@ -104,7 +104,9 @@ export function nameArguments(
     return named
   }
   for (const [index, { isRest, name }] of (extractParameters(fn) ?? []).slice(0, args.length).entries()) {
-    named[name ?? `arg${index.toString()}`] = isRest ? args.slice(index) : args[index]
+    if (name !== undefined) {
+      named[name] = isRest ? args.slice(index) : args[index]
+    }
   }
   return named
 }

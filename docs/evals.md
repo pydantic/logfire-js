@@ -515,7 +515,9 @@ positional input values.
 
 With `extractArgs: true` or a list of names, the span of the call records the named
 arguments. Arguments that nothing names are not recorded on the span, but
-evaluators still receive them in `context.inputs`, for example as `arg1`.
+evaluators still receive them in `context.inputs`, for example as `arg1`. A
+destructured parameter such as `({ id }) => ...` has no name. List a name for it
+to record it.
 
 Call `await waitForEvaluations()` before `logfire.shutdown()`, and before another
 `logfire.configure()` call. Evaluators that finish later still reach your sinks,

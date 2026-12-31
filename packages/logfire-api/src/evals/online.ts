@@ -600,11 +600,15 @@ function buildEvaluatorInputs(
     return args.length === 1 ? args[0] : [...args]
   }
   const inputs = nameArguments(fn, args, extractArgs)
-  const last = parameters.at(-1)
-  if (typeof last !== 'object' || !last.isRest) {
-    // The span leaves out arguments that nothing names. Evaluators run in the application and need all of them.
-    for (let i = parameters.length; i < args.length; i++) {
-      inputs[`arg${i.toString()}`] = args[i]
+  // The span leaves out arguments that nothing names. Evaluators run in the application and need all of them.
+  for (const [index, value] of args.entries()) {
+    const parameter = parameters[index]
+    const { isRest, name } = typeof parameter === 'object' ? parameter : { isRest: false, name: parameter }
+    if (name === undefined) {
+      inputs[`arg${index.toString()}`] = isRest ? args.slice(index) : value
+    }
+    if (isRest) {
+      break
     }
   }
   return inputs

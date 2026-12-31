@@ -92,7 +92,7 @@ Supported options include:
 - `message`: span message template. Defaults to `Calling ${fn.name || 'function'}`.
 - `spanName`: stable OpenTelemetry span name when it should differ from the message template.
 - `attributes`: static attributes added to every call span.
-- `extractArgs`: `false` by default. Pass an explicit name array for stable positional argument attributes, or `true` for best-effort parameter-name extraction. Arguments beyond the listed or declared parameters are not recorded, and the arguments after a parameter whose default value cannot be read, such as a regular expression, are left out.
+- `extractArgs`: `false` by default. Pass an explicit name array for stable positional argument attributes, or `true` for best-effort parameter-name extraction. Arguments beyond the listed or declared parameters and destructured parameters such as `({ id }) => ...` are not recorded, and the arguments after a parameter whose default value cannot be read, such as a regular expression, are left out.
 - `recordReturn`: records successful sync or async return values as span attributes on a best-effort basis.
 - `tags`, `level`, and `parentSpan`: forwarded to the underlying span.
 

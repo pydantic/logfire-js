@@ -400,6 +400,15 @@ describe('arguments of an online function', () => {
     expect(inputs).toEqual({ arg2: 'b', pattern: 'p', text: 'a' })
   })
 
+  it('gives evaluators a destructured argument that the span leaves out', async () => {
+    const fn = async ([first]: string[], user: string, ...[tail]: string[]) => Promise.resolve([first, user, tail])
+    const { attributes, inputs } = await inputsOf(fn, [['a'], 'ada', 'b', 'c'], true)
+
+    expect(attributes).toMatchObject({ user: 'ada' })
+    expect(Object.keys(attributes).filter((key) => key.startsWith('arg'))).toEqual([])
+    expect(inputs).toEqual({ arg0: ['a'], arg2: ['b', 'c'], user: 'ada' })
+  })
+
   it('collects a rest parameter under its name', async () => {
     const fn = async (first: string, ...others: string[]) => Promise.resolve(first + others.join(''))
 
