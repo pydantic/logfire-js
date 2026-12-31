@@ -210,6 +210,7 @@ class CssUrlScanner {
   private holdsPath = false
   private holdsSlash = false
   private holdsClassOrLayer = false
+  private holdsSlashInNames = false
 
   private readonly css: string
   private readonly rules: CssUrlRules
@@ -301,6 +302,7 @@ class CssUrlScanner {
       }
     } else if (char === '/') {
       this.holdsSlash = true
+      this.holdsSlashInNames ||= this.namesClassOrLayer()
     }
     this.tokens++
   }
@@ -339,11 +341,12 @@ class CssUrlScanner {
     this.holdsPath = false
     this.holdsSlash = false
     this.holdsClassOrLayer = false
+    this.holdsSlashInNames = false
   }
 
   // No class or layer name holds a slash, so with one the text is a path.
   private hasPath(): boolean {
-    return this.holdsPath || (this.holdsClassOrLayer && this.holdsSlash)
+    return this.holdsPath || (this.holdsClassOrLayer && this.holdsSlashInNames)
   }
 
   private endStatement(end: number): void {
