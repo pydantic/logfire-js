@@ -178,3 +178,60 @@ it('starts the work of an object with a `then` method once for each lookup', asy
 
   expect(starts).toBe(1)
 })
+
+it.each(['headers', 'token'] as const)('stops when trace headers and replay %s make requests that cause each other', async (option) => {
+  let requests = 0
+  const recorded: string[] = []
+  let upload: (() => Promise<unknown>) | undefined
+  // The request makes a span, and replay records it.
+  const requestToken = async () => {
+    await Promise.resolve()
+    requests += 1
+    info('token request')
+    recorded.push('token request')
+    return 'token'
+  }
+  const requestHeaders = async () => ({ Authorization: await requestToken() })
+  cleanup = configure({
+    autoInstrumentations: false,
+    captureGlobalErrors: false,
+    rum: { session: true },
+    sessionReplay: {
+      load: async () =>
+        Promise.resolve({
+          startSessionReplay: (config) => {
+            upload = async () => (option === 'token' ? (config.token as () => Promise<string>)() : config.headers?.())
+            return {
+              flush: async () => Promise.resolve(),
+              getSessionId: () => 'replay',
+              mode: 'full',
+              recording: true,
+              stop: async () => Promise.resolve(),
+            }
+          },
+        }),
+      replayUrl: 'https://proxy.example/replay',
+      ...(option === 'token' ? { token: requestToken } : { headers: requestHeaders }),
+    },
+    traceExporterConfig: { headers: requestHeaders },
+    traceUrl: 'https://proxy.example/traces',
+  })
+  await vi.waitFor(() => {
+    expect(upload).toBeDefined()
+  })
+
+  info('action')
+  for (let flushes = 0; flushes < 12; flushes += 1) {
+    /* eslint-disable no-await-in-loop -- each step handles what the one before caused. */
+    await forceFlush()
+    if (recorded.length > 0) {
+      await upload?.()
+      // Replay does not upload for a request of its own callback.
+      recorded.length = 0
+    }
+    /* eslint-enable no-await-in-loop */
+  }
+
+  // Two header lookups, and the upload that each of them causes.
+  expect(requests).toBe(4)
+})

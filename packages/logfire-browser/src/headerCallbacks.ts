@@ -14,7 +14,7 @@ export function isHeaderCallbackRunning(): boolean {
 
 /**
  * Calls a header callback of the application without tracing, because a request that it makes, such
- * as a token refresh, is part of the export. The active context does not survive an `await`, so this
+ * as a token refresh, is part of the export or of a replay upload. The active context does not survive an `await`, so this
  * covers the synchronous part of the callback only. `TraceHeaderLookups` bounds what the rest causes.
  */
 export function callHeaderCallback<T>(callback: () => T): T {

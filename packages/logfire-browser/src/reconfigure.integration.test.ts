@@ -323,6 +323,8 @@ it.each([
     '/a failed: Error: React error #418?',
   ],
   ['{request.url} to {target}', { request: { url: '/a' }, target: new URL('https://x.example/?a=1') }, '/a to https://x.example/?a=1'],
+  ['{request.url}: {error}', { error: new Error('React error #418'), request: { url: '/a' } }, '/a: Error: React error #418'],
+  ['{error} ("{request.url}")', { error: new Error('React error #418'), request: { url: '/a' } }, 'Error: React error #418 ("/a")'],
   ['{user}{host} {request.url} {time:.1f}', { host: '@x.example', request: { url: '/a' }, time: 1.234, user: 'a' }, 'a@x.example /a 1.2'],
   ['{page.url.time:.1f}', { page: { url: { time: 1.234 } } }, '1.2'],
   ['{page.url.title}', { page: { url: { title: '#1 product' } } }, '#1 product'],
@@ -399,6 +401,21 @@ it('judges the nested URL of the application when the SDK adds an attribute with
   const template = '{logfire.page.url.full}'
   cleanup = configureFrontend(frontend('pylf_v1_us_north', { rum: { session: true } }))
   info(template, { logfire: { page: { url: { full: 'https://shop.example/cb?page=K7Q2' } } } })
+  await cleanup()
+
+  expect(exporters.sent.map(({ attributes }) => attributes['logfire.msg'])).toEqual([template])
+})
+
+it('does not take the print of another object for the print of a URL object', async () => {
+  const template = '{state} {request.url} {data} {error}'
+  class Address {
+    readonly path = '/cb'
+    toString() {
+      return `${this.path}?page=K7Q2`
+    }
+  }
+  cleanup = configureFrontend(frontend('pylf_v1_us_north'))
+  info(template, { data: {}, error: new Error('offline'), request: { url: new Address() }, state: {} })
   await cleanup()
 
   expect(exporters.sent.map(({ attributes }) => attributes['logfire.msg'])).toEqual([template])

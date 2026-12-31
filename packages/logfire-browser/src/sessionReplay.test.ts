@@ -241,7 +241,6 @@ describe('startBrowserSessionReplay', () => {
       fetchImpl,
       flushIntervalMs: 2_000,
       getDistinctId,
-      headers,
       maskAllImages: true,
       maskAllInputs: false,
       maskAllText: false,
@@ -255,6 +254,7 @@ describe('startBrowserSessionReplay', () => {
       token: 'direct-token',
       transformUrl,
     })
+    expect(replayConfig?.headers?.()).toEqual({ 'X-CSRF': 'csrf-token' })
     expect(replayConfig).not.toHaveProperty('sessionIdleTimeoutMs')
     expect(replayConfig).not.toHaveProperty('maxSessionDurationMs')
     const reportedError = new Error('reported by replay')

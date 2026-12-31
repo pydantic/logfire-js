@@ -5,6 +5,7 @@ import { ATTRIBUTES_SDK_INTERNAL_KEY, Level, logfireApiConfig, markSdkInternalEr
 import type { BaseScrubber } from 'logfire'
 import type { BrowserSessionManager, BrowserUser } from './browserSession'
 import type { BrowserMetricsOptions } from './browserMetrics'
+import { callHeaderCallback } from './headerCallbacks'
 import { assertBrowserReplayUrl, createTelemetryUrlPatterns } from './telemetryUrls'
 
 import type { SessionReplayConfig as PeerSessionReplayConfig } from '@pydantic/logfire-session-replay'
@@ -115,6 +116,11 @@ export interface BrowserSessionReplayOptions {
    * the token. Otherwise await `stop()` before the token changes, because the
    * last upload reads it too. Do so before a sign-out as well: a sign-out keeps
    * the recorded events. Replay starts again only with a new `configure()`.
+   *
+   * Replay cannot recognize a request that continues after the function returns,
+   * such as a token refresh in the background. Add its address to
+   * `ignoreUrlPatterns`, or an idle page can keep uploading. This applies to
+   * `headers` too.
    */
   token?: string | (() => MaybePromise<string>)
   /**
@@ -324,10 +330,12 @@ function createReplayConfig(
     config.scrubber = adapter
   }
   if (options.headers !== undefined) {
-    config.headers = options.headers
+    const { headers } = options
+    config.headers = (): MaybePromise<Record<string, string>> => callHeaderCallback(headers)
   }
   if (options.token !== undefined) {
-    config.token = options.token
+    const { token } = options
+    config.token = typeof token === 'function' ? (): MaybePromise<string> => callHeaderCallback(token) : token
   }
   if (options.sessionSampleRate !== undefined) {
     config.sessionSampleRate = options.sessionSampleRate

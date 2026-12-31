@@ -1352,6 +1352,11 @@ seconds is not recognized and can cause such requests without end. To leave
 these requests out, add the token URL to the `ignoreUrls` option of
 `@opentelemetry/instrumentation-fetch` in `autoInstrumentations`.
 
+The same applies to the `headers` and `token` callbacks of session replay. Replay
+also records the requests of all these callbacks, and a recorded request can start
+an upload that needs headers again. If a callback leaves requests running after it
+returns, add their address to `sessionReplay.ignoreUrlPatterns` as well.
+
 To change the account behind a callback, await `cleanup()`, let the callback
 return the new account, and call `configure()` again. `forceFlush()` is not
 enough, because the configuration keeps the totals of its metrics and the traces

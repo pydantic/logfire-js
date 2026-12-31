@@ -401,8 +401,9 @@ function showsNoRemovedPart(message: string, { fields, texts }: Template, attrib
 const NOTHING = /(?!)/u
 
 /**
- * Whether each URL field shows exactly its recorded value, set off by spaces. Then the signs in the rest
- * of the message belong to other fields, such as an `Error`, whose text the attributes do not have.
+ * Whether each URL field shows exactly its recorded value, set off by spaces or punctuation. Then the
+ * signs in the rest of the message belong to other fields, such as an `Error`, whose text the attributes
+ * do not have.
  */
 function showsRecordedUrls(message: string, { fields, texts }: Template, attributes: Attributes): boolean {
   const parts = fields.map((name, index): FieldText => {
@@ -413,8 +414,12 @@ function showsRecordedUrls(message: string, { fields, texts }: Template, attribu
     const before = texts[index] ?? ''
     const after = texts[index + 1] ?? ''
     const isSetOff =
-      (before === '' ? index === 0 : /\s$/u.test(before)) && (after === '' ? index === fields.length - 1 : /^\s/u.test(after))
-    return { texts: isSetOff && !isRemovedPath(name) ? cleanUrlPrints(attributes, name).filter((print) => print !== '') : [] }
+      (before === '' ? index === 0 : /[\s"'([]$/u.test(before)) &&
+      (after === '' ? index === fields.length - 1 : /^(?:[\s"')\]]|[,.:;]\s)/u.test(after))
+    // The print of an object says nothing about the URL in it.
+    const isJudged = isSetOff && !isRemovedPath(name) && !recordedValues(attributes, name).some(holdsObject)
+    // The text of another field can contain the recorded URL, next to a URL that shows more than that.
+    return { texts: isJudged ? cleanUrlPrints(attributes, name).filter((print) => print !== '' && message.split(print).length === 2) : [] }
   })
   return readsAs(message, withTexts(parts, texts))
 }
