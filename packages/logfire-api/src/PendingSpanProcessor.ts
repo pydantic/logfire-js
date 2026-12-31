@@ -1,5 +1,5 @@
 import type { Context, HrTime, SpanContext } from '@opentelemetry/api'
-import { TraceFlags } from '@opentelemetry/api'
+import { diag, TraceFlags } from '@opentelemetry/api'
 import type { IdGenerator, ReadableSpan, Span, SpanProcessor } from '@opentelemetry/sdk-trace-base'
 
 import { ATTRIBUTES_PENDING_SPAN_REAL_PARENT_KEY, ATTRIBUTES_SAMPLE_RATE_KEY, ATTRIBUTES_SPAN_TYPE_KEY, INVALID_SPAN_ID } from './constants'
@@ -15,6 +15,7 @@ export interface PendingSpanProcessorOptions {
 export class PendingSpanProcessor implements SpanProcessor {
   private readonly idGenerator: IdGenerator
   private readonly wrapped: SpanProcessor
+  private started: Span[] = []
 
   constructor(wrapped: SpanProcessor, options: PendingSpanProcessorOptions = {}) {
     this.wrapped = wrapped
@@ -22,7 +23,11 @@ export class PendingSpanProcessor implements SpanProcessor {
   }
 
   async forceFlush(): Promise<void> {
-    return Promise.resolve()
+    if (this.started.length > 0) {
+      this.emitStarted()
+      // The wrapped processor can have been flushed before this one.
+      await this.wrapped.forceFlush()
+    }
   }
 
   onEnd(_span: ReadableSpan): void {
@@ -48,6 +53,35 @@ export class PendingSpanProcessor implements SpanProcessor {
       return
     }
 
+    // Only known until the span has started.
+    recordScrubbedAttributesOnStart(span)
+    // Request hooks and later span processors can still change the attributes, for example to remove a
+    // token from a URL. Both run in the same task, so the copy is made after it.
+    this.started.push(span)
+    if (this.started.length === 1) {
+      queueMicrotask(() => {
+        this.emitStarted()
+      })
+    }
+  }
+
+  private emitStarted(): void {
+    const started = this.started
+    this.started = []
+    for (const span of started) {
+      // A span that ended in the meantime is exported itself.
+      if (span.isRecording()) {
+        try {
+          this.emit(span)
+        } catch (error) {
+          diag.error('logfire: exporting a pending span failed', error)
+        }
+      }
+    }
+  }
+
+  private emit(span: Span): void {
+    const realSpanContext = span.spanContext()
     const sampleRate = span.attributes[ATTRIBUTES_SAMPLE_RATE_KEY]
     if (typeof sampleRate === 'number' && !checkTraceIdRatio(realSpanContext.traceId, sampleRate)) {
       return
@@ -85,15 +119,22 @@ export class PendingSpanProcessor implements SpanProcessor {
       resource: span.resource,
       spanContext: () => pendingSpanContext,
       startTime: startAndEndTime,
-      status: span.status,
+      status: { ...span.status },
     }
 
-    recordScrubbedAttributesOnStart(span)
     copyScrubbedAttributes(span.attributes, pendingSpan.attributes)
+    copyScrubbedAttributes(span.status, pendingSpan.status)
+    for (const [index, event] of span.events.entries()) {
+      const copied = pendingSpan.events[index]
+      if (event.attributes !== undefined && copied?.attributes !== undefined) {
+        copyScrubbedAttributes(event.attributes, copied.attributes)
+      }
+    }
     this.wrapped.onEnd(pendingSpan)
   }
 
   async shutdown(): Promise<void> {
+    this.emitStarted()
     return Promise.resolve()
   }
 }

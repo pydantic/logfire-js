@@ -1,5 +1,23 @@
 # @pydantic/logfire-ai-sdk-code-mode
 
+## 0.4.3
+
+### Patch Changes
+
+- Updated dependencies [88bcc92]
+- Updated dependencies [88bcc92]
+- Updated dependencies [88bcc92]
+- Updated dependencies [88bcc92]
+- Updated dependencies [88bcc92]
+- Updated dependencies [88bcc92]
+- Updated dependencies [88bcc92]
+- Updated dependencies [88bcc92]
+- Updated dependencies [88bcc92]
+- Updated dependencies [88bcc92]
+- Updated dependencies [88bcc92]
+  - logfire@0.30.0
+  - @pydantic/logfire-agent-sandboxes@0.2.18
+
 ## 0.4.2
 
 ### Patch Changes

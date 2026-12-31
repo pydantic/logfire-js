@@ -2,6 +2,7 @@ import type { Attributes } from '@opentelemetry/api'
 import type { ReadableSpan, SpanProcessor } from '@opentelemetry/sdk-trace-base'
 
 import { ATTRIBUTES_DEBUG_IDS_KEY } from './constants'
+import { isUnreadableStack } from './exceptionText'
 
 const ATTR_EXCEPTION_STACKTRACE = 'exception.stacktrace'
 
@@ -152,7 +153,7 @@ function loadedBundleDebugIds(): Map<string, string> | undefined {
 export function debugIdsForStack(stack: string): Record<string, string> | undefined {
   try {
     const loaded = loadedBundleDebugIds()
-    if (loaded === undefined || loaded.size === 0) {
+    if (loaded === undefined || loaded.size === 0 || isUnreadableStack(stack)) {
       return undefined
     }
     const matched = new Map<string, string>()

@@ -1,6 +1,10 @@
-import type { BaseScrubber, ScrubbedNote } from '.'
-import { logfireApiConfig } from '.'
-import { getOwn } from './ownRecord'
+import type { BaseScrubber, ScrubbedNote } from './AttributeScrubber'
+import { INVALID_ATTRIBUTES_KEY } from './attributeRecord'
+import { ATTR_EXCEPTION_CAUSE } from './exceptionText'
+import { limitCauseText, returnLongTexts, takeLongTexts } from './longAttributeText'
+import { logfireApiConfig } from './logfireApiConfig'
+import { compactSparseArray, getOwn, recordFromEntries } from './ownRecord'
+import { addScrubbedNotes, validScrubbedNotes } from './scrubbedNotes'
 import { ATTRIBUTES_SCRUBBED_KEY, ATTRIBUTES_SPAN_TYPE_KEY, ATTRIBUTES_TAGS_KEY, JSON_NULL_FIELDS_KEY, JSON_SCHEMA_KEY } from './constants'
 
 export type AttributeValue = boolean | number | string | string[]
@@ -47,13 +51,13 @@ export function serializeAttributes(attributes: RawAttributes): SerializedAttrib
   const schemaProperties = new Map<string, JSONSchema>()
 
   if (scrubNotes.length > 0) {
-    if (ATTRIBUTES_SCRUBBED_KEY in scrubbedAttributes) {
-      ;(scrubbedAttributes[ATTRIBUTES_SCRUBBED_KEY] as ScrubbedNote[]).push(...scrubNotes)
-    } else {
-      scrubbedAttributes[ATTRIBUTES_SCRUBBED_KEY] = scrubNotes
-    }
+    const notes: ScrubbedNote[] = []
+    addScrubbedNotes(notes, validScrubbedNotes(getOwn(scrubbedAttributes, ATTRIBUTES_SCRUBBED_KEY)))
+    addScrubbedNotes(notes, scrubNotes)
+    scrubbedAttributes[ATTRIBUTES_SCRUBBED_KEY] = notes
   }
-  for (const [key, value] of Object.entries(scrubbedAttributes)) {
+  for (const [key, scrubbedValue] of Object.entries(scrubbedAttributes)) {
+    const value = key === ATTR_EXCEPTION_CAUSE ? limitCauseText(scrubbedValue) : scrubbedValue
     const rawValue = Object.hasOwn(attributes, key) ? attributes[key] : value
     // we don't want to serialize the tags
     if (key === ATTRIBUTES_TAGS_KEY) {
@@ -91,21 +95,37 @@ export function serializeAttributes(attributes: RawAttributes): SerializedAttrib
     const schema: AttributesJSONSchema = { properties: Object.fromEntries(schemaProperties), type: 'object' }
     result.set(JSON_SCHEMA_KEY, JSON.stringify(schema))
   }
-  return Object.fromEntries(result)
+  return recordFromEntries(result)
+}
+
+function scrubAttributeRecord(scrubber: BaseScrubber, attributes: RawAttributes): readonly [RawAttributes, ScrubbedNote[]] {
+  const [rest, longTexts] = takeLongTexts(attributes, scrubber)
+  const [scrubbed, notes] = scrubUnsafeAttributes(scrubber, rest)
+  if (longTexts.length === 0) {
+    return [scrubbed, notes]
+  }
+  const allNotes = [...notes]
+  const complete = returnLongTexts(scrubbed, longTexts, scrubber, allNotes)
+  return [complete, allNotes]
 }
 
 /**
  * Application-declared safe keys are exempt only at the top level, so they are held out of the
  * scrubber rather than added to its safe keys, which apply at every depth of a nested value.
  */
-function scrubAttributeRecord(scrubber: BaseScrubber, attributes: RawAttributes): readonly [RawAttributes, ScrubbedNote[]] {
+function scrubUnsafeAttributes(scrubber: BaseScrubber, attributes: RawAttributes): readonly [RawAttributes, ScrubbedNote[]] {
   const isSafe = (key: string) => scrubber.isSafeAttributeKey?.(key) === true
   const entries = Object.entries(attributes)
   if (!entries.some(([key]) => isSafe(key))) {
-    return scrubber.scrubValue([], attributes)
+    return keepRecord(scrubber.scrubValue([], attributes))
   }
-  const [scrubbed, notes] = scrubber.scrubValue([], Object.fromEntries(entries.filter(([key]) => !isSafe(key))))
+  const [scrubbed, notes] = keepRecord(scrubber.scrubValue<RawAttributes>([], Object.fromEntries(entries.filter(([key]) => !isSafe(key)))))
   return [Object.fromEntries(entries.map(([key, value]) => [key, isSafe(key) ? value : getOwn(scrubbed, key)])), notes]
+}
+
+// The scrubber replaces a value that is too large, and the attributes as a whole can be one.
+function keepRecord([scrubbed, notes]: readonly [unknown, ScrubbedNote[]]): readonly [RawAttributes, ScrubbedNote[]] {
+  return [typeof scrubbed === 'object' && scrubbed !== null ? (scrubbed as RawAttributes) : { [INVALID_ATTRIBUTES_KEY]: scrubbed }, notes]
 }
 
 let warnedOversizedInteger = false
@@ -159,6 +179,9 @@ function serializeBigIntAttribute(value: bigint): number | string {
 export function attributeJsonReplacer(_key: string, item: unknown): unknown {
   if (typeof item === 'bigint') {
     return serializeBigIntAttribute(item)
+  }
+  if (Array.isArray(item)) {
+    return compactSparseArray(item)
   }
   return typeof item === 'number' && !Number.isFinite(item) ? String(item) : item
 }
