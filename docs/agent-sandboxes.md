@@ -225,6 +225,9 @@ history reach the model the same way as with `codeMode()`. Without `sandboxes`, 
 `agentSandboxes()` pool on first use and shares it across calls; close it with `await agent.close()` when your
 application shuts down.
 
+Calls that sandbox code makes follow the agent's `telemetry` setting, also one that `prepareCall` returns. Set
+`telemetry` in the `codeMode()` options to override it.
+
 The agent is shared between requests, so request data such as the current user must not go into its fixed options.
 Pass it as the call's `options`, and turn it into the sandbox tools' context in the agent's `prepareCall`, under
 `run_code`:

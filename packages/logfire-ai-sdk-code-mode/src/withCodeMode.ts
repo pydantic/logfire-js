@@ -11,6 +11,13 @@ import { codeMode } from './codeMode'
 import { resolveLimits } from './limits'
 import { RUN_CODE_TOOL_NAME } from './prompt'
 
+type NestedTelemetry = Required<NonNullable<CodeModeOptions<ToolSet>['telemetry']>>
+
+interface AgentTelemetry {
+  telemetry?: Partial<NestedTelemetry> | undefined
+  experimental_telemetry?: Partial<NestedTelemetry> | undefined
+}
+
 /**
  * A `ToolLoopAgent` whose model gets `run_code` next to its direct tools. Each `generate()` or `stream()` call gets
  * a fresh code mode session, closed when that call ends, so Python state does not carry from one call to the next.
@@ -68,10 +75,10 @@ export class CodeModeAgent<
   override async generate(
     options: Parameters<ToolLoopAgent<CALL_OPTIONS, TOOLS & CodeMode<CODE_TOOLS>['tools'], RUNTIME_CONTEXT, OUTPUT>['generate']>[0]
   ): Promise<GenerateTextResult<TOOLS & CodeMode<CODE_TOOLS>['tools'], RUNTIME_CONTEXT, OUTPUT>> {
-    const code = this.#codeMode()
+    const { code, agent } = this.#newCall()
     let result: GenerateTextResult<TOOLS & CodeMode<CODE_TOOLS>['tools'], RUNTIME_CONTEXT, OUTPUT>
     try {
-      result = await this.#agentFor(code).generate(options)
+      result = await agent.generate(options)
     } catch (error) {
       await closeQuietly(code)
       throw error
@@ -83,10 +90,10 @@ export class CodeModeAgent<
   override async stream(
     options: Parameters<ToolLoopAgent<CALL_OPTIONS, TOOLS & CodeMode<CODE_TOOLS>['tools'], RUNTIME_CONTEXT, OUTPUT>['stream']>[0]
   ): Promise<StreamTextResult<TOOLS & CodeMode<CODE_TOOLS>['tools'], RUNTIME_CONTEXT, OUTPUT>> {
-    const code = this.#codeMode()
+    const { code, agent } = this.#newCall()
     let result: StreamTextResult<TOOLS & CodeMode<CODE_TOOLS>['tools'], RUNTIME_CONTEXT, OUTPUT>
     try {
-      result = await this.#agentFor(code).stream(options)
+      result = await agent.stream(options)
     } catch (error) {
       await closeQuietly(code)
       throw error
@@ -108,18 +115,38 @@ export class CodeModeAgent<
     await this.close()
   }
 
-  #codeMode(): CodeMode<CODE_TOOLS> {
-    return codeMode({ ...this.#codeModeOptions, sandboxes: this.#sandboxes })
+  #newCall(): {
+    code: CodeMode<CODE_TOOLS>
+    agent: ToolLoopAgent<CALL_OPTIONS, TOOLS & CodeMode<CODE_TOOLS>['tools'], RUNTIME_CONTEXT, OUTPUT>
+  } {
+    const telemetry = this.#telemetry(this.#settings)
+    const code = codeMode({ ...this.#codeModeOptions, sandboxes: this.#sandboxes, telemetry })
+    return { code, agent: this.#agentFor(code, telemetry) }
+  }
+
+  /** What code mode records: its own option, and the agent's setting for each key that the option does not have. */
+  #telemetry(agent: AgentTelemetry): NestedTelemetry {
+    const own = this.#codeModeOptions.telemetry
+    const inherited = agent.telemetry ?? agent.experimental_telemetry
+    return {
+      isEnabled: own?.isEnabled ?? inherited?.isEnabled ?? true,
+      recordInputs: own?.recordInputs ?? inherited?.recordInputs ?? true,
+    }
   }
 
   // ToolLoopAgent keeps its settings private, so each call gets a new agent with this call's run_code. The
   // constructor only stores settings, and the caller's prepareCall and callbacks run once, inside this agent.
-  #agentFor(code: CodeMode<CODE_TOOLS>): ToolLoopAgent<CALL_OPTIONS, TOOLS & CodeMode<CODE_TOOLS>['tools'], RUNTIME_CONTEXT, OUTPUT> {
+  #agentFor(
+    code: CodeMode<CODE_TOOLS>,
+    telemetry: NestedTelemetry
+  ): ToolLoopAgent<CALL_OPTIONS, TOOLS & CodeMode<CODE_TOOLS>['tools'], RUNTIME_CONTEXT, OUTPUT> {
     const { prepareCall } = this.#settings
     const settings = { ...this.#settings, tools: { ...this.#settings.tools, ...code.tools } as TOOLS & CodeMode<CODE_TOOLS>['tools'] }
     if (prepareCall !== undefined) {
       settings.prepareCall = async (args) => {
         const prepared = await prepareCall(args)
+        // Code mode reads this object at each nested call, and none runs before prepareCall returns.
+        Object.assign(telemetry, this.#telemetry(prepared))
         // A prepareCall that returns its own tools must not drop or replace this call's run_code.
         return prepared.tools === undefined ? prepared : { ...prepared, tools: { ...prepared.tools, ...code.tools } }
       }
@@ -141,6 +168,8 @@ export class CodeModeAgent<
  * state lasts for one call. A run that pauses for a tool approval resumes in a new call, with a fresh session.
  * For per-call tool context, such as the current user, return `toolsContext: { run_code: { toolName: context } }`
  * from the agent's `prepareCall`.
+ * Nested calls follow the agent's `telemetry` setting, also one from `prepareCall`, unless `codeModeOptions.telemetry`
+ * sets the same key.
  * Without `codeModeOptions.sandboxes`, the agent creates one `agentSandboxes()` pool on first use and shares it
  * across calls; close it with `agent.close()` or `await using`.
  */
