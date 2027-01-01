@@ -186,6 +186,32 @@ describe('defaults that hold class instances', () => {
     expect(fallback).toEqual({ messages: ['Hello {{name}}'] })
   })
 
+  it.each<[string, (fallback: { messages: unknown[]; model: string }, value: object) => unknown]>([
+    ['a merged part', (fallback, value) => ({ ...fallback, ...value })],
+    ['a part inside a new instance', (fallback) => Object.assign(new Chat(), { messages: fallback.messages })],
+    ['the prototype', (fallback, value) => Object.assign(Object.create(fallback) as object, value)],
+    [
+      'a part behind a getter',
+      (fallback) => ({
+        get messages() {
+          return fallback.messages
+        },
+      }),
+    ],
+  ])('does not evaluate text that was added to %s of the default', async (_, parse) => {
+    configureVariables({ config: config('{"model":"managed"}'), instrument: false })
+    const fallback = { messages: ['Hello {{name}}'] as unknown[], model: 'default' }
+    const chat = defineTemplateVar('chat', {
+      codec: { parse: (value) => parse(fallback, value as object) as typeof fallback },
+      default: fallback,
+    })
+    add((await chat.get({ name: 'Ada' })).value.messages)
+    expect(fallback.messages).toEqual(['Hello {{name}}', ADDED])
+    configureVariables({ config: config(), instrument: false })
+
+    expect((await chat.get({ name: 'Bob' })).serializedValue).toBe('{"messages":["Hello Bob"],"model":"default"}')
+  })
+
   it('does not evaluate text that was added to an instance that a function returns', async () => {
     configureVariables({ config: config(), instrument: false })
     const shared = Chat.from(['system'])

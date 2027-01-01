@@ -1507,13 +1507,16 @@ function copyLocalValue<T>(codec: VariableCodec<T>, original: T, serialized: str
   return value
 }
 
-/** A codec can answer an invalid value with the default itself, as a schema with a catch value does. */
+/**
+ * A codec can put parts of the default into a value, or answer with the default itself, as a schema with a catch value
+ * does. A caller can then change the default, in ways that its value does not show, such as through a private field.
+ */
 function parseForCaller<T>(variable: Variable<T>, input: unknown): T {
   const value = variable.codec.parse(input)
+  freezeDefault(variable)
   if (typeof value !== 'object' || value !== variable.defaultValue) {
     return value
   }
-  freezeSharedDefault(variable)
   return copyLocalValue(variable.codec, value, undefined)
 }
 
@@ -1546,7 +1549,13 @@ function staticText<T>(codec: VariableCodec<T>, value: T): SerializedText | unde
 }
 
 function freezeSharedDefault<T>(variable: Variable<T>): void {
-  if (typeof variable.defaultValue === 'function' || frozenDefault(variable) !== undefined || !sharesState(variable.defaultValue)) {
+  if (sharesState(variable.defaultValue)) {
+    freezeDefault(variable)
+  }
+}
+
+function freezeDefault<T>(variable: Variable<T>): void {
+  if (typeof variable.defaultValue !== 'object' || variable.defaultValue === null || frozenDefault(variable) !== undefined) {
     return
   }
   const text = staticDefaultText(variable)
