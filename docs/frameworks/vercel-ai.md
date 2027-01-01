@@ -143,6 +143,8 @@ await generateText({
 
 Set `telemetry.isEnabled` to `false` to disable telemetry entirely for an individual call.
 
+If the call uses [code mode](../agent-sandboxes.md), also pass `telemetry: { recordInputs: false }` or `telemetry: { isEnabled: false }` to `codeMode()`. The settings of `generateText()` or `streamText()` do not apply to the tools that sandbox code calls.
+
 ## Metadata
 
 Use `functionId` and `metadata` to make traces easier to query. In v7, pass them through the per-call `telemetry` option:

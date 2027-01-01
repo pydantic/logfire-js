@@ -247,3 +247,7 @@ export default instrument(handler, {
   },
 })
 ```
+
+The `scrubbing` option applies to the whole Worker, not to one entrypoint. When
+several calls set it, the last call applies to all of them, so `scrubbing: false`
+on one entrypoint turns scrubbing off for the others too.
