@@ -10,7 +10,7 @@ export function agentSandboxesUrl(baseUrl: string): string {
   if (!URL.canParse(url) || !/^https?:\/\/[^/\\?#\s]+$/iu.test(url)) {
     throw new AgentSandboxError(
       'Agent Sandboxes URL must use http://<host> or https://<host> with no path, query or fragment. ' +
-        'Remove the old /monty-ws/ path from `url` or LOGFIRE_BASE_URL.'
+        'Remove any path, such as the old /monty-ws/, from `url`, LOGFIRE_BASE_URL, or the credentials file.'
     )
   }
   return url

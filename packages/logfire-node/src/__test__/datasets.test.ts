@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import { LogfireAPIClient, createLogfireAPIClient } from '../datasets'
@@ -68,6 +71,39 @@ describe('node datasets API client helper', () => {
 
     expect(calls[0]?.url).toBe('https://env.example.com/v1/datasets/')
     expect(calls[0]?.headers.get('Authorization')).toBe('bearer lf-env-api-key')
+  })
+
+  it.each([
+    ['https://logfire.example.com', 'https://logfire.example.com/v1/datasets/'],
+    ['https://logfire-eu.pydantic.dev', 'https://logfire-us.pydantic.dev/v1/datasets/'],
+  ])('uses the host of a linked project only when it is self-hosted (%s)', async (url, expected) => {
+    const directory = mkdtempSync(join(tmpdir(), 'logfire-datasets-'))
+    vi.stubEnv('LOGFIRE_CREDENTIALS_DIR', directory)
+    try {
+      const credentials = { logfire_api_url: url, project_name: 'p', project_url: `${url}/p`, token: 'token' }
+      writeFileSync(join(directory, 'logfire_credentials.json'), JSON.stringify(credentials))
+      const calls: CapturedRequest[] = []
+      await createLogfireAPIClient({ apiKey: 'pylf_v1_us_key', fetch: fetchSequence(calls) }).listDatasets()
+
+      expect(calls[0]?.url).toBe(expected)
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(directory, { recursive: true })
+    }
+  })
+
+  it('throws when the linked project has no usable URL', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'logfire-datasets-'))
+    vi.stubEnv('LOGFIRE_CREDENTIALS_DIR', directory)
+    try {
+      const credentials = { logfire_api_url: 'localhost:8000', project_name: 'p', project_url: 'p', token: 'token' }
+      writeFileSync(join(directory, 'logfire_credentials.json'), JSON.stringify(credentials))
+
+      expect(() => createLogfireAPIClient({ apiKey: 'key' })).toThrow('Invalid logfire_api_url in logfire_credentials.json: localhost:8000')
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(directory, { recursive: true })
+    }
   })
 
   it('throws a clear error when no API key is available', () => {

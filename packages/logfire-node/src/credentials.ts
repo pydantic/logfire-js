@@ -47,6 +47,24 @@ export function resolveCredentialsDir(option: string | undefined, env: NodeJS.Pr
   return nonBlank(option) ?? nonBlank(env['LOGFIRE_CREDENTIALS_DIR']) ?? join(cwd, '.logfire')
 }
 
+/**
+ * The credentials-file URL for an API key. Not a cloud one: an API key names its own cloud region, which need
+ * not be the region of the linked project. Throws for an unusable URL, because the key would go to the cloud instead.
+ */
+export function selfHostedUrl(credentialsUrl: string | undefined): string | undefined {
+  const url = nonBlank(credentialsUrl)?.trim()
+  if (url === undefined) {
+    return undefined
+  }
+  if (!/^https?:\/\//iu.test(url) || !URL.canParse(url)) {
+    throw new Error(`Invalid logfire_api_url in ${PROJECT_CREDENTIALS_FILENAME}: ${url}`)
+  }
+  if (/(^|\.)pydantic\.(dev|info)$/u.test(new URL(url).hostname)) {
+    return undefined
+  }
+  return url
+}
+
 function nonBlank(value: string | undefined): string | undefined {
   return value !== undefined && value.trim() !== '' ? value : undefined
 }

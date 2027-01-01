@@ -284,6 +284,9 @@ be executed. Session state is stored for up to 7 days unless the session is ephe
 | `apiKey` | `LOGFIRE_API_KEY`                                   | API key with the `project:execute_agent_sandboxes` scope.                         |
 | `url`    | `https://<region host>`, or from `LOGFIRE_BASE_URL` | `https://` or `http://` URL of the sandboxes server, no path, query, or fragment. |
 
+Without `url` and `LOGFIRE_BASE_URL`, `agentSandboxes()` uses the host of a linked self-hosted project, which it reads
+from `logfire_credentials.json` in `LOGFIRE_CREDENTIALS_DIR` or `.logfire`. It throws if that file is not valid.
+
 The most common pool options:
 
 - `maxProcesses`: the maximum number of sessions open at once (defaults to the number of CPUs). Further checkouts wait.
@@ -309,6 +312,6 @@ the original error on `cause`. Errors from operations on a checked-out session p
   (`project:execute_agent_sandboxes`). Check that the key is correct, hasn't been deleted, matches the URL's region,
   and that Agent Sandboxes are enabled for the project. The same checks apply to `PERMISSION_DENIED`.
 - **`AgentSandboxError: Agent Sandboxes URL must use http://<host> or https://<host> with no path, query or fragment.`**:
-  `url` or `LOGFIRE_BASE_URL` is invalid. Remove any path, including the old `/monty-ws/` path, query, or fragment.
+  `url`, `LOGFIRE_BASE_URL`, or the URL in the credentials file is invalid. Remove any path, including the old `/monty-ws/` path, query, or fragment.
   Pass only the scheme and host, such as `https://logfire-us.pydantic.dev`.
 - **`MontyCrashedError` with `timedOut: true`**: the call took longer than `requestTimeout`. Pass a larger finite value.

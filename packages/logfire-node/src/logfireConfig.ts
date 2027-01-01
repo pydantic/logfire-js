@@ -11,7 +11,7 @@ import * as logfireApi from 'logfire'
 
 import type { ConsoleConfig } from './consoleOptions'
 import { resolveConsoleOptions } from './consoleOptions'
-import { readLocalProjectCredentials, resolveCredentialsDir } from './credentials'
+import { readLocalProjectCredentials, resolveCredentialsDir, selfHostedUrl } from './credentials'
 import type { FleetOptions } from './fleet'
 import { start } from './sdk'
 import { readOptions, withOwnProperties } from './utils'
@@ -716,18 +716,6 @@ function resolveBaseUrl(
     return removeTrailingSlash(baseUrl)
   }
   return logfireApi.resolveBaseUrl(env, undefined, token)
-}
-
-/**
- * The credentials-file URL for an API key. Not a cloud one: an API key names its own cloud region, which need
- * not be the region of the linked project.
- */
-function selfHostedUrl(credentialsUrl: string | undefined): string | undefined {
-  const url = trimNonEmpty(credentialsUrl)
-  if (url === undefined || !URL.canParse(url) || /(^|\.)pydantic\.(dev|info)$/u.test(new URL(url).hostname)) {
-    return undefined
-  }
-  return url
 }
 
 function removeTrailingSlash(url: string): string {

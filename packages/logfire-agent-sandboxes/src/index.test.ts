@@ -15,6 +15,9 @@ import {
 } from '@pydantic/monty'
 import { findMontyBinary } from '@pydantic/monty/node'
 import { spawn } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { AgentSandboxConnectionError, AgentSandboxError, AgentSandboxRefusedError, agentSandboxes } from './index'
@@ -193,6 +196,23 @@ describe('agentSandboxes', () => {
     expect(request.metadata['authorization']).toBe('Bearer env-key')
   })
 
+  it('opens the session stream at the self-hosted project in the credentials file', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'logfire-sandboxes-'))
+    vi.stubEnv('LOGFIRE_API_KEY', 'env-key')
+    vi.stubEnv('LOGFIRE_BASE_URL', '')
+    vi.stubEnv('LOGFIRE_CREDENTIALS_DIR', directory)
+    const path = join(directory, 'logfire_credentials.json')
+    try {
+      writeFileSync(path, JSON.stringify({ logfire_api_url: serverUrl }))
+      const request = await runOneSession({})
+      expect(request.metadata['authorization']).toBe('Bearer env-key')
+      writeFileSync(path, '{')
+      await expect(agentSandboxes()).rejects.toThrow(new AgentSandboxError(`Invalid credentials file: ${path}`))
+    } finally {
+      rmSync(directory, { recursive: true })
+    }
+  })
+
   it('prefers the apiKey and url options', async () => {
     vi.stubEnv('LOGFIRE_API_KEY', 'env-key')
     vi.stubEnv('LOGFIRE_BASE_URL', 'http://127.0.0.1:1')
@@ -207,7 +227,7 @@ describe('agentSandboxes', () => {
       vi.stubEnv('LOGFIRE_BASE_URL', `${serverUrl}${suffix}`)
       const expected = new AgentSandboxError(
         'Agent Sandboxes URL must use http://<host> or https://<host> with no path, query or fragment. ' +
-          'Remove the old /monty-ws/ path from `url` or LOGFIRE_BASE_URL.'
+          'Remove any path, such as the old /monty-ws/, from `url`, LOGFIRE_BASE_URL, or the credentials file.'
       )
       await expect(agentSandboxes({ apiKey: 'option-key' })).rejects.toThrow(expected)
       vi.stubEnv('LOGFIRE_BASE_URL', serverUrl)

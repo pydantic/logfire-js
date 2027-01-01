@@ -389,6 +389,10 @@ const dataset = await client.createDataset({ name: 'sentiment-classifier' })
 await client.addCases(dataset.id, [{ expectedOutput: 'POSITIVE', inputs: { text: 'I love this!' } }])
 ```
 
+Without `baseUrl` and `LOGFIRE_BASE_URL`, the helper uses the host of a linked
+self-hosted project, which it reads from `logfire_credentials.json` in
+`LOGFIRE_CREDENTIALS_DIR` or `.logfire`. It throws if that file is not valid.
+
 The API key must be used only from trusted server-side runtimes and needs
 dataset read/write scopes for hosted dataset operations.
 

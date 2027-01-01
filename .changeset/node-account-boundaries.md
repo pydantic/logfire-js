@@ -9,3 +9,4 @@ Keep data and credentials with the configuration, project, and host they belong 
 - `createLogfireAPIClient()` treats a blank `apiKey` or `baseUrl` as unset, and reads `LOGFIRE_API_KEY` or `LOGFIRE_BASE_URL` instead.
 - Counters, gauges, and histograms of an earlier configuration record nothing after a new `configure()` call, or after the flush of `shutdown()`.
 - Requests that a server receives while `shutdown()` flushes are traced with the settings of the HTTP instrumentation, such as `ignoreIncomingRequestHook`, and with the sampling decision of the caller. The span of a request that takes longer than the flush is not sent.
+- Without a `baseUrl` and `LOGFIRE_BASE_URL`, `createLogfireAPIClient()` also uses the host of a linked self-hosted project. It reads the credentials file for this, and throws if the file is not valid.

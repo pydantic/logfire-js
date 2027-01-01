@@ -323,6 +323,10 @@ import { createLogfireAPIClient } from '@pydantic/logfire-node/datasets'
 const client = createLogfireAPIClient()
 ```
 
+Without `baseUrl` and `LOGFIRE_BASE_URL`, the helper uses the host of a linked
+self-hosted project, which it reads from `logfire_credentials.json` in
+`LOGFIRE_CREDENTIALS_DIR` or `.logfire`. It throws if that file is not valid.
+
 Other trusted runtimes can use the runtime-neutral client directly:
 
 ```ts
