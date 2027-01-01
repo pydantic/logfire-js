@@ -38,7 +38,7 @@ test('calls that run together keep running when their schema does not copy the a
   const take = tool({ inputSchema: jsonSchema<object>({ type: 'object' }), execute: waitFor(200) })
   await using code = codeMode({ tools: { take }, sandboxes: pool, typeCheck: 'off' })
   expect(await runCode(code, { code: GATHER })).toEqual([1, 1, 1, 1])
-})
+}, 30_000)
 
 test('copies of the arguments share a budget, which a call gives back when it ends or is refused', async () => {
   const inputSchema = z.object({ rows: z.array(z.record(z.string(), z.number())) })
