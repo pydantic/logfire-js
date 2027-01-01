@@ -359,3 +359,8 @@ test('does not convert a deeply nested array that was copied to an error', () =>
   }
   expect(conversions).toBe(0)
 })
+
+test('a name of millions of characters is replaced without an error', () => {
+  const name = `${'a'.repeat(8_500_000)}\u4E2D`
+  expect(serializeAttributes({ data: { [name]: 1 } })['data']).toBe('{"[long name]":1}')
+})

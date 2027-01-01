@@ -10,3 +10,4 @@ Scrub the names of properties, and more of the places where a name and its value
 - A list of alternating header names and values is recognized under any name, not only as `rawHeaders`.
 - A message field that walks into a nested object, such as `{http.url}` for `{ http: { url } }`, or into a list, is scrubbed like the attribute. Names of the semantic conventions are exempt only as top-level attributes.
 - A sensitive name that JSON spells with escapes is also found when the JSON is only a part of a text, such as the first line of a stack trace.
+- A property name of more than 1,000,000 characters in an object is recorded as `[long name]`.

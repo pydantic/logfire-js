@@ -219,6 +219,9 @@ const MAX_NAME_WORDS = 3
 // oxlint-disable-next-line no-control-regex -- Binary data that was converted to text contains control characters.
 const BINARY_TEXT_PATTERN = /[\u0000-\u0008\u000E-\u001F]/u
 const MIN_BINARY_NAME_LENGTH = 200
+// The name patterns overflow the stack of the regex engine on names of several million characters.
+const MAX_PROPERTY_NAME_LENGTH = 1_000_000
+const LONG_NAME = '[long name]'
 const BINARY_NAME = '[binary name]'
 // Node.js names a connection after its host and port and all TLS options, with a key or a passphrase as text or as
 // base64, depending on the version. Only options that cannot be a secret are kept.
@@ -704,6 +707,9 @@ export class LogfireAttributeScrubber implements BaseScrubber {
 
   /** The name of a member, or a replacement when the name can hold a value itself. */
   private scrubName(path: JsonPath, key: string, match: Match | null, state: ScrubState, depth: number): string {
+    if (key.length > MAX_PROPERTY_NAME_LENGTH) {
+      return LONG_NAME
+    }
     const [, address, options] = CONNECTION_NAME_PATTERN.exec(key) ?? []
     // Most options are not set, which tells such a name from other names with many colons.
     if (options?.includes(':::') === true && !options.split(':').every((option) => PLAIN_CONNECTION_OPTION_PATTERN.test(option))) {
