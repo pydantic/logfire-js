@@ -1,5 +1,16 @@
 # @pydantic/logfire-agent-sandboxes
 
+## 0.3.2
+
+### Patch Changes
+
+- 35d7c9a: `agentSandboxes()` connects to the host of a linked self-hosted project when neither `url` nor `LOGFIRE_BASE_URL` is set. It reads the credentials file for this, and throws if the file is not valid.
+- Updated dependencies [35d7c9a]
+- Updated dependencies [35d7c9a]
+- Updated dependencies [35d7c9a]
+- Updated dependencies [35d7c9a]
+  - logfire@0.30.3
+
 ## 0.3.1
 
 ### Patch Changes

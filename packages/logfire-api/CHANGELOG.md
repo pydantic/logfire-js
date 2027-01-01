@@ -1,5 +1,36 @@
 # @pydantic/logfire-api
 
+## 0.30.3
+
+### Patch Changes
+
+- 35d7c9a: Read errors only from what describes them.
+  
+  - Lines of a message no longer count for the fingerprint when the message was changed after the stack trace was read, or when the stack trace contains the stack trace of another error. Fingerprints change only for errors that this affects.
+  - `reportError()` ignores attributes named `exception.type`, `logfire.exception.fingerprint`, and `logfire.debug_ids`, and all other names that describe the error, also when the SDK does not record them itself.
+  - A deeply nested array in the `message`, `code`, or `name` of an error is recorded as `[array]`. Converting it to text could block the event loop.
+- 35d7c9a: Make online evaluation use less memory and scrub its records in every setup.
+  
+  - Calls, evaluators and sinks that never settle no longer keep the spans, arguments and output of the call in memory.
+  - `gen_ai.evaluation.result` events are scrubbed before they are emitted, also when the application registered its own `LoggerProvider`.
+  - The baggage of a call is scrubbed once instead of once per result, and calls with many results let other work run between the events.
+  - Numbered baggage keys no longer take the place of the evaluation name and score when an event reaches the attribute limit.
+  - The span of an evaluator that starts after another `configure()` call is no longer sent to the new configuration, except in the browser.
+- 35d7c9a: Scrub the names of properties, and more of the places where a name and its value are apart.
+  
+  - A property name that can hold a sensitive value itself is replaced, such as `password=abc`, `session:9f8e7d`, or a URL with credentials. Field names, routes, hosts, packages, and short names such as `Session count` are kept. When several names get the same replacement, the later ones are numbered. A scrubbing callback is also called for such a name, with the name as the value.
+  - The connections of a Node.js `https.Agent` are recorded under their host and port, without the TLS options that Node.js adds to the name.
+  - A text value next to an error text that contains a sensitive word is redacted, as in `{ error: 'password is too short', value }`. More members count as values and names, such as `originalValue`, `rejected`, `newValue`, and `attribute`. An error text that quotes the value of a sensitive field is redacted.
+  - A list of alternating header names and values is recognized under any name, not only as `rawHeaders`.
+  - A message field that walks into a nested object, such as `{http.url}` for `{ http: { url } }`, or into a list, is scrubbed like the attribute. Names of the semantic conventions are exempt only as top-level attributes.
+  - A sensitive name that JSON spells with escapes is also found when the JSON is only a part of a text, such as the first line of a stack trace.
+  - A property name of more than 1,000,000 characters in an object is recorded as `[long name]`.
+- 35d7c9a: Keep managed variable defaults the same for every caller, also when they hold class instances. After a failed lookup or render, `get()` now rebuilds the instances through the codec, and it no longer returns the original. The text of a default that holds class instances, getters, or functions is read once, when you define the variable, so a later change to that object does not change its text. The text of any other object default is read once too, at the latest when the codec parses a managed value, because a codec can put a part of the default into that value, as `{ ...DEFAULTS, ...value }` does. What a caller adds to that part no longer becomes a template in that default. Assign a new object to change such a default.
+  
+  Regex conditions now match in time proportional to the length of the value, except patterns with look-around, back-references, modifier groups, or very large repeat counts.
+  
+  Resolution spans scrub the value and the error also without a runtime package, and withhold a value whose variable has a sensitive name behind an alias. `get()` accepts `attributes` that are not an object, and the update stream does not follow redirects.
+
 ## 0.30.2
 
 ### Patch Changes

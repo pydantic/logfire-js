@@ -1,5 +1,20 @@
 # @pydantic/logfire-cf-workers
 
+## 2.4.4
+
+### Patch Changes
+
+- 35d7c9a: `instrument()`, `instrumentInProcess()`, `instrumentDO()` and `instrumentTail()` apply options that a configuration class defines as getters, such as `handlers` or `sampling`. They were ignored before.
+  
+  `instrumentTail()` writes a large trace as several log messages of at most 512 spans and about 1 MB, instead of one message that has to be built in memory at once.
+- Updated dependencies [35d7c9a]
+- Updated dependencies [35d7c9a]
+- Updated dependencies [35d7c9a]
+- Updated dependencies [35d7c9a]
+- Updated dependencies [35d7c9a]
+  - logfire@0.30.3
+  - @pydantic/otel-cf-workers@2.3.2
+
 ## 2.4.3
 
 ### Patch Changes

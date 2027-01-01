@@ -1,5 +1,28 @@
 # @pydantic/logfire-browser
 
+## 0.46.0
+
+### Minor Changes
+
+- 35d7c9a: Follow the application's own configuration when two parts of it overlap:
+  
+  - An instrumentation in `instrumentations` replaces the automatic one for the same package, including its `autoInstrumentations` options. Until now both recorded, so a request or click could have two spans, and the options of the passed instance, such as `ignoreUrls`, did not apply to the automatic one.
+  - On the same page, a second `configure()` starts a new browser session when the trace headers come from a function that `configure()` cannot read, because it cannot know whether the account is the same. The session still continues after a page load.
+
+### Patch Changes
+
+- 35d7c9a: Keep the span of an online evaluator with the configuration under which the evaluated call started. If that configuration has ended when the evaluator starts, its span is not recorded, instead of going to the next configuration.
+- 35d7c9a: Make URL settings, callbacks, and browser sessions behave the same in more cases:
+  
+  - The URL policy of `configureFrontend()` also covers a message whose template field reads a URL from inside an object, such as `{url.full}` with `{ url: { full } }`. When the policy would remove a part of that URL, the message becomes its template, also after a scrubbing callback changed the attribute. The attribute does not change.
+  - A request that an asynchronous trace header callback makes after an `await` no longer causes requests without end. From the second batch in a row that contains only spans started during such lookups, the SDK uses the latest headers again. After failed lookups it does so from the sixth batch. This includes requests of the `headers` and `token` callbacks of session replay, which could cause trace exports and replay uploads in turn on an idle page. For those, also update `@pydantic/logfire-session-replay` to a version after 0.16.0.
+  - A `rum.session` callback that logs from a promise no longer blocks the page. After 5,000 calls in one browser task the SDK uses the values from earlier in that task.
+- Updated dependencies [35d7c9a]
+- Updated dependencies [35d7c9a]
+- Updated dependencies [35d7c9a]
+- Updated dependencies [35d7c9a]
+  - logfire@0.30.3
+
 ## 0.45.0
 
 ### Minor Changes
