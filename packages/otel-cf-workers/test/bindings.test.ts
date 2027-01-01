@@ -45,6 +45,27 @@ const bindings = {
 }
 const env = instrumentEnv(bindings) as unknown as { ANALYTICS: AnalyticsEngineDataset; DB: D1Database; KV: KVNamespace }
 
+it('looks up the same names each time, because an isolate keeps every new name in memory', () => {
+  const names: PropertyKey[] = []
+  const binding = new Proxy(
+    {},
+    {
+      get: (_target, name) => {
+        names.push(name)
+        return undefined
+      },
+    }
+  )
+  const { BINDING: first } = instrumentEnv({ BINDING: binding })
+  const count = names.length
+  const { BINDING: second } = instrumentEnv({ BINDING: binding })
+
+  const [earlier, later] = [names.slice(0, count), names.slice(count)]
+
+  expect([first, second]).toEqual([binding, binding])
+  expect(later).toEqual(earlier)
+})
+
 describe('members inherited from Object.prototype', () => {
   it.each([
     ['D1 database', () => env.DB],

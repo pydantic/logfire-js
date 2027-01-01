@@ -198,9 +198,11 @@ export class BatchTraceSpanProcessor implements SpanProcessor {
   private forgetAbandonedExports(): void {
     const now = Date.now()
     for (const [promise, startedAt] of this.inprogressExports) {
-      if (now - startedAt >= EXPORT_DEADLINE_MS) {
-        this.inprogressExports.delete(promise)
+      // The map keeps the order in which the exports started.
+      if (now - startedAt < EXPORT_DEADLINE_MS) {
+        return
       }
+      this.inprogressExports.delete(promise)
     }
   }
 
