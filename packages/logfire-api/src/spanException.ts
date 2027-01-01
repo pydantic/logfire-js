@@ -142,6 +142,27 @@ export function getSafeErrorMessage(error: Error): string {
   }
 }
 
+type ErrorTextMember = 'code' | 'message' | 'name'
+
+function hasPlainMember(error: Error, key: ErrorTextMember): boolean {
+  try {
+    const value = (error as unknown as Record<string, unknown>)[key]
+    return typeof value !== 'object' || value === null
+  } catch {
+    return false
+  }
+}
+
+/** The text of a member that an application can set to any value, or `undefined` when it has none. */
+function getErrorText(error: Error, key: ErrorTextMember): string | undefined {
+  try {
+    const value = (error as unknown as Record<string, unknown>)[key]
+    return value === undefined || value === null ? undefined : stringifyValue(value)
+  } catch {
+    return key === 'message' ? 'Unknown error' : undefined
+  }
+}
+
 // Reading a joined string makes the engine copy it, so a very long message is shortened before it is joined.
 function statusText(name: string, message: string): string {
   return `${name}: ${isLongExceptionText(message) ? message.slice(0, MAX_SCANNED_EXCEPTION_TEXT_LENGTH + 1) : message}`
@@ -180,9 +201,11 @@ export function recordExceptionSafely(span: Span, value: Exception, error: unkno
   const domException = isDomException(error)
   const source = value as Error
   const stack = getSafeErrorStack(source)
-  const text = { message: getSafeErrorMessage(source), ...(stack !== undefined ? { stack } : {}) }
+  const text = { message: getErrorText(source, 'message') ?? '', ...(stack !== undefined ? { stack } : {}) }
+  // OpenTelemetry converts any other value itself, and a nested array takes long.
+  const isPlain = (['code', 'message', 'name'] as const).every((key) => hasPlainMember(source, key))
   recordScrubbedException(span, text, notes, (scrubbed) => {
-    if (!domException && scrubbed === undefined) {
+    if (!domException && isPlain && scrubbed === undefined) {
       try {
         span.recordException(value)
         return
@@ -190,8 +213,9 @@ export function recordExceptionSafely(span: Span, value: Exception, error: unkno
         // Retry with safe getters when OpenTelemetry cannot read the original error.
       }
     }
-    const code = domException ? undefined : getErrorCode(source)
-    span.recordException({ ...(code !== undefined ? { code } : {}), name: getSafeErrorName(source), ...text, ...scrubbed })
+    const code = domException ? undefined : (getErrorCode(source) ?? getErrorText(source, 'code'))
+    const name = getErrorText(source, 'name') ?? ''
+    span.recordException({ ...(code !== undefined ? { code } : {}), name: name === '' ? 'Error' : name, ...text, ...scrubbed })
   })
 }
 
@@ -221,14 +245,18 @@ function getReportErrorFallback(error: Error): NormalizedReportError {
   }
 }
 
+function errorHeader(error: Error): string {
+  return statusText(stringifyValue(error.name), stringifyValue(error.message))
+}
+
 function formatErrorStackWithCauses(error: Error, seen: WeakSet<Error> = new WeakSet<Error>(), depth = 0): string {
   if (seen.has(error)) {
-    return `[Circular cause: ${statusText(error.name, error.message)}]`
+    return `[Circular cause: ${errorHeader(error)}]`
   }
   seen.add(error)
 
   // Joining several very long stacks can exceed the longest possible string.
-  const stack = shortenStack(error.stack ?? `${error.name}: ${error.message}`)
+  const stack = shortenStack(typeof error.stack === 'string' ? error.stack : errorHeader(error))
   if (error.cause === undefined) {
     return stack
   }

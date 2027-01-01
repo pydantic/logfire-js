@@ -778,10 +778,12 @@ it('masks button values with visible text settings on every element that has a b
 })
 
 it('masks the values of custom elements like those of inputs', async () => {
-  document.body.innerHTML = '<text-field type="password" value="sampleA" current-value="sampleB"></text-field><li value="3">visible</li>'
+  document.body.innerHTML =
+    '<text-field type="password" value="sampleA" current-value="sampleB" model-value="sampleF" modelvalue="sampleG"></text-field><li value="3">visible</li>'
   const act = () => {
     document.querySelector('text-field')?.setAttribute('value', 'sampleC')
     document.querySelector('text-field')?.setAttribute('current-value', 'sampleD')
+    document.querySelector('text-field')?.setAttribute('model-value', 'sampleH')
     document.body.insertAdjacentHTML('beforeend', '<text-field value="sampleE"></text-field>')
   }
   const masked = await recordUpload(act, { maskAllText: false })

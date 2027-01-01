@@ -1,11 +1,21 @@
-import { context as ContextAPI, propagation } from '@opentelemetry/api'
+import { context as ContextAPI, propagation, trace as TraceAPI } from '@opentelemetry/api'
+import type { LogRecord } from '@opentelemetry/api-logs'
 import { logs as LogsAPI } from '@opentelemetry/api-logs'
 import { InMemoryLogRecordExporter, LoggerProvider, SimpleLogRecordProcessor } from '@opentelemetry/sdk-logs'
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { afterEach, describe, expect, it } from 'vite-plus/test'
 
 import { configureLogfireApi, logfireApiConfig } from '../../logfireApiConfig'
-import { Case, ConfusionMatrixEvaluator, Contains, Dataset, Evaluator, waitForEvaluations, withOnlineEvaluation } from '../../evals'
+import {
+  Case,
+  ConfusionMatrixEvaluator,
+  Contains,
+  Dataset,
+  emitEvaluationResult,
+  Evaluator,
+  waitForEvaluations,
+  withOnlineEvaluation,
+} from '../../evals'
 import type { EvaluatorContext, EvaluatorOutput } from '../../evals'
 import { withExportScrubbing } from './withExportScrubbing'
 import { withMemoryLogExporter } from './withMemoryLogExporter'
@@ -87,7 +97,8 @@ describe('baggage on online evaluation records', () => {
     const { logs } = await runOnline(new Returns(() => ({ a: 1, b: 2, c: 3 })), 'out', { notes: manyMatches })
 
     expect(logs).toHaveLength(3)
-    expect(calls).toBe(303)
+    // One more for the marker that replaces the entry.
+    expect(calls).toBe(301)
   })
 
   it('applies a replacement from the scrubbing callback once', async () => {
@@ -110,12 +121,165 @@ describe('baggage on online evaluation records', () => {
     ])
   })
 
+  it('records the notes of the result, its baggage and its body in this order', async () => {
+    const { logs } = await runOnline(new Returns(() => ({ reason: 'a secret', value: 'a password' })), 'out', {
+      note: 'a cookie',
+      plan: 'pro',
+    })
+
+    expect(JSON.parse(logs[0]?.attributes['logfire.scrubbed'] as string)).toEqual([
+      { matched_substring: 'secret', path: ['attributes', 'gen_ai.evaluation.explanation'] },
+      { matched_substring: 'password', path: ['attributes', 'gen_ai.evaluation.score.label'] },
+      { matched_substring: 'cookie', path: ['attributes', 'note'] },
+      { matched_substring: 'password', path: ['log_body'] },
+    ])
+  })
+
+  it('uses scrubbing rules that change between two records', async () => {
+    let asked = 0
+    configureLogfireApi({
+      scrubbing: {
+        callback: () => {
+          asked += 1
+          if (asked === 2) {
+            configureLogfireApi({ scrubbing: { extraPatterns: ['gold'] } })
+          }
+          return undefined
+        },
+      },
+    })
+    const { logs } = await runOnline(new Returns(() => ({ a: 'a password', b: 'a password', c: 'x' })), 'out', { plan: 'gold plan' })
+
+    expect(logs.map((log) => log.attributes['plan'])).toEqual(Array.from({ length: 3 }, () => "[Scrubbed due to 'gold']"))
+  })
+
   it('keeps entries that the application declared safe', async () => {
     configureLogfireApi({ scrubbing: { safeKeys: ['user_session'] } })
 
     const { logs } = await runOnline(new Returns(() => 1), 'out', { user_session: 'abc' })
 
     expect(logs[0]?.attributes['user_session']).toBe('abc')
+  })
+})
+
+describe('online evaluation records with a logger provider that does not scrub', () => {
+  async function record(make: () => EvaluatorOutput, baggage: Record<string, string> = {}) {
+    const run = withOnlineEvaluation(async () => Promise.resolve('out'), { evaluators: [new Returns(make, 'check')], target: 'task' })
+    const active = propagation.createBaggage(Object.fromEntries(Object.entries(baggage).map(([key, value]) => [key, { value }])))
+    const { logs } = await withMemoryLogExporter(async () => {
+      await ContextAPI.with(propagation.setBaggage(ContextAPI.active(), active), async () => run())
+      await waitForEvaluations()
+    })
+    return logs[0]
+  }
+
+  it.each<[string, () => EvaluatorOutput, Record<string, string>]>([
+    ['a reason', () => ({ reason: 'the password is hunter2', value: true }), {}],
+    ['a label', () => 'the password is hunter2', {}],
+    ['a result name', () => ({ 'the password is hunter2': 1 }), {}],
+    ['baggage under a sensitive key', () => true, { password: 'hunter2' }],
+    ['baggage text', () => true, { note: 'the password is hunter2' }],
+    [
+      'an error message',
+      () => {
+        throw new Error('the password is hunter2')
+      },
+      {},
+    ],
+  ])('scrubs %s', async (_name, make, baggage) => {
+    const log = await record(make, baggage)
+
+    expect(JSON.stringify([log?.attributes, log?.body])).not.toContain('hunter2')
+    expect(JSON.parse(log?.attributes['logfire.scrubbed'] as string)).not.toEqual([])
+  })
+
+  it('scrubs evaluator arguments', async () => {
+    class Configured extends Returns {
+      override toJSON(): Record<string, unknown> {
+        return { api_key: 'hunter2', limit: 3 }
+      }
+    }
+    const run = withOnlineEvaluation(async () => Promise.resolve('out'), { evaluators: [new Configured(() => true)], target: 'task' })
+
+    const { logs } = await withMemoryLogExporter(async () => {
+      await run()
+      await waitForEvaluations()
+    })
+
+    expect(JSON.stringify(logs[0]?.attributes)).not.toContain('hunter2')
+    expect(logs[0]?.attributes['gen_ai.evaluation.evaluator.source']).toContain('limit')
+  })
+
+  it('keeps other values as they are', async () => {
+    const log = await record(() => ({ reason: 'too long', value: 0.5 }), { plan: 'pro' })
+
+    expect(log?.attributes).toMatchObject({
+      'gen_ai.evaluation.explanation': 'too long',
+      'gen_ai.evaluation.score.value': 0.5,
+      plan: 'pro',
+    })
+    expect(log?.body).toBe('evaluation: check=0.5')
+    expect(log?.attributes['logfire.scrubbed']).toBeUndefined()
+  })
+
+  it('exports sensitive values when scrubbing is off', async () => {
+    configureLogfireApi({ scrubbing: false })
+
+    const log = await record(() => ({ reason: 'the password is hunter2', value: true }), { password: 'hunter2' })
+
+    expect(log?.attributes).toMatchObject({ 'gen_ai.evaluation.explanation': 'the password is hunter2', password: 'hunter2' })
+  })
+
+  it('keeps the result when the baggage has more entries than a record can hold', async () => {
+    const numbered = Object.fromEntries(Array.from({ length: 180 }, (_, index) => [String(index), 'v']))
+
+    const log = await record(() => ({ reason: 'the password is hunter2', value: 0.5 }), { ...numbered, password: 'x' })
+
+    expect(Object.keys(log?.attributes ?? {})).toHaveLength(128)
+    expect(log?.attributes).toMatchObject({
+      '0': 'v',
+      'gen_ai.evaluation.name': 'check',
+      'gen_ai.evaluation.score.value': 0.5,
+      'gen_ai.evaluation.target': 'task',
+      'logfire.scrubbed': expect.any(String) as string,
+    })
+  })
+
+  it('keeps attributes that a logger adds next to numbered baggage', () => {
+    const received: unknown[] = []
+    const logger = {
+      emit: ({ attributes }: LogRecord) => {
+        Object.assign(attributes ?? {}, { region: 'eu' })
+        received.push(Object.keys(attributes ?? {}))
+      },
+      enabled: () => true,
+    }
+    LogsAPI.setGlobalLoggerProvider({ getLogger: () => logger })
+    try {
+      emitEvaluationResult(
+        { name: 'check', reason: null, source: { arguments: null, name: 'Check' }, value: 1 },
+        { baggageAttrs: { '7': 'seven' }, target: 'task' }
+      )
+    } finally {
+      LogsAPI.disable()
+    }
+
+    expect(received).toEqual([
+      [
+        'gen_ai.evaluation.name',
+        'gen_ai.evaluation.target',
+        'gen_ai.evaluation.evaluator.source',
+        'gen_ai.evaluation.score.value',
+        '7',
+        'region',
+      ],
+    ])
+  })
+
+  it('keeps numbered baggage that fits', async () => {
+    const log = await record(() => 1, { '7': 'seven', plan: 'pro' })
+
+    expect(log?.attributes).toMatchObject({ '7': 'seven', 'gen_ai.evaluation.name': 'check', plan: 'pro' })
   })
 })
 
@@ -167,6 +331,18 @@ describe('values exported away from the key that names them', () => {
     const { logs } = await runOnline(new Returns(() => ({ employee_ssn: { reason, value: true }, tone: { reason, value: true } })))
 
     expect(logs.map((log) => log.attributes['gen_ai.evaluation.explanation'])).toEqual(["[Scrubbed due to 'ssn']", reason])
+  })
+
+  it('keeps a value whose name the scrubber replaces', async () => {
+    const rename = (value: unknown): unknown =>
+      typeof value === 'object' && value !== null
+        ? Object.fromEntries(Object.entries(value).map(([key, entry]) => [key.replace('account 42', '[name]'), entry]))
+        : value
+    logfireApiConfig.scrubber = { SAFE_KEYS: [], scrubValue: (_path, value) => [rename(value) as typeof value, []] }
+
+    const { logs } = await runOnline(new Returns(() => ({ 'account 42': 'good' })))
+
+    expect(logs[0]?.attributes['gen_ai.evaluation.score.label']).toBe('good')
   })
 
   it('asks the scrubbing callback about the value itself', async () => {
@@ -320,6 +496,44 @@ describe('telemetry destinations', () => {
       expect(exporter.getFinishedSpans().map((span) => span.name)).toEqual(['execute {task}', 'case: {case_name}', 'evaluate {name}'])
     } finally {
       logfireApiConfig.tracerProvider = undefined
+    }
+  })
+
+  it('sends evaluator spans to the provider that the call started under', async () => {
+    const [first, next] = [new InMemorySpanExporter(), new InMemorySpanExporter()]
+    const install = (exporter: InMemorySpanExporter): void => {
+      TraceAPI.disable()
+      TraceAPI.setGlobalTracerProvider(new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] }))
+    }
+    let release = (): void => undefined
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let delivered = 0
+    const run = withOnlineEvaluation(async () => released, {
+      evaluators: [
+        new Returns(() => {
+          throw new Error('about the output')
+        }),
+      ],
+      sink: ({ failures }) => {
+        delivered += failures.length
+      },
+      target: 'task',
+    })
+    try {
+      install(first)
+      const call = run()
+      install(next)
+      release()
+      await call
+      await waitForEvaluations()
+
+      expect(first.getFinishedSpans().map((span) => span.name)).toEqual(['Calling task', 'evaluator: {evaluator_name}'])
+      expect(next.getFinishedSpans()).toEqual([])
+      expect(delivered).toBe(1)
+    } finally {
+      TraceAPI.disable()
     }
   })
 

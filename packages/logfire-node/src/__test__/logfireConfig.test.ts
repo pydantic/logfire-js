@@ -185,7 +185,7 @@ describe('logfire config', () => {
     configure({
       variables: localVariables,
     })
-    expect(logfireConfig.variables).toBe(localVariables)
+    expect(logfireConfig.variables).toEqual(localVariables)
 
     configure({ variables: false })
     expect(logfireConfig.variables).toBe(false)

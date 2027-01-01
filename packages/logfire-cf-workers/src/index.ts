@@ -78,10 +78,17 @@ function envString(env: Env, key: string): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value : undefined
 }
 
+// Reads each option by name: a spread would leave out the ones that a class defines as getters.
+function definedOptions<T extends object, K extends keyof T>(source: T, keys: readonly K[]): Pick<T, K> {
+  return Object.fromEntries(keys.map((key) => [key, source[key]]).filter(([, value]) => value !== undefined)) as Pick<T, K>
+}
+
+const BASE_OPTIONS = ['environment', 'fetch', 'handlers', 'instrumentation', 'propagator', 'sampling', 'scope', 'service'] as const
+
 // Read when the config function runs, after the inject snippet at the top of the bundle set the release.
 function withInjectedRelease(service: TraceConfig['service']): TraceConfig['service'] {
   const release = service.version === undefined ? readInjectedRelease() : undefined
-  return release === undefined ? service : { ...service, version: release }
+  return release === undefined ? service : { ...service, ...definedOptions(service, ['name', 'namespace']), version: release }
 }
 
 // The debug ID registry lives in this isolate's globalThis, so stamping must happen here rather than in a tail worker.
@@ -114,6 +121,7 @@ function getInProcessConfig(config: InProcessConfigOptions): (env: Env) => Trace
 
     return {
       ...config,
+      ...definedOptions(config, BASE_OPTIONS),
       additionalSpanProcessors,
       exporter: {
         headers: { Authorization: token },
@@ -133,6 +141,7 @@ export function getTailConfig(config: TailConfigOptions): (env: Env) => TraceCon
   return (_env: Env): TraceConfig => {
     return {
       ...config,
+      ...definedOptions(config, BASE_OPTIONS),
       exporter: new TailWorkerExporter(),
       idGenerator: new ULIDGenerator(),
       postProcessor: stampDebugIds,

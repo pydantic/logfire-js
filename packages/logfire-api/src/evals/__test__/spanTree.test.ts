@@ -4,7 +4,7 @@ import type { ReadableSpan } from '@opentelemetry/sdk-trace-base'
 import { trace as TraceAPI } from '@opentelemetry/api'
 import { describe, expect, it } from 'vite-plus/test'
 
-import { Case, Dataset, HasMatchingSpan, SpanTree, SpanTreeRecordingError } from '../../evals'
+import { Case, Dataset, getEvalsSpanProcessor, HasMatchingSpan, SpanTree, SpanTreeRecordingError } from '../../evals'
 import { withMemoryExporter } from './withMemoryExporter'
 
 const fakeSpan = (opts: {
@@ -26,6 +26,35 @@ const fakeSpan = (opts: {
     spanContext: () => ({ isRemote: false, spanId: opts.spanId, traceFlags: 1, traceId: 'trace000000000000000000000001' }),
     startTime: [0, (opts.startMs ?? 0) * 1_000_000],
   }) as unknown as ReadableSpan
+
+describe('buckets with an id', () => {
+  const step = (name: string): void => {
+    TraceAPI.getTracer('app').startSpan(name).end()
+  }
+
+  it('captures spans into the bucket that is open when they end', async () => {
+    const processor = getEvalsSpanProcessor()
+    const drained: string[][] = []
+    const drain = (): void => {
+      drained.push(processor.drainBucket('run').map((span) => span.name))
+    }
+
+    await withMemoryExporter(async () =>
+      processor.runWithBucket('run', async () => {
+        step('before')
+        processor.openBucket('run')
+        step('first')
+        drain()
+        step('between')
+        processor.openBucket('run')
+        step('second')
+        drain()
+      })
+    )
+
+    expect(drained).toEqual([['first'], ['second']])
+  })
+})
 
 describe('span tree capture + HasMatchingSpan', () => {
   it('captures user-task spans into ctx.spanTree and matches with HasMatchingSpan', async () => {

@@ -73,6 +73,17 @@ export interface CssUrlRules {
   elementReference: ElementReference
   /** Removes private parts from a URL that stays, and returns the same text when it has none. */
   cleanUrl?: (url: string) => string
+  /** Set when URLs are recorded as they are, apart from those longer than this. */
+  onlyLongerThan?: number
+}
+
+const RESOLVED_URL_PATTERN = /url\s*\(\s*["']?(?:[a-z][\d+.a-z-]*:)?\/\//iu
+// A quoted argument is a string, which the scanner checks by itself.
+const RESOLVED_ARGUMENT = /\s*(?:[a-z][\d+.a-z-]*:)?\/\//iuy
+
+// CSS reads U+0000 as U+FFFD, so a NUL before `data:` makes a relative path.
+function isEmbeddedData(url: string): boolean {
+  return EMBEDDED_DATA_PATTERN.test(trimUrlWhitespace(url.split('\0').join('\uFFFD')))
 }
 
 /** A range of stylesheet text, from `start` up to `end`, and the text that replaces it. */
@@ -97,7 +108,7 @@ export function maskCssImageUrls(css: string, placeholder: string, elementRefere
 }
 
 export function rewriteCssUrls(css: string, rules: CssUrlRules): string {
-  if (!mayHoldCssUrl(css)) {
+  if (!mayHoldCssUrl(css, rules)) {
     return css
   }
   if (!css.includes(SPLIT_MARKER)) {
@@ -114,12 +125,12 @@ export function rewriteCssUrls(css: string, rules: CssUrlRules): string {
  */
 export function rewriteCssParts(parts: readonly string[], rules: CssUrlRules): string[] {
   const css = parts.join('')
-  return mayHoldCssUrl(css) ? applyReplacements(parts, css, new CssUrlScanner(css, rules).scan()) : [...parts]
+  return mayHoldCssUrl(css, rules) ? applyReplacements(parts, css, new CssUrlScanner(css, rules).scan()) : [...parts]
 }
 
 /** Rewrite the value of one declaration, such as a `style.setProperty()` change. */
 export function rewriteCssDeclarationValue(property: string, value: string, rules: CssUrlRules): string {
-  if (!mayHoldCssUrl(value)) {
+  if (!mayHoldCssUrl(value, rules)) {
     return value
   }
   return applyReplacements([value], value, new CssUrlScanner(value, rules, property).scan())[0] ?? value
@@ -134,15 +145,15 @@ export function maskCssDeclarationValue(property: string, value: string, placeho
  * comments would change.
  */
 export function rewriteInlineStyle(css: string, rules: CssUrlRules, property?: string): string | undefined {
-  if (!mayHoldCssUrl(css)) {
+  if (!mayHoldCssUrl(css, rules)) {
     return css
   }
   const replacements = new CssUrlScanner(css, rules, property).scan()
   return replacements.every(({ comment }) => comment) ? applyReplacements([css], css, replacements)[0] : undefined
 }
 
-function mayHoldCssUrl(css: string): boolean {
-  return MAY_HOLD_URL_PATTERN.test(css)
+function mayHoldCssUrl(css: string, { onlyLongerThan = 0 }: CssUrlRules): boolean {
+  return css.length > onlyLongerThan && MAY_HOLD_URL_PATTERN.test(css)
 }
 
 function applyReplacements(parts: readonly string[], css: string, replacements: readonly CssReplacement[]): string[] {
@@ -396,9 +407,22 @@ class CssUrlScanner {
   // A comment loads nothing, but its text is stored, and playback does not need it.
   private emptyComment(start: number, end: number): void {
     const text = this.css.slice(start, end)
-    if (text !== '/**/' && (this.masks() || /[?@]/u.test(text))) {
+    if (text !== '/**/' && (this.masks() || this.mayHoldAddress(text))) {
       this.replacements.push({ comment: true, end, start, text: '/**/' })
     }
+  }
+
+  // rrweb also resolves `url()` in a comment and in the text of a string, so that can hold the page address.
+  private mayHoldAddress(text: string): boolean {
+    const { onlyLongerThan } = this.rules
+    return onlyLongerThan === undefined
+      ? /[?@]/u.test(text) || RESOLVED_URL_PATTERN.test(text)
+      : text.length > onlyLongerThan && /url\s*\(/iu.test(text)
+  }
+
+  private holdsResolvedUrl(text: string): boolean {
+    const holdsFunction = isEmbeddedData(text) ? RESOLVED_URL_PATTERN.test(text) : /url\s*\(/iu.test(text)
+    return holdsFunction && (this.masks() || this.mayHoldAddress(text))
   }
 
   private scanString(): void {
@@ -413,9 +437,7 @@ class CssUrlScanner {
     if (context !== 'url' && !keeps && !isUrlLike(text, context === 'value')) {
       return
     }
-    // rrweb also resolves `url()` in the text of a string, so that can hold the page address.
-    const holdsFunction = context === 'text' && !keeps && /url\s*\(/iu.test(text)
-    const kept = holdsFunction && (this.masks() || /[?@]/u.test(text)) ? undefined : this.keptUrl(text, keeps)
+    const kept = this.holdsResolvedUrl(text) ? undefined : this.keptUrl(text, keeps)
     if (kept === text) {
       return
     }
@@ -438,6 +460,9 @@ class CssUrlScanner {
       return
     }
     const name = this.consumeName()
+    if (name.toLowerCase().endsWith('url')) {
+      this.rejectCall()
+    }
     if (this.tokens === 0 && this.property === undefined) {
       const isEscaped = this.css.slice(start + 1, this.position) !== name
       this.atRule = { end: this.position, name: isEscaped ? '' : name.toLowerCase() }
@@ -477,7 +502,10 @@ class CssUrlScanner {
     }
     if (name.endsWith('url')) {
       // An escape or a missing space can join a word with `url`, which leaves an unquoted URL as text.
-      this.malformed ||= this.masks()
+      // The name of a custom function can end so without an escape, but rrweb resolves its argument too.
+      RESOLVED_ARGUMENT.lastIndex = this.position
+      this.malformed ||=
+        this.masks() || !name.startsWith('--') || this.css.slice(start, this.position).includes('\\') || RESOLVED_ARGUMENT.test(this.css)
     }
     this.push(')', this.functionContext(name), name === 'selector' || undefined)
   }
@@ -509,7 +537,9 @@ class CssUrlScanner {
       this.malformed = true
       return
     }
-    const kept = this.keptUrl(url, keeps)
+    // rrweb finds only a lowercase `url(`. In another spelling it resolves a `url()` inside the string.
+    const isOtherSpelling = !this.css.startsWith('url(', start)
+    const kept = isOtherSpelling && this.holdsResolvedUrl(url) ? undefined : this.keptUrl(url, keeps)
     if (kept !== url) {
       this.replacements.length = firstComment
       this.replace(start, this.position, `url(${quoteCss(kept ?? this.rules.placeholder ?? '')})`)
@@ -528,8 +558,7 @@ class CssUrlScanner {
 
   // Returns the URL to record in place of `url`, or undefined for the placeholder.
   private keptUrl(url: string, keeps: boolean): string | undefined {
-    // CSS reads U+0000 as U+FFFD, so a NUL before `data:` makes a relative path.
-    if (EMBEDDED_DATA_PATTERN.test(trimUrlWhitespace(url.split('\0').join('\uFFFD')))) {
+    if (isEmbeddedData(url)) {
       return url
     }
     const reference = this.masks() ? this.rules.elementReference(url) : undefined

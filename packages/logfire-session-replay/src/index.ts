@@ -822,6 +822,13 @@ function createActiveRuntime(options: {
       }
     }
 
+    const addQuietly = (tag: string, payload: unknown) => {
+      transport.addWithoutFlush(() => {
+        addCustomEvent(tag, payload)
+      })
+    }
+    const currentEmitter = () => (transport.isReadingCredentials() ? addQuietly : addCustomEvent)
+
     const handleError = (payload: { message: string; source?: string; stack?: string; timestamp?: number }) => {
       if (!isRuntimeActive()) {
         return
@@ -901,11 +908,19 @@ function createActiveRuntime(options: {
     })
 
     if (config.captureConsole) {
-      cleanup.push(captureConsole(addCustomEvent, { onError: config.onError }))
+      cleanup.push(
+        captureConsole(
+          (tag, payload) => {
+            currentEmitter()(tag, payload)
+          },
+          { onError: config.onError }
+        )
+      )
     }
     if (config.captureNetwork) {
       cleanup.push(
         captureNetwork(addCustomEvent, {
+          emitterForRequest: currentEmitter,
           ignoreUrlPatterns: config.ignoreUrlPatterns,
           now: config.now,
           onError: config.onError,

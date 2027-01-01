@@ -1,10 +1,9 @@
 /**
- * Per-task-run in-memory span exporter, gated on a context ID stored under the
+ * Per-task-run in-memory span exporter, gated on a bucket stored under the
  * current `AsyncLocalStorage` context.
  *
- * Each `Dataset.evaluate` case run installs a unique random context ID before
- * the user's task executes; only spans whose ancestry includes that ID get
- * captured. This lets concurrent cases (`maxConcurrency > 1`) keep separate
+ * Each `Dataset.evaluate` case run installs its own bucket before the user's
+ * task executes; only spans whose ancestry includes that bucket get captured. This lets concurrent cases (`maxConcurrency > 1`) keep separate
  * span trees.
  *
  * Mirrors pydantic-evals' `_context_in_memory_span_exporter.py`.
@@ -18,26 +17,49 @@ import { context as ContextAPI, createContextKey } from '@opentelemetry/api'
 import type { SpanTreeRecordingError } from './SpanTree'
 import { SpanTree } from './SpanTree'
 
-const CONTEXT_KEY = createContextKey('logfire.evals.exporter_context_id')
+const CONTEXT_KEY = createContextKey('logfire.evals.span_bucket')
 
-interface CaseBucket {
-  spans: ReadableSpan[]
+/**
+ * The spans captured for one call. The context of the call holds it, and nothing global does: a call that
+ * never settles, for example because its client disconnected, is then collected together with its spans.
+ */
+export interface SpanBucket {
+  /** Unset after the bucket was drained, when spans that are still open have nowhere to go. */
+  readonly spans: ReadableSpan[] | undefined
+}
+
+interface OwnedSpanBucket extends SpanBucket {
+  spans: ReadableSpan[] | undefined
+}
+
+export function createSpanBucket(): OwnedSpanBucket {
+  return { spans: [] }
+}
+
+/** Return the captured spans and stop the capture. */
+export function drainSpanBucket(bucket: OwnedSpanBucket): ReadableSpan[] {
+  const spans = bucket.spans ?? []
+  bucket.spans = undefined
+  return spans
+}
+
+/** Run `fn` in a context that captures the spans started inside into `bucket`. */
+export function runWithSpanBucket<R>(bucket: SpanBucket, fn: () => R): R {
+  return ContextAPI.with(ContextAPI.active().setValue(CONTEXT_KEY, bucket), fn)
 }
 
 /**
- * `SpanProcessor` that snapshots ended spans into per-context-id buckets.
- * Each `Dataset.evaluate` case allocates a bucket, runs the user's task with
- * the bucket's ID set on the active OTel context, then drains the bucket and
- * builds a `SpanTree`.
+ * `SpanProcessor` that adds ended spans to the bucket of the call that started them.
  */
 export class EvalsSpanProcessor implements SpanProcessor {
-  private readonly buckets = new Map<string, CaseBucket>()
+  private readonly buckets = new Map<string, OwnedSpanBucket>()
+  private readonly bucketOfSpan = new WeakMap<ReadableSpan, SpanBucket>()
 
   /** Pop and return the spans captured for a bucket. */
   drainBucket(id: string): ReadableSpan[] {
     const bucket = this.buckets.get(id)
     this.buckets.delete(id)
-    return bucket?.spans ?? []
+    return bucket === undefined ? [] : drainSpanBucket(bucket)
   }
 
   async forceFlush(): Promise<void> {
@@ -45,37 +67,33 @@ export class EvalsSpanProcessor implements SpanProcessor {
   }
 
   onEnd(span: ReadableSpan): void {
-    const id = (span as ReadableSpan & { [EXPORTER_ID_SYMBOL]?: string })[EXPORTER_ID_SYMBOL]
-    if (id === undefined) {
-      return
-    }
-    const bucket = this.buckets.get(id)
-    if (bucket === undefined) {
-      return
-    }
-    bucket.spans.push(span)
+    this.bucketOfSpan.get(span)?.spans?.push(span)
+    this.bucketOfSpan.delete(span)
   }
 
-  // The processor needs to receive `onStart` to capture the parent context's
-  // exporter ID at span start (since by `onEnd` the active context may have
-  // changed). We stash the ID on the span via a non-enumerable symbol so it
-  // survives until export.
+  // By `onEnd` the active context may have changed.
   onStart(span: ReadableSpan, parentContext: Context): void {
-    const id = parentContext.getValue(CONTEXT_KEY) as string | undefined
-    if (id !== undefined) {
-      Object.defineProperty(span, EXPORTER_ID_SYMBOL, { configurable: true, enumerable: false, value: id, writable: true })
+    const bucket = parentContext.getValue(CONTEXT_KEY) as SpanBucket | undefined
+    if (bucket !== undefined) {
+      this.bucketOfSpan.set(span, bucket)
     }
   }
 
-  /** Allocate a fresh bucket and return its ID. */
+  /** Allocate a bucket that this processor holds until `drainBucket(id)`. */
   openBucket(id: string): void {
-    this.buckets.set(id, { spans: [] })
+    this.buckets.set(id, createSpanBucket())
   }
 
-  /** Wrap `fn` in a context that carries `bucketId`, so any spans started inside are captured. */
-  runWithBucket<R>(bucketId: string, fn: () => Promise<R> | R): Promise<R> | R {
-    const ctx = ContextAPI.active().setValue(CONTEXT_KEY, bucketId)
-    return ContextAPI.with(ctx, fn)
+  /** Wrap `fn` in a context that carries the bucket, so any spans started inside are captured. */
+  runWithBucket<R>(id: string, fn: () => Promise<R> | R): Promise<R> | R {
+    const { buckets } = this
+    const current: SpanBucket = {
+      // The bucket can be opened or replaced while `fn` runs.
+      get spans() {
+        return buckets.get(id)?.spans
+      },
+    }
+    return runWithSpanBucket(current, fn)
   }
 
   async shutdown(): Promise<void> {
@@ -83,8 +101,6 @@ export class EvalsSpanProcessor implements SpanProcessor {
     return Promise.resolve()
   }
 }
-
-const EXPORTER_ID_SYMBOL = Symbol.for('logfire.evals.exporterId')
 
 let singleton: EvalsSpanProcessor | null = null
 

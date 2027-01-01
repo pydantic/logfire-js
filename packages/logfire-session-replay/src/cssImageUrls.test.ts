@@ -6,7 +6,9 @@ import { cleanStylesheetUrl, cssElementReference } from './privacy'
 const masked = 'url("MASKED")'
 
 function mask(css: string): string {
-  return maskCssImageUrls(css, 'MASKED', (url) => cssElementReference(url, 'https://app.test/org/live?tab=1#top'))
+  return maskCssImageUrls(css, 'MASKED', (url) =>
+    cssElementReference(url, [/.+/u], 'https://app.test/org/live?tab=1#top', undefined, (id) => id !== 'top')
+  )
 }
 
 describe('maskCssImageUrls', () => {
@@ -265,6 +267,14 @@ describe('rewriteCssUrls without a placeholder', () => {
     expect(clean('.a{background:url(https://alice:marker@app.test/a.png)}')).toBe('.a{background:url("https://app.test/a.png")}')
     expect(clean('.a{content:"url(https://app.test/reset?token=marker&next=/a.png)"}')).toBe('.a{content:""}')
     expect(clean('/* url(https://app.test/reset?token=marker&next=/a.png) */')).toBe('/**/')
+  })
+
+  it('drops a value where an escape joins a word with a resolved URL', () => {
+    expect(clean('.a{color:red;background:re\\64 url(https://alice:marker@app.test/a.png)}')).toBe('.a{color:red;background:!}')
+    expect(clean('.a{--x:--a\\64 url(https://alice:marker@app.test/a.png)}')).toBe('.a{--x:!}')
+    expect(clean('.a{width:--my-url(https://app.test/1px)}')).toBe('.a{width:!}')
+    expect(clean('.a{width:--my-url("https://cdn.test/a.png")}')).toBe('.a{width:--my-url("https://cdn.test/a.png")}')
+    expect(clean('.a{width:--my-url(1px)}')).toBe('.a{width:--my-url(1px)}')
   })
 
   it('keeps embedded content of any length', () => {

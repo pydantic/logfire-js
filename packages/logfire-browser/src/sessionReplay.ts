@@ -5,6 +5,7 @@ import { ATTRIBUTES_SDK_INTERNAL_KEY, Level, logfireApiConfig, markSdkInternalEr
 import type { BaseScrubber } from 'logfire'
 import type { BrowserSessionManager, BrowserUser } from './browserSession'
 import type { BrowserMetricsOptions } from './browserMetrics'
+import { callHeaderCallback } from './headerCallbacks'
 import { assertBrowserReplayUrl, createTelemetryUrlPatterns } from './telemetryUrls'
 
 import type { SessionReplayConfig as PeerSessionReplayConfig } from '@pydantic/logfire-session-replay'
@@ -99,13 +100,29 @@ export interface BrowserSessionReplayOptions {
   replayUrl: string
   /**
    * Headers added to each replay upload. Direct Logfire ingest uses the same
-   * restricted frontend application headers as traces and metrics.
+   * restricted frontend application headers as traces and metrics. When the
+   * headers belong to an account, the rule for `token` applies to them too.
    */
   headers?: () => MaybePromise<Record<string, string>>
   /**
    * Convenience token source. A non-empty value removes any case-insensitive
    * Authorization entry returned by `headers`, then sets `Authorization: Bearer`.
    * Only restricted frontend application tokens are safe in browsers.
+   *
+   * A function is read at each upload, after the events were recorded. Replay
+   * cannot tell a new account from a refreshed token. So when the token depends
+   * on the account, also return an id from `rum.session.getUser` (or from
+   * `getDistinctId`, when `getUser` is not set) that changes at the same time as
+   * the token. If they cannot change at the same time, await `stop()` before
+   * either changes, because the last upload reads the token too, and start replay
+   * again after both have changed. Do so before a sign-out as well: a sign-out
+   * keeps the recorded events. Replay starts again only with a new `configure()`.
+   *
+   * Replay cannot recognize a request that continues after the function returns,
+   * such as a token refresh in the background. Add its address to
+   * `ignoreUrlPatterns`, or an idle page can keep uploading. With version 0.16.0
+   * or earlier of the replay package, add the address of every request that the
+   * function makes. This applies to `headers` too.
    */
   token?: string | (() => MaybePromise<string>)
   /**
@@ -315,10 +332,12 @@ function createReplayConfig(
     config.scrubber = adapter
   }
   if (options.headers !== undefined) {
-    config.headers = options.headers
+    const { headers } = options
+    config.headers = (): MaybePromise<Record<string, string>> => callHeaderCallback(headers)
   }
   if (options.token !== undefined) {
-    config.token = options.token
+    const { token } = options
+    config.token = typeof token === 'function' ? (): MaybePromise<string> => callHeaderCallback(token) : token
   }
   if (options.sessionSampleRate !== undefined) {
     config.sessionSampleRate = options.sessionSampleRate

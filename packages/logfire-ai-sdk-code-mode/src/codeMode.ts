@@ -33,9 +33,10 @@ import type { CodeModeLimits, ResolvedLimits } from './limits'
 import type { StartedCall } from './values'
 
 import { decideApproval } from './approval'
-import { sandboxError, traceError, validate, validationMessage } from './errors'
+import { canCopy, sandboxError, traceError, validate, validationMessage } from './errors'
 import { resolveLimits } from './limits'
 import { pyIsBuiltin } from './python'
+import { argumentMemory, copiedKeyMemory, HeldResults, memoryLimit } from './heldResult'
 import { CODE_DESCRIPTION, osRestriction, RESTART_DESCRIPTION, RUN_CODE_TOOL_NAME, runCodeDescription } from './prompt'
 import { toolStubs } from './stubs'
 import {
@@ -47,6 +48,7 @@ import {
   fromSandbox,
   MAX_DEPTH,
   preview,
+  recordFrom,
   unsupportedInput,
   ValueTooDeepError,
   ValueTooLargeError,
@@ -242,7 +244,7 @@ function schemaArgNames(kwargs: Record<string, unknown>, renamed: ReadonlyMap<st
   if (renamed === undefined) {
     return kwargs
   }
-  return Object.fromEntries(Object.entries(kwargs).map(([key, value]) => [renamed.get(key) ?? key, value]))
+  return recordFrom(Object.entries(kwargs).map(([key, value]) => [renamed.get(key) ?? key, value]))
 }
 
 function toolInputTooLarge(name: string, maxBytes: number): string {
@@ -362,6 +364,16 @@ class Slots {
   }
 }
 
+function deliveryTooLarge(name: string, isAlone: boolean): Error {
+  const [others, advice] = isAlone
+    ? ['', 'Request less data.']
+    : [' together with the other results that arrived at the same time', 'Wait for fewer calls at a time, or request less data.']
+  return pythonError(
+    'RuntimeError',
+    `The result of ${name}() needs too much memory${others}. The call ran, so do not repeat it to get the same result. ${advice}`
+  )
+}
+
 // A collector that throws poisons the session when it fails during a host call (Monty 1.4.0), so this one only
 // stops collecting at the cap.
 class PrintCapture {
@@ -416,6 +428,7 @@ class Snippet {
   deadline = Number.POSITIVE_INFINITY
   callCount = 0
   toolBytes = 0
+  argumentMemory = 0
   pendingSleeps = 0
   budgetExhausted = false
   stopped: StopReason | undefined
@@ -423,11 +436,33 @@ class Snippet {
   private timer: NodeJS.Timeout | undefined
   readonly id: string
   readonly limits: ResolvedLimits
+  readonly results: HeldResults
 
   constructor(id: string, limits: ResolvedLimits) {
     this.id = id
+    this.results = new HeldResults(memoryLimit(limits), deliveryTooLarge)
     this.limits = limits
     this.printed = new PrintCapture(limits.outputBytes)
+  }
+
+  /** Counts host memory for the arguments of a call until the call ends, which gives back `held.bytes`. */
+  holdArguments(held: { bytes: number }, bytes: number, pythonName: string): void {
+    if (this.argumentMemory + bytes > memoryLimit(this.limits)) {
+      throw pythonError(
+        'RuntimeError',
+        this.argumentMemory === held.bytes
+          ? `The arguments to ${pythonName}() need too much memory, so it did not run. Pass less data.`
+          : `The arguments to ${pythonName}() need too much memory together with those of the calls that are still running, so it did not run. ` +
+              'Wait for some calls before starting others, or pass less data.'
+      )
+    }
+    this.argumentMemory += bytes
+    held.bytes += bytes
+  }
+
+  releaseArguments(held: { bytes: number }, bytes: number): void {
+    this.argumentMemory -= bytes
+    held.bytes -= bytes
   }
 
   /** Starts the clock once the session is ready, so a slow checkout does not count against the code's time. */
@@ -1006,11 +1041,14 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
       Object.keys(this.options.tools).map((toolName) => {
         const pythonName = this.pythonNames.get(toolName) ?? toolName
         const call = async (...args: unknown[]): Promise<unknown> => {
+          const held = { bytes: 0 }
           try {
-            return await this.callTool(toolName, pythonName, args, snippet, toolOptions)
+            return await this.callTool(toolName, pythonName, args, snippet, toolOptions, held)
           } catch (error) {
             // Every error leaves through here, also one that a schema or an onToolError function throws.
             throw sandboxError(error, this.errorBytes)
+          } finally {
+            snippet.releaseArguments(held, held.bytes)
           }
         }
         // Monty finds the function by this name again when code uses a tool as a value, such as `f = search`.
@@ -1031,7 +1069,8 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
     pythonName: string,
     args: unknown[],
     snippet: Snippet,
-    toolOptions: ToolExecutionOptions<unknown>
+    toolOptions: ToolExecutionOptions<unknown>,
+    held: { bytes: number }
   ): Promise<unknown> {
     const { limits } = this
     const target = this.options.tools[toolName] as TOOLS[string]
@@ -1053,10 +1092,11 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
     const toolCallId = `${snippet.id}__${String(snippet.callCount)}`
     const kwargs = schemaArgNames(keywordArguments(pythonName, args, limits.toolInputBytes), this.schemaArgNames.get(pythonName))
 
-    const inputBytes = byteLength(JSON.stringify(kwargs))
-    if (inputBytes > limits.toolInputBytes) {
+    const inputJson = JSON.stringify(kwargs)
+    if (byteLength(inputJson) > limits.toolInputBytes) {
       throw pythonError('ValueError', toolInputTooLarge(pythonName, limits.toolInputBytes))
     }
+    const inputBytes = byteLength(inputJson)
     if (snippet.toolBytes + inputBytes > limits.toolBytes) {
       snippet.budgetExhausted = true
       throw pythonError(
@@ -1064,6 +1104,9 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
         `The arguments to ${pythonName}() need more than ${toolBytesLeft(limits.toolBytes)}, so it did not run. ${USE_FEWER_BYTES}`
       )
     }
+    // Before the validation, because calls that validate at the same time all have their copy before any of them ends.
+    const copyMemory = canCopy(target.inputSchema) ? copiedKeyMemory(inputJson) : 0
+    snippet.holdArguments(held, argumentMemory(inputJson) + copyMemory, pythonName)
     snippet.toolBytes += inputBytes
     const unsupported = unsupportedInput(kwargs)
     if (unsupported !== undefined) {
@@ -1074,6 +1117,9 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
       throw pythonError('ValueError', `Invalid arguments for ${pythonName}(): ${validated.message}`)
     }
     const input = validated.value
+    if (input === kwargs) {
+      snippet.releaseArguments(held, copyMemory)
+    }
     const contexts = this.nestedContexts(toolOptions.context)
     // Own properties only, as the AI SDK reads them: a tool named `toString` must not get Object.prototype's.
     let toolContext: unknown = contexts !== undefined && Object.hasOwn(contexts, toolName) ? contexts[toolName] : undefined
@@ -1184,9 +1230,8 @@ class CodeModeRuntime<TOOLS extends ToolSet, RUNTIME_CONTEXT> implements CodeMod
             )
           }
           snippet.toolBytes += byteLength(json)
-          const result = JSON.parse(json) as unknown
-          record.outputPreview = preview(result)
-          return result
+          record.outputPreview = preview(JSON.parse(json))
+          return snippet.results.hold(json, pythonName)
         }
       )
     } catch (error) {

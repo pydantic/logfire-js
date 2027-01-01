@@ -66,7 +66,7 @@ npx logfire init use --name my-project
 2. `LOGFIRE_TOKEN`
 3. Local project credentials from `dataDir`, `LOGFIRE_CREDENTIALS_DIR`, or `.logfire`
 
-If local credentials supply the token, their `logfire_api_url` is also used as the base URL unless `advanced.baseUrl` or `LOGFIRE_BASE_URL` overrides it. A self-hosted `logfire_api_url` is also used for the managed variables API key; with a cloud one, the region in the API key decides. Browser and Cloudflare packages do not read local credential files.
+If local credentials supply the token, their `logfire_api_url` is also used as the base URL unless `advanced.baseUrl` or `LOGFIRE_BASE_URL` overrides it. A self-hosted `logfire_api_url` is also used for the managed variables API key, also with `sendToLogfire: false`; with a cloud one, the region in the API key decides. Browser and Cloudflare packages do not read local credential files.
 
 In Node.js, `token` can also be a function when credentials rotate:
 

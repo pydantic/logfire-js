@@ -47,7 +47,7 @@ import { logfireConfig } from './logfireConfig'
 import { logfireLogRecordProcessor } from './logsExporter'
 import { NoExtractPropagator } from './noExtractPropagator'
 import { periodicMetricReader } from './metricExporter'
-import { RuntimeScope, ScopedLogRecordProcessor, ScopedSpanProcessor } from './runtimeScope'
+import { RuntimeScope, ScopedLogRecordProcessor, scopeMeterProvider, ScopedSpanProcessor } from './runtimeScope'
 import { logfireSpanProcessor } from './traceExporter'
 import { removeEmptyKeys } from './utils'
 
@@ -87,7 +87,15 @@ const METRICS_ONLY_INSTRUMENTATIONS = new Set([
   '@opentelemetry/instrumentation-host-metrics',
   '@opentelemetry/instrumentation-runtime-node',
 ])
-const UNDICI_INSTRUMENTATION = '@opentelemetry/instrumentation-undici'
+/**
+ * What makes an instrumentation ignore new outgoing requests. disable() would do more: undici would drop the
+ * events that end the spans of the requests in progress, and http would no longer apply the application's
+ * settings to incoming requests, such as leaving everything in an ignored request untraced.
+ */
+const IGNORE_OUTGOING_REQUESTS = new Map<string, Record<string, unknown>>([
+  ['@opentelemetry/instrumentation-http', { ignoreOutgoingRequestHook: () => true }],
+  ['@opentelemetry/instrumentation-undici', { enabled: false }],
+])
 
 interface ActiveRuntime {
   /** The propagator the application had registered, which goes back when this runtime releases its own. */
@@ -97,8 +105,8 @@ interface ActiveRuntime {
   instrumentations: Set<Instrumentation>
   logRecordProcessors: LogRecordProcessor[]
   metricReaders: MetricReader[]
-  /** Those that ignore new requests during the flush, with the `enabled` setting to put back. */
-  pausedInstrumentations: Map<Instrumentation, boolean>
+  /** Those that ignore new outgoing requests during the flush, with the settings to put back. */
+  pausedInstrumentations: Map<Instrumentation, Record<string, unknown>>
   processListeners: Partial<ProcessListeners> | undefined
   scope: RuntimeScope
   sdk: NodeSDK
@@ -140,16 +148,18 @@ function isMetricsOnly(instrumentation: Instrumentation): boolean {
   return METRICS_ONLY_INSTRUMENTATIONS.has(instrumentation.instrumentationName)
 }
 
-/** Leaves what only finishes earlier work: no instrumentation starts a span after this. */
+/** Leaves what finishes earlier work and what handles incoming requests. */
 function stopNewInstrumentationSpans(runtime: ActiveRuntime): void {
   for (const instrumentation of runtime.instrumentations) {
-    if (instrumentation.instrumentationName === UNDICI_INSTRUMENTATION) {
+    const ignoring = IGNORE_OUTGOING_REQUESTS.get(instrumentation.instrumentationName)
+    if (ignoring !== undefined) {
       safelyDisable(() => {
-        const config = instrumentation.getConfig()
-        // disable() would also drop the events that end the spans of the requests in progress. This setting is
-        // read for new requests only.
-        instrumentation.setConfig({ ...config, enabled: false })
-        runtime.pausedInstrumentations.set(instrumentation, config.enabled !== false)
+        const config = instrumentation.getConfig() as Record<string, unknown>
+        instrumentation.setConfig({ ...config, ...ignoring })
+        runtime.pausedInstrumentations.set(
+          instrumentation,
+          Object.fromEntries(Object.keys(ignoring).map((setting) => [setting, config[setting]]))
+        )
       })
     }
   }
@@ -161,9 +171,9 @@ function stopNewInstrumentationSpans(runtime: ActiveRuntime): void {
 
 /** Disables all but the metrics-only instrumentations, which the last metric collection still needs. */
 function releaseInstrumentations(runtime: ActiveRuntime, retainedInstrumentations?: ReadonlySet<Instrumentation>): void {
-  for (const [instrumentation, enabled] of runtime.pausedInstrumentations) {
+  for (const [instrumentation, settings] of runtime.pausedInstrumentations) {
     safelyDisable(() => {
-      instrumentation.setConfig({ ...instrumentation.getConfig(), enabled })
+      instrumentation.setConfig({ ...instrumentation.getConfig(), ...settings })
     })
   }
   runtime.pausedInstrumentations.clear()
@@ -457,6 +467,8 @@ async function shutdownRuntime(runtime: ActiveRuntime, options: ShutdownRuntimeO
         throw new AggregateError(errors, 'logfire SDK: shutdown failed')
       }
     } finally {
+      // An exporter that ran out of time still retries, and the caller may change accounts from here on.
+      runtime.scope.fixCredentials()
       disableInstrumentations(runtime)
       if (activeRuntime === runtime) {
         activeRuntime = undefined
@@ -707,6 +719,7 @@ function startRuntime(fleet: FleetHook | undefined): void {
   // without throwing): last-configure-wins is the accepted policy even when the
   // host app pre-registered its own globals — see PRP 032, Unknowns & Risks.
   globalsRegistrant = runtime
+  const earlierMeterProvider = metrics.getMeterProvider()
   if (!logfireConfig.distributedTracing) {
     propagation.disable()
   }
@@ -717,6 +730,11 @@ function startRuntime(fleet: FleetHook | undefined): void {
     if (displacedPropagator !== undefined && registeredPropagator() === undefined) {
       propagation.setGlobalPropagator(displacedPropagator)
     }
+  }
+  const meterProvider = metrics.getMeterProvider()
+  // Not one that the application registered first, which the API keeps.
+  if (meterProvider !== earlierMeterProvider) {
+    scopeMeterProvider(meterProvider, scope)
   }
   // A disabled SDK never shuts its processors down, so they stay with the configuration that used them before.
   if (!getBooleanFromEnv('OTEL_SDK_DISABLED')) {

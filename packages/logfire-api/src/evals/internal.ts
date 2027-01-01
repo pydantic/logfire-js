@@ -41,7 +41,7 @@ const LEVEL_INFO = 9
 // Don't cache — `getTracer()` returns a ProxyTracer that delegates to the
 // current global provider. Caching would break if the provider is swapped
 // (e.g. between tests).
-function getEvalsTracer(): Tracer {
+export function getEvalsTracer(): Tracer {
   return (logfireApiConfig.tracerProvider ?? TraceAPI).getTracer(EVALS_OTEL_SCOPE)
 }
 
@@ -56,6 +56,8 @@ interface EvalsSpanOptions {
   spanName?: string
   spanType?: 'log' | 'span'
   tags?: string[]
+  /** Defaults to the tracer of the current configuration. */
+  tracer?: Tracer
 }
 
 /**
@@ -82,36 +84,41 @@ export function evalsSpan<R>(msgTemplate: string, opts: EvalsSpanOptions, callba
     [ATTRIBUTES_TAGS_KEY]: Array.from(new Set(tags).values()),
   }
   beginScrubbedSpan(spanAttributes)
-  return getEvalsTracer().startActiveSpan(opts.spanName ?? msgTemplate, { attributes: spanAttributes }, ctx, (span: Span) => {
-    recordScrubbedAttributes(span, spanAttributes)
-    attributesOfSpan.set(span, { ...attributes, ...extraAttributes })
-    let result: R
-    try {
-      result = callback(span)
-    } catch (err) {
-      recordEvalsException(span, err)
+  return (opts.tracer ?? getEvalsTracer()).startActiveSpan(
+    opts.spanName ?? msgTemplate,
+    { attributes: spanAttributes },
+    ctx,
+    (span: Span) => {
+      recordScrubbedAttributes(span, spanAttributes)
+      attributesOfSpan.set(span, { ...attributes, ...extraAttributes })
+      let result: R
+      try {
+        result = callback(span)
+      } catch (err) {
+        recordEvalsException(span, err)
+        span.end()
+        throw err
+      }
+      if (result instanceof Promise) {
+        // We can't return synchronously here because the promise chain captures
+        // the span's lifetime. Cast through unknown to satisfy TS — the caller
+        // already knows R is a Promise type.
+        return (result as Promise<unknown>).then(
+          (v: unknown) => {
+            span.end()
+            return v
+          },
+          (err: unknown) => {
+            recordEvalsException(span, err)
+            span.end()
+            throw err
+          }
+        ) as R
+      }
       span.end()
-      throw err
+      return result
     }
-    if (result instanceof Promise) {
-      // We can't return synchronously here because the promise chain captures
-      // the span's lifetime. Cast through unknown to satisfy TS — the caller
-      // already knows R is a Promise type.
-      return (result as Promise<unknown>).then(
-        (v: unknown) => {
-          span.end()
-          return v
-        },
-        (err: unknown) => {
-          recordEvalsException(span, err)
-          span.end()
-          throw err
-        }
-      ) as R
-    }
-    span.end()
-    return result
-  })
+  )
 }
 
 /**

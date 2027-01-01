@@ -145,6 +145,34 @@ change of user. To keep the last events of a user who
 signs out, call `await replay.flush()` before you change the user or the
 credentials.
 
+Replay reads `headers` and a `token` function when it sends a chunk, not when it
+records the events, and it cannot tell the token of another account from a
+refreshed token.
+
+A request or console message that starts while replay waits for these callbacks is
+recorded, but it waits for the next upload instead of scheduling one. Otherwise a
+callback that requests a token would cause the next upload itself. Replay cannot
+recognize work that a callback leaves running after it returns, such as a token
+refresh in the background, or a change that it makes to the page. Add the address of
+such a request to `ignoreUrlPatterns`, or an idle page can keep uploading.
+
+If the credentials depend on the user or the tenant:
+
+- Set `getUser`, or `getDistinctId` if you do not use `getUser`. Without them, events
+  that were recorded for one account can be sent with the credentials of the next one.
+  While `getUser` returns a user, only the ID of that user counts.
+- Return an ID that changes whenever the credentials change to another account. If one
+  user can switch tenant, include the tenant in the ID, such as `acme:42`.
+- Change the ID and the credentials at the same time. If the credentials change first,
+  events of the earlier account are sent with the new credentials. If the ID changes
+  first, events of the new account are sent with the old credentials.
+- If you cannot return such an ID, or cannot change both at the same time, call
+  `await replay.stop()` before either changes. After both have changed, start replay
+  again with a new `startSessionReplay()` call. Do the same for a sign-out if the
+  credentials change then, because a sign-out keeps the recorded events. `flush()`
+  is not sufficient: replay that waits for an error, or for `minSessionDurationMs`,
+  keeps its buffer.
+
 ## Startup Errors
 
 `startSessionReplay()` throws when the recorder cannot start on the page.
@@ -326,8 +354,9 @@ and the text of options without explicit values. Button, submit, and reset
 input labels follow `maskAllText`, which also defaults to true.
 
 Custom elements such as `<text-field>` follow the same setting: replay masks
-their `value` and `current-value` attributes. This also applies to components
-that use `value` for something else, such as a progress bar. A custom element
+their `value`, `current-value`, `model-value`, and `modelvalue` attributes. This
+also applies to components that use `value` for something else, such as a progress
+bar. Use `blockSelector` for a component that writes typed text to another attribute. A custom element
 with `type` set to `button`, `submit`, or `reset` follows `maskAllText`.
 
 Input masking hides checked states and direct interactions with radio
@@ -473,8 +502,10 @@ rrweb resolves relative URLs in a stylesheet against the page address. Where a
 pattern in `redactUrlPatterns` matches, the recorder removes the credentials and
 the query that such a URL takes over from the page. A query of the URL's own, such
 as `?v=4`, stays, because the font or stylesheet can depend on it. Replay removes
-a query when it cannot tell where it comes from: when it holds a `/`, or when the
-URL has the origin of the page and the page query starts with the same text.
+a query that holds a `/`. If the query of the page, of its base address, or of a
+recorded frame holds a `/`, replay also removes the query of a URL with the same path,
+because it can come from that address. A query that stays is recorded as the
+stylesheet has it, whatever the page query is.
 `transformUrl` also runs on the stylesheet URLs that are kept.
 
 Paths can also carry private values, such as reset tokens or email addresses.
@@ -495,7 +526,8 @@ Use `blockSelector` to omit entire DOM subtrees. Set `maskAllText: false` only
 when visible text recording is acceptable; `maskTextSelector` can then retain
 selective text masking. Set `captureConsole: true` only after auditing console
 arguments. An explicit `redactUrlPatterns: []` restores raw captured page,
-network, and navigation URLs. `captureNetwork` and `captureNavigation` can
+network, and navigation URLs, except that URLs longer than 4,096 characters still
+keep only the scheme. `captureNetwork` and `captureNavigation` can
 disable those capture classes completely.
 
 Text attribute masking applies only with `maskAllText: true`; a selective

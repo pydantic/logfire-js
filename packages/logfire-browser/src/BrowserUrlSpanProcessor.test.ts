@@ -124,6 +124,18 @@ describe('BrowserUrlSpanProcessor', () => {
     expect(parse.mock.calls.length + stringify.mock.calls.length).toBe(2)
   })
 
+  it('replaces the message when a value is nested too deeply to read', () => {
+    const depth = 20_000
+    const attributes = {
+      'logfire.msg': 'opened page',
+      'logfire.msg_template': 'opened {data.url.href}',
+      data: `{"url":{"href":${'['.repeat(depth)}"page"${']'.repeat(depth)}}}`,
+    }
+    const span = { attributes, events: [], links: [] } as unknown as Span
+    new BrowserUrlSpanProcessor().onStart(span, ROOT_CONTEXT)
+    expect(attributes['logfire.msg']).toBe('opened {data.url.href}')
+  })
+
   it('applies the policy to the text inside a list or an object under a URL name', () => {
     const request = JSON.stringify({
       'avatar.url': { alt: 'Why? See https://u:p@a.example/?q=1', small: 'https://a.example/s?q=1', sizes: [{ large: '/l#top' }] },

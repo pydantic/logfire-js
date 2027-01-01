@@ -4,14 +4,18 @@ import type { SpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { trace } from '@opentelemetry/api'
 import { getNodeAutoInstrumentations } from '@opentelemetry/auto-instrumentations-node'
 import type { Instrumentation } from '@opentelemetry/instrumentation'
+import type http from 'node:http'
+import { createRequire } from 'node:module'
+import type { AddressInfo } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
-import { configure, forceFlush, shutdown, span } from '../index'
+import { configure, forceFlush, info, shutdown, span } from '../index'
 import type { LoopbackCollector } from './loopbackCollector'
 import { clearTelemetryEnv, startCollector } from './loopbackCollector'
 
 const RUNTIME_NODE = '@opentelemetry/instrumentation-runtime-node'
+const HTTP = '@opentelemetry/instrumentation-http'
 const UNDICI = '@opentelemetry/instrumentation-undici'
 const RUNTIME_GAUGES = ['nodejs.eventloop.utilization', 'nodejs.eventloop.time', 'v8js.memory.heap.used']
 // Only a finished client span has it; the pending span sent at its start does not.
@@ -24,7 +28,7 @@ function sendingTo(collector: LoopbackCollector) {
   return { ...common, advanced: { baseUrl: collector.url, processHooks: false }, token: 'token' }
 }
 
-function instrumentation(name: typeof RUNTIME_NODE | typeof UNDICI): Instrumentation {
+function instrumentation(name: typeof HTTP | typeof RUNTIME_NODE | typeof UNDICI): Instrumentation {
   const automatic = getNodeAutoInstrumentations()
   const instance = automatic.find(({ instrumentationName }) => instrumentationName === name)
   // Each one is active from its constructor on.
@@ -205,5 +209,69 @@ describe('data that shutdown() and configure() still send', () => {
 
     expect(app.requests[0]?.headers['traceparent']).toBeUndefined()
     expect(undici.getConfig().enabled).toBe(true)
+  })
+
+  async function serve(): Promise<{ close: () => void; url: string }> {
+    // Not imported: the instrumentation patches the module as `require` returns it.
+    const { createServer } = createRequire(import.meta.url)('node:http') as typeof http
+    const server = createServer((request, response) => {
+      info('handled {path}', { path: request.url })
+      response.end()
+    })
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', resolve)
+    })
+    const close = () => {
+      server.close()
+    }
+    return { close, url: `http://127.0.0.1:${String((server.address() as AddressInfo).port)}` }
+  }
+
+  it('applies the request settings of the application to requests that arrive while shutdown() flushes', async () => {
+    const httpInstrumentation = instrumentation(HTTP)
+    const ignoreIncomingRequestHook = (request: { url?: string }) => request.url?.startsWith('/private') === true
+    httpInstrumentation.setConfig({ ignoreIncomingRequestHook } as never)
+    configure({ ...sendingTo(collector), instrumentations: [httpInstrumentation], metrics: false })
+    const served = await serve()
+    const release = collector.hold('/v1/traces')
+    span('queued', { callback: () => undefined })
+
+    const done = shutdown()
+    await vi.waitFor(() => {
+      expect(collector.received('/v1/traces', 'queued')).toBe(true)
+    })
+    const unsampled = { traceparent: '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00' }
+    await fetch(`${served.url}/private/arrived`)
+    await fetch(`${served.url}/unsampled/arrived`, { headers: unsampled })
+    await fetch(`${served.url}/public/arrived`)
+    release()
+    await done
+    served.close()
+
+    const paths = ['/private/arrived', '/unsampled/arrived', '/public/arrived']
+    expect(received(collector, '/v1/traces', paths)).toEqual(['/public/arrived'])
+  })
+
+  it('traces no outgoing http request that starts while shutdown() flushes, and puts the hook back', async () => {
+    const httpInstrumentation = instrumentation(HTTP)
+    const ignoreOutgoingRequestHook = () => false
+    httpInstrumentation.setConfig({ ignoreOutgoingRequestHook } as never)
+    const { get } = createRequire(import.meta.url)('node:http') as typeof http
+    const processor: SpanProcessor = {
+      forceFlush: async () =>
+        new Promise((resolve) => {
+          get(`${app.url}/own-upload`, (response) => {
+            response.resume().on('end', resolve)
+          })
+        }),
+      onEnd: () => undefined,
+      onStart: () => undefined,
+      shutdown: async () => Promise.resolve(),
+    }
+    configure({ ...local, additionalSpanProcessors: [processor], instrumentations: [httpInstrumentation] })
+    await shutdown()
+
+    expect(app.requests.map(({ headers, path }) => [path, headers['traceparent']])).toEqual([['/own-upload', undefined]])
+    expect(httpInstrumentation.getConfig()).toMatchObject({ enabled: true, ignoreOutgoingRequestHook })
   })
 })

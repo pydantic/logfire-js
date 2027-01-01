@@ -121,8 +121,40 @@ describe('fetch handler span name', () => {
 })
 
 describe('outgoing fetch', () => {
-  it('splits acronyms in cf property names as single words', async () => {
-    const cf = { APIKey: 'a', CSRFToken: 'b', cacheTtl: 1, userIDs: 'c', userJWT: 'd', userJwt: 'e' }
+  it.each([
+    [
+      'names with clear words',
+      { APIKey: 'a', CSRFToken: 'b', cacheTtl: 1, userIDs: 'c', userJWT: 'd', userJwt: 'e' },
+      ['cf.api_key', 'cf.csrf_token', 'cf.cache_ttl', 'cf.user_ids', 'cf.user_jwt'],
+    ],
+    [
+      'the name of the application when the conversion would hide a sensitive word',
+      {
+        APIkey: 'a',
+        COOKIEjar: 'b',
+        CSRFtoken: 'c',
+        IDtoken: 'd',
+        JWTtoken: 'e',
+        PASSword: 'f',
+        passWd: 'j',
+        SSNvalue: 'g',
+        xSRFToken: 'h',
+        xSRF: 'i',
+      },
+      [
+        'cf.APIkey',
+        'cf.COOKIEjar',
+        'cf.CSRFtoken',
+        'cf.IDtoken',
+        'cf.JWTtoken',
+        'cf.PASSword',
+        'cf.passWd',
+        'cf.SSNvalue',
+        'cf.xSRFToken',
+        'cf.xSRF',
+      ],
+    ],
+  ])('uses for cf properties %s', async (_label, cf, expected) => {
     const handler = instrument(
       {
         fetch: async () => {
@@ -149,13 +181,7 @@ describe('outgoing fetch', () => {
     await sendRequest(handler)
 
     const attributes = network.uploadedSpans().find((span) => span.name.startsWith('fetch '))?.attributes ?? {}
-    expect(Object.keys(attributes).filter((key) => key.startsWith('cf.'))).toEqual([
-      'cf.api_key',
-      'cf.csrf_token',
-      'cf.cache_ttl',
-      'cf.user_ids',
-      'cf.user_jwt',
-    ])
+    expect(Object.keys(attributes).filter((key) => key.startsWith('cf.'))).toEqual(expected)
   })
 
   it.each([

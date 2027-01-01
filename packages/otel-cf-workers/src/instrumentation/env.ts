@@ -7,8 +7,9 @@ import { instrumentD1 } from './d1'
 import { instrumentAnalyticsEngineDataset } from './analytics-engine.js'
 
 const isJSRPC = (item?: unknown): item is Service => {
+  // A random name would stay in the memory of the isolate after each lookup.
   // @ts-expect-error The point of RPC types is to block non-existent properties, but that's the goal here
-  return !!(item as Service)?.['__some_property_that_will_never_exist' + Math.random()]
+  return !!(item as Service)?.__some_property_that_will_never_exist
 }
 
 const isKVNamespace = (item?: unknown): item is KVNamespace => {

@@ -25,6 +25,11 @@ before the application registers listeners or makes requests.
 `instrumentations` also accepts factories. Use them to defer custom instrumentation
 construction until `configure()` has registered the provider.
 
+An instrumentation in `instrumentations` replaces the automatic one for the same
+package, including its `autoInstrumentations` options, so its own options, such
+as `ignoreUrls`, decide what is recorded. The other automatic instrumentations
+stay on.
+
 When the page does not load Zone.js, automatic user interaction instrumentation
 records one span for each event, such as a click, even when it reaches several
 listeners. Every listener runs in that span's context. Spans and requests started
@@ -89,6 +94,13 @@ When the policy removes part of the value of a template field, the message is
 replaced by its template, such as `opened {url.full}`; the sanitized URL stays in
 the attribute. A URL that the application writes into the message text itself is
 not changed.
+
+The same applies to a field that reads a URL from inside an object, such as
+`{url.full}` with `{ url: { full } }`. In the attribute, the policy reads each
+name as it was recorded, so it does not change the `full` member of a `url`
+object, and the query stays there. Record the URL as `'url.full'` to remove it.
+Such a message can also become its template when scrubbing changed the attribute
+or the message is very long, because Logfire then cannot tell what it shows.
 
 This policy preserves URL paths. Keep personal data and tokens out of paths
 and arbitrary log messages. Set
@@ -287,17 +299,42 @@ sends data to the same place. When the URL, Logfire token, `rum.session.storageK
 `tracePersistence.key` differs, a new session starts, and what the browser
 measured before the switch, such as the document load, its Web Vitals, and
 buffered long frames, is not sent to the new destination. With `configure()`,
-the measurements are also left out when any trace header differs, when
-`traceExporterConfig.headers` is a function, or when `traceExporterHeaders`
-returns a promise or throws during `configure()`. The same rules apply to the
+the measurements are also left out when any trace header differs.
+
+`configure()` does not know the token when `traceExporterConfig.headers` is a
+function, or when `traceExporterHeaders` returns a promise or throws. If this is
+so for the new configuration or for an earlier one that used
+the session, a new session starts and
+the earlier measurements are left out, also when the account is the same. After a
+page load the session continues. The rules for measurements also apply to the
 metrics URL and `metricExporterHeaders`, but only for Web Vitals metrics.
-Logfire cannot see that the account changed when a proxy sets the token or when
-you send credentials that are not Logfire tokens: give each account its own
+
+Logfire cannot see that the account changed when a proxy sets the token, when
+you send credentials that are not Logfire tokens, or when a function returns
+another token after a page load: give each account its own
 `rum.session.storageKey`.
 
 Trace headers from a callback are read once for each batch, and a retry sends
 the same headers. A callback that failed runs again for the retry. `configure()`
 also calls `traceExporterHeaders` and `metricExporterHeaders` once.
+
+A request that a header callback makes before its first `await` is not traced. A
+later one is traced, because browsers do not keep the context after an `await`,
+and its span needs headers of its own. When two batches in a row contain only
+spans that started while a header callback was running, the second one uses the
+latest headers, if they are less than a minute old, and does not call the
+callback. When lookups fail, this starts with the sixth batch. Work that goes on
+after the callback returned, after its promise settled, or for more than 30
+seconds is not recognized and can cause such requests without end. To leave
+these requests out, add the token URL to the `ignoreUrls` option of
+`@opentelemetry/instrumentation-fetch` in `autoInstrumentations`.
+
+The same applies to the `headers` and `token` callbacks of session replay. Replay
+also records the requests of all these callbacks, and a recorded request can start
+an upload that needs headers again. If a callback leaves requests running after it
+returns, add their address to `sessionReplay.ignoreUrlPatterns` as well. With
+`@pydantic/logfire-session-replay` 0.16.0 or earlier, do this for every request
+that these callbacks make.
 
 To change the account behind a callback, await `cleanup()`, let the callback
 return the new account, and call `configure()` again. `forceFlush()` is not

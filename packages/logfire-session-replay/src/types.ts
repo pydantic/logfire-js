@@ -118,7 +118,8 @@ export interface SessionReplayConfig {
   replayUrl: string
   /**
    * Headers added to each replay upload. Direct Logfire ingest uses the same
-   * restricted frontend application headers as traces and metrics.
+   * restricted frontend application headers as traces and metrics. When the
+   * headers belong to an account, the rule for `token` applies to them too.
    */
   headers?: () => MaybePromise<Record<string, string>>
   /**
@@ -126,6 +127,15 @@ export interface SessionReplayConfig {
    * Authorization entry returned by `headers`, then sets
    * `Authorization: Bearer ${token}`. Only restricted frontend application
    * tokens are safe in browsers.
+   *
+   * A function is read at each upload, after the events were recorded. Replay
+   * cannot tell a new account from a refreshed token. So when the token depends
+   * on the account, also return an id from `getUser` (or from `getDistinctId`,
+   * when `getUser` is not set) that changes at the same time as the token. If
+   * they cannot change at the same time, await `stop()` before either changes,
+   * because the last upload reads the token too, and start replay again after
+   * both have changed. Do so before a sign-out as well: a sign-out keeps the
+   * recorded events. Replay starts again only with a new `startSessionReplay()`.
    */
   token?: string | (() => MaybePromise<string>)
   /**

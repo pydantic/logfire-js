@@ -1,4 +1,5 @@
-import type { Context } from '@opentelemetry/api'
+import { createNoopMeter } from '@opentelemetry/api'
+import type { Context, Meter, MeterProvider } from '@opentelemetry/api'
 import type { LogRecordProcessor, SdkLogRecord } from '@opentelemetry/sdk-logs'
 import type { CollectionResult } from '@opentelemetry/sdk-metrics'
 import type { ReadableSpan, Span, SpanProcessor } from '@opentelemetry/sdk-trace-base'
@@ -14,6 +15,7 @@ import type { AuthorizationHeaders } from './logfireConfig'
  */
 export class RuntimeScope {
   private closed: boolean = false
+  private credentialsFixed: boolean = false
   private lastHeaders: Record<string, string> | undefined
   private replaced: boolean = false
 
@@ -31,31 +33,37 @@ export class RuntimeScope {
     this.closed = true
   }
 
+  /** From now on, what is left is sent with the last credentials the token provider gave. */
+  fixCredentials(): void {
+    this.credentialsFixed = true
+  }
+
   /** Closes the scope for a new configuration. */
   replace(): void {
     this.closed = true
+    this.credentialsFixed = true
     this.replaced = true
   }
 
   /**
-   * A token provider answers for the application's current configuration. After a replacement, what is left is
-   * sent with the last headers it gave before that.
+   * A token provider answers for the account that the application uses now, which can be another one as soon as
+   * this configuration is replaced or shut down. What is left then goes out with the last headers it gave before.
    */
   bindHeaders(headers: AuthorizationHeaders): AuthorizationHeaders {
     if (typeof headers !== 'function') {
       return headers
     }
     return async () => {
-      if (!this.replaced) {
+      if (!this.credentialsFixed) {
         const resolved = await headers()
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- it can be replaced while the provider runs.
-        if (!this.replaced) {
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- it can change while the provider runs.
+        if (!this.credentialsFixed) {
           this.lastHeaders = resolved
           return resolved
         }
       }
       if (this.lastHeaders === undefined) {
-        throw new Error('configure() was called again before the token function returned a token for the previous configuration')
+        throw new Error('the configuration ended before its token function returned a token, so the data left is dropped')
       }
       return this.lastHeaders
     }
@@ -137,10 +145,53 @@ export class ScopedLogRecordProcessor implements LogRecordProcessor {
   }
 }
 
+type SyncInstrument = Partial<Record<'add' | 'record', (...args: unknown[]) => void>>
+const SYNC_INSTRUMENT_FACTORIES = ['createCounter', 'createGauge', 'createHistogram', 'createUpDownCounter'] as const
+
 /**
- * Instruments keep adding to their totals after a replacement, so the reader, not the instrument, ends
- * the reporting: it collects once more, for what was measured until then.
+ * Makes the instruments that the application creates from `provider` stop with the scope. The last collection
+ * reads their totals only after it has waited for the observable ones, so later measurements would be in it.
+ * Changes the provider in place, because applications also use the SDK methods of the registered one.
  */
+export function scopeMeterProvider(provider: MeterProvider, scope: RuntimeScope): void {
+  // Every provider that has shut down returns this one, and the whole process shares it.
+  const scoped = new WeakSet<Meter>([createNoopMeter()])
+  const getMeter = provider.getMeter.bind(provider)
+  provider.getMeter = (...args) => {
+    const meter = getMeter(...args)
+    // The provider returns the same meter for the same name.
+    if (!scoped.has(meter)) {
+      scoped.add(meter)
+      scopeInstruments(meter as unknown as Record<string, (...args: unknown[]) => SyncInstrument>, scope)
+    }
+    return meter
+  }
+}
+
+function scopeInstruments(meter: Record<string, (...args: unknown[]) => SyncInstrument>, scope: RuntimeScope): void {
+  for (const factory of SYNC_INSTRUMENT_FACTORIES) {
+    const create = meter[factory]?.bind(meter)
+    if (create === undefined) {
+      continue
+    }
+    meter[factory] = (...args) => {
+      const instrument = create(...args)
+      for (const method of ['add', 'record'] as const) {
+        const measure = instrument[method]?.bind(instrument)
+        if (measure !== undefined) {
+          instrument[method] = (...measurement) => {
+            if (scope.acceptsTelemetry) {
+              measure(...measurement)
+            }
+          }
+        }
+      }
+      return instrument
+    }
+  }
+}
+
+/** Collects once more after a replacement, for what was measured until then. */
 export class ScopedMetricReader extends PeriodicExportingMetricReader {
   private readonly scope: RuntimeScope
   private hasCollectedLast: boolean = false

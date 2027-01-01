@@ -90,9 +90,11 @@ The result of a function default or function override is plain text. The SDK doe
 
 Templates support the built-in `if`, `unless`, `each`, `with`, and `lookup` helpers. Partials, decorators, and helpers that you register on Handlebars are not available. A name that is neither a built-in helper nor an input renders as an empty string. The SDK limits the output size, loop iterations, and reference lookups of each composition and each render, and falls back to the code default when a value exceeds a limit.
 
-A regex condition does not apply to an attribute value longer than 512 characters.
+A regex condition does not apply to an attribute value longer than 512 characters. The SDK matches most patterns in time proportional to the length of the value. A pattern with look-around, such as `(?=...)`, a back-reference, such as `\1`, a modifier group, such as `(?i:...)`, or nested repeat counts that multiply to more than about 50,000 uses the JavaScript engine and can be slow for some values, so avoid these in conditions that match request data.
 
 Serializable static context overrides participate in composition. Overrides that cannot be serialized through the variable codec are copied and returned for the top-level variable and are skipped with a warning when referenced from another variable.
+
+You can change a value that `get()` returns. If the default holds class instances, `get()` rebuilds them from the text of the default through the codec, also after a failure. When the codec cannot do that, `get()` returns the same instance on every call, so do not change it. The SDK reads the text of a default that holds class instances, getters, or functions once, in `defineVar()` or `defineTemplateVar()`. A later change to such a default has no effect on the text. To change it, assign a new `defaultValue`.
 
 Use `\@{name}@` for a literal `@{name}@`.
 

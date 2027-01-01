@@ -10,6 +10,7 @@
  * Mirrors pydantic-evals' `online.py` + `_online.py`.
  */
 
+import type { Tracer } from '@opentelemetry/api'
 import { context as ContextAPI, propagation, trace as TraceAPI, TraceFlags } from '@opentelemetry/api'
 import type { LoggerProvider } from '@opentelemetry/api-logs'
 import { logs as LogsAPI } from '@opentelemetry/api-logs'
@@ -19,17 +20,17 @@ import type { EvaluationResultJson, EvaluatorContext, EvaluatorFailureRecord, Ev
 
 import { ATTR_EVALUATOR_NAME, SPAN_MSG_TEMPLATE_EVALUATOR, SPAN_NAME_EVALUATOR_LITERAL } from './constants'
 import { extractParameters, nameArguments, positionalName } from '../functionParameters'
+import { logfireApiConfig } from '../logfireApiConfig'
 import { attributeJsonReplacer } from '../serializeAttributes'
 import { getCurrentTaskRun } from './currentTaskRun'
 import { buildEvaluatorFailureRecord, evaluationResultsFromOutput } from './evaluatorResults'
 import { extractMetricsFromSpanTree } from './extractMetrics'
-import { evalsSpan, setScrubbedAttribute } from './internal'
-import { emitEvaluationResult, emitEvaluatorFailure, isCurrentLoggerProvider, spanReferenceFromSpan } from './otelEmit'
+import { evalsSpan, getEvalsTracer, setScrubbedAttribute } from './internal'
+import { emitEvaluationResult, emitEvaluatorFailure, isCurrentLoggerProvider, prepareBaggage, spanReferenceFromSpan } from './otelEmit'
 import type { SpanReference } from './otelEmit'
-import { compactBaggage } from './scrubbing'
 import { Semaphore } from './Semaphore'
 import type { SpanTree } from './spanTree'
-import { buildSpanTree, getEvalsSpanProcessor, SpanTreeRecordingError } from './spanTree'
+import { buildSpanTree, createSpanBucket, drainSpanBucket, runWithSpanBucket, SpanTreeRecordingError } from './spanTree'
 
 export type SamplingMode = 'correlated' | 'independent'
 
@@ -99,6 +100,13 @@ export function getOnlineEvalConfig(): Readonly<OnlineEvalConfig> {
   return DEFAULT_CONFIG
 }
 
+interface RunHooks {
+  onError?: OnErrorCallback
+  onMaxConcurrency?: OnMaxConcurrencyCallback
+  /** Defaults to the tracer of the current configuration. */
+  tracer?: Tracer
+}
+
 interface OnlineEvaluatorOptions {
   evaluator: Evaluator
   maxConcurrency?: number
@@ -148,7 +156,7 @@ export class OnlineEvaluator {
   async tryRun(
     ctx: EvaluatorContext,
     parentSpanRef: null | SpanReference,
-    hooks: { onError?: OnErrorCallback; onMaxConcurrency?: OnMaxConcurrencyCallback } = {}
+    hooks: RunHooks = {}
   ): Promise<{ failures: EvaluatorFailureRecord[]; results: EvaluationResultJson[] }> {
     const release = this.maxConcurrencySem.tryAcquire()
     if (release === null) {
@@ -169,6 +177,7 @@ export class OnlineEvaluator {
           {
             attributes: { [ATTR_EVALUATOR_NAME]: this.name },
             spanName: SPAN_NAME_EVALUATOR_LITERAL,
+            ...(hooks.tracer === undefined ? {} : { tracer: hooks.tracer }),
           },
           async () => this.inner.evaluate(ctx)
         )
@@ -200,6 +209,17 @@ interface WithOnlineOptions {
 }
 
 const pendingEvaluations = new Set<Promise<unknown>>()
+
+// Outside of the wrapped call, because a callback made there keeps the arguments and the output of the call
+// in memory for as long as an evaluator or a sink is pending.
+function trackDispatch(dispatch: Promise<void>): void {
+  pendingEvaluations.add(dispatch)
+  dispatch
+    .finally(() => {
+      pendingEvaluations.delete(dispatch)
+    })
+    .catch(() => undefined)
+}
 
 /** Suppression flag for nested calls inside `Dataset.evaluate`. */
 let suppressDispatch = 0
@@ -289,14 +309,13 @@ export function withOnlineEvaluation<F extends (...args: never[]) => Promise<unk
     }
 
     const loggerProvider = LogsAPI.getLoggerProvider()
-    const evalsProcessor = getEvalsSpanProcessor()
-    const exporterContextId = buildOnlineExporterContextId()
-    evalsProcessor.openBucket(exporterContextId)
+    const tracer = getEvalsTracer()
+    const spanBucket = createSpanBucket()
 
     let callSpanRef: { spanId: string; traceId: string }
     try {
-      callSpanRef = await evalsProcessor.runWithBucket(exporterContextId, async () =>
-        evalsSpan(msgTemplate, { attributes: callAttrs, spanName }, async (span) => {
+      callSpanRef = await runWithSpanBucket(spanBucket, async () =>
+        evalsSpan(msgTemplate, { attributes: callAttrs, spanName, tracer }, async (span) => {
           const ref = spanReferenceFromSpan(span)
           try {
             output = await callFn()
@@ -310,37 +329,34 @@ export function withOnlineEvaluation<F extends (...args: never[]) => Promise<unk
         })
       )
     } catch (err) {
-      evalsProcessor.drainBucket(exporterContextId)
+      drainSpanBucket(spanBucket)
       throw err
     }
 
-    const capturedSpans = evalsProcessor.drainBucket(exporterContextId)
+    const capturedSpans = drainSpanBucket(spanBucket)
     const spanTree = capturedSpans.length === 0 ? buildSpanTree([], new SpanTreeRecordingError()) : buildSpanTree(capturedSpans, null)
     const metrics: Record<string, number> = {}
     extractMetricsFromSpanTree(spanTree, metrics)
 
     // Dispatch evaluators in the background — don't await, but track for tests.
-    const dispatch = dispatchEvaluators({
-      args,
-      baggageAttrs,
-      callSpanRef,
-      cfg,
-      durationSec,
-      fn: callable,
-      loggerProvider,
-      metrics,
-      output,
-      sampledEvaluators,
-      spanTree,
-      target,
-      userOptions: opts,
-    })
-    pendingEvaluations.add(dispatch)
-    dispatch
-      .finally(() => {
-        pendingEvaluations.delete(dispatch)
+    trackDispatch(
+      dispatchEvaluators({
+        args,
+        baggageAttrs,
+        callSpanRef,
+        cfg,
+        durationSec,
+        fn: callable,
+        loggerProvider,
+        metrics,
+        output,
+        sampledEvaluators,
+        spanTree,
+        target,
+        tracer,
+        userOptions: opts,
       })
-      .catch(() => undefined)
+    )
 
     return output
   }
@@ -386,6 +402,9 @@ function sampleEvaluators(
   })
 }
 
+// An evaluator can return thousands of results, and each record is scrubbed. The pauses let other work run.
+const EMITS_PER_TURN = 100
+
 interface DispatchArgs {
   args: unknown[]
   baggageAttrs: Record<string, unknown>
@@ -400,6 +419,8 @@ interface DispatchArgs {
   sampledEvaluators: OnlineEvaluator[]
   spanTree: SpanTree
   target: string
+  /** The tracer of the configuration that the call started under. */
+  tracer: Tracer
   userOptions: WithOnlineOptions
 }
 
@@ -428,7 +449,7 @@ async function dispatchEvaluators(args: DispatchArgs): Promise<void> {
 
   const runs = await Promise.all(
     args.sampledEvaluators.map(async (ev) => {
-      const hooks: { onError?: OnErrorCallback; onMaxConcurrency?: OnMaxConcurrencyCallback } = {}
+      const hooks: RunHooks = { tracer: args.tracer }
       const onError = args.userOptions.onError ?? args.cfg.onError
       if (onError !== undefined) {
         hooks.onError = onError
@@ -463,23 +484,45 @@ async function dispatchEvaluators(args: DispatchArgs): Promise<void> {
   }
 
   if (canEmit()) {
-    const baggageAttrs = compactBaggage(args.baggageAttrs)
+    let baggage = prepareBaggage(args.baggageAttrs)
+    const emitOptions = () => {
+      // `configure()` can change the scrubbing rules during a pause.
+      if (baggage.scrubber !== logfireApiConfig.scrubber) {
+        baggage = prepareBaggage(args.baggageAttrs)
+      }
+      return { baggage, parentSpanRef: args.callSpanRef, target: args.target }
+    }
+    let emitted = 0
+    const afterEmit = async (): Promise<void> => {
+      emitted += 1
+      if (emitted % EMITS_PER_TURN === 0) {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0)
+        })
+      }
+    }
     // Per evaluator and guarded: emission runs before the sinks, so an evaluator whose spec or
     // result cannot be serialized would otherwise take the whole dispatch down with it and the
     // sinks would never see the evaluators that did succeed. A failure is reported under the
     // `sink` location, which is the one that means "delivering results downstream went wrong".
     for (const { ev, failures, results } of runs) {
-      // An error handler below can take long enough for the provider to change.
-      if (!canEmit()) {
-        break
-      }
-      const emitOptions = { baggageAttrs, parentSpanRef: args.callSpanRef, target: args.target }
+      const emits = [
+        ...results.map((result) => () => {
+          emitEvaluationResult(result, emitOptions())
+        }),
+        ...failures.map((failure) => () => {
+          emitEvaluatorFailure(failure, emitOptions())
+        }),
+      ]
       try {
-        for (const r of results) {
-          emitEvaluationResult(r, emitOptions)
-        }
-        for (const f of failures) {
-          emitEvaluatorFailure(f, emitOptions)
+        for (const emitRecord of emits) {
+          // The provider can change while an error handler or another task runs.
+          if (!canEmit()) {
+            break
+          }
+          emitRecord()
+          // eslint-disable-next-line no-await-in-loop -- the wait has to come between the records.
+          await afterEmit()
         }
       } catch (err) {
         // eslint-disable-next-line no-await-in-loop -- preserve deterministic onError ordering.
@@ -520,10 +563,6 @@ async function dispatchEvaluators(args: DispatchArgs): Promise<void> {
     )
   }
   await Promise.all(sinkSubmissions)
-}
-
-function buildOnlineExporterContextId(): string {
-  return `online-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
 }
 
 function processOutput(

@@ -114,8 +114,9 @@ and the text of options without explicit values. Button, submit, and reset
 input labels follow `maskAllText`, which also defaults to true.
 
 Custom elements such as `<text-field>` follow the same setting: replay masks
-their `value` and `current-value` attributes. This also applies to components
-that use `value` for something else, such as a progress bar. A custom element
+their `value`, `current-value`, `model-value`, and `modelvalue` attributes. This
+also applies to components that use `value` for something else, such as a progress
+bar. Use `blockSelector` for a component that writes typed text to another attribute. A custom element
 with `type` set to `button`, `submit`, or `reset` follows `maskAllText`.
 
 Input masking hides checked states and direct interactions with radio
@@ -159,7 +160,7 @@ Use `blockSelector` to omit a subtree. Set `maskAllText: false` only when
 visible text recording is acceptable; `maskTextSelector` can then selectively
 mask sensitive text, but it does not mask attributes. `captureConsole: true` is
 an explicit opt-in, and `redactUrlPatterns: []` explicitly restores raw replay
-URLs. Masking does not scrub other DOM attributes, stylesheet content, or
+URLs of up to 4,096 characters; longer ones keep only the scheme. Masking does not scrub other DOM attributes, stylesheet content, or
 arbitrary custom-event payloads, so those values still require
 application-side care.
 
@@ -237,6 +238,18 @@ if `headers` or `token` is a function. If you configure `getDistinctId` and no
 `getUser`, every change of the ID counts as a change of user. To keep the last events of a user who
 signs out, call `await cleanup.sessionReplay?.flush()` before you change the user
 or the credentials.
+
+Replay reads `headers` and a `token` function when it sends a chunk, and it cannot
+tell the token of another account from a refreshed token. If the credentials
+depend on the user or the tenant, return an ID from `getUser`, or from
+`getDistinctId` if you do not use `getUser`, that changes at the same
+time as the credentials. If one user can switch tenant, include the tenant in the ID.
+Without such an ID, or when one changes before the other, events of one account can be
+sent with the credentials of another. If you cannot change both at the same time, call
+`await cleanup.sessionReplay?.stop()` before either changes. After both have changed,
+replay starts again with the next page load, or after `await cleanup()` and a new
+`configureFrontend()` call. Do the same for a sign-out if the credentials change then,
+because a sign-out keeps the recorded events.
 
 When `sessionReplay.getDistinctId` is not configured, replay uses the same
 snapshot's `id` as `meta.distinctId`, so replay rows and span `user.id` agree.

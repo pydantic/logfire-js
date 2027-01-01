@@ -1,7 +1,7 @@
 import type { Attributes, Context, HrTime, Span, SpanKind } from '@opentelemetry/api'
 import { INVALID_SPAN_CONTEXT, context as TheContextAPI, propagation as ThePropagationAPI, trace as TheTraceAPI } from '@opentelemetry/api'
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base'
-import { ATTR_EXCEPTION_MESSAGE, ATTR_EXCEPTION_STACKTRACE } from '@opentelemetry/semantic-conventions'
+import { ATTR_EXCEPTION_MESSAGE, ATTR_EXCEPTION_STACKTRACE, ATTR_EXCEPTION_TYPE } from '@opentelemetry/semantic-conventions'
 
 import { toAttributeRecord } from './attributeRecord'
 import { LogfireAttributeScrubber, NoopAttributeScrubber, NoopScrubber } from './AttributeScrubber'
@@ -748,6 +748,16 @@ function reportErrorOptionsToLogOptions(options: ReportErrorOptions | undefined)
   return logOptions
 }
 
+const REPORTED_ERROR_KEYS = new Set<string>([
+  ATTR_EXCEPTION_CAUSE,
+  ATTR_EXCEPTION_MESSAGE,
+  ATTR_EXCEPTION_STACKTRACE,
+  ATTR_EXCEPTION_TYPE,
+  ATTRIBUTES_DEBUG_IDS_KEY,
+  ATTRIBUTES_EXCEPTION_FINGERPRINT_KEY,
+  ATTRIBUTES_SDK_INTERNAL_KEY,
+])
+
 /**
  * Use this method to report an error to Logfire.
  * Captures the error stack trace and message in the respective semantic attributes and sets the correct level and status.
@@ -761,9 +771,9 @@ function reportErrorWithSettings(
   options: LogOptions
 ): void {
   const normalized = normalizeReportError(error)
-  // What the SDK read from the error describes it, so attributes of the same name do not replace it.
-  const { [ATTRIBUTES_SDK_INTERNAL_KEY]: _sdkInternal, ...callerAttributes } = toAttributeRecord(extraAttributes)
-  const attributes: Record<string, unknown> = { ...callerAttributes, ...normalized.attributes }
+  // Only the SDK describes the error, also when it leaves one of these out.
+  const callerAttributes = Object.entries(toAttributeRecord(extraAttributes)).filter(([key]) => !REPORTED_ERROR_KEYS.has(key))
+  const attributes: Record<string, unknown> = { ...Object.fromEntries(callerAttributes), ...normalized.attributes }
 
   if (
     logfireApiConfig.enableErrorFingerprinting &&

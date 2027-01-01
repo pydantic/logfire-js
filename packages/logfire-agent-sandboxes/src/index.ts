@@ -11,6 +11,7 @@ import { MontyRefusedError, MontyRemote } from '@pydantic/monty'
 import { resolveBaseUrl } from 'logfire'
 
 import { AgentSandboxConnectionError, AgentSandboxError, AgentSandboxRefusedError } from './errors'
+import { linkedSelfHostedUrl } from './linkedProject'
 import { agentSandboxesUrl } from './url'
 
 export { AgentSandboxConnectionError, AgentSandboxError, AgentSandboxRefusedError } from './errors'
@@ -23,7 +24,8 @@ export interface AgentSandboxesOptions extends MontyRemoteOptions {
   apiKey?: string
   /**
    * The `https://` or `http://` URL of the sandboxes server, with no path, query, or fragment.
-   * Defaults to the Logfire region the API key belongs to, or `LOGFIRE_BASE_URL` when set.
+   * Defaults to `LOGFIRE_BASE_URL`, then to the self-hosted project in the credentials file, then to the
+   * Logfire region the API key belongs to.
    */
   url?: string
 }
@@ -69,7 +71,9 @@ export async function agentSandboxes(options: AgentSandboxesOptions = {}): Promi
     throw new AgentSandboxError('Agent Sandboxes require `metadata`, not `connectHeaders` as well.')
   }
   const userMetadata: Metadata | undefined = passedMetadata ?? connectHeaders
-  const url = agentSandboxesUrl(passedUrl ?? resolveBaseUrl(process.env, undefined, apiKey))
+  const envUrl = process.env['LOGFIRE_BASE_URL']?.trim()
+  const projectUrl = passedUrl === undefined && (envUrl === undefined || envUrl === '') ? linkedSelfHostedUrl() : undefined
+  const url = agentSandboxesUrl(passedUrl ?? resolveBaseUrl(process.env, projectUrl, apiKey))
 
   const metadata = async (): Promise<Record<string, string>> => {
     const carrier: Record<string, string> = {}

@@ -12,6 +12,8 @@ export interface LoopbackCollector {
   close: () => Promise<void>
   /** Leaves every request, or every request to `path`, unanswered until the returned function is called. */
   hold: (path?: string) => () => void
+  /** Answers every request with 503 and asks the client to retry in a second, until the returned function is called. */
+  refuse: () => () => void
   requests: CollectedRequest[]
   /** Whether an upload to `path` contains `text`: protobuf keeps strings as plain UTF-8. */
   received: (path: string, text: string) => boolean
@@ -29,6 +31,7 @@ export function clearTelemetryEnv(): void {
 
 export async function startCollector(): Promise<LoopbackCollector> {
   const requests: CollectedRequest[] = []
+  let refusing = false
   let held: { path: string | undefined; released: Promise<void> } | undefined
   const server = createServer((request, response) => {
     const chunks: Buffer[] = []
@@ -37,7 +40,7 @@ export async function startCollector(): Promise<LoopbackCollector> {
     })
     request.on('end', () => {
       requests.push({ body: Buffer.concat(chunks).toString('utf8'), headers: request.headers, path: request.url ?? '' })
-      const answer = () => response.writeHead(200).end()
+      const answer = () => (refusing ? response.writeHead(503, { 'retry-after': '1' }) : response.writeHead(200)).end()
       if (held === undefined || (held.path !== undefined && held.path !== request.url)) {
         answer()
       } else {
@@ -68,6 +71,12 @@ export async function startCollector(): Promise<LoopbackCollector> {
       }
     },
     received: (path, text) => requests.some((request) => request.path === path && request.body.includes(text)),
+    refuse: () => {
+      refusing = true
+      return () => {
+        refusing = false
+      }
+    },
     requests,
     url: `http://127.0.0.1:${String((server.address() as AddressInfo).port)}`,
   }

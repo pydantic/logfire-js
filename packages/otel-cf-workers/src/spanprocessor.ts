@@ -1,17 +1,19 @@
 import type { Context, Span, SpanContext } from '@opentelemetry/api'
-import { trace } from '@opentelemetry/api'
+import { SpanStatusCode, trace } from '@opentelemetry/api'
 import type { ReadableSpan, SpanExporter, SpanProcessor } from '@opentelemetry/sdk-trace-base'
 import type { ExportResult } from '@opentelemetry/core'
 import { ExportResultCode } from '@opentelemetry/core'
+
+import { spanSize } from '../../../shared/spanBatches.js'
+import { BoundedItems } from './bounded.js'
 import type { Action, State } from './vendor/ts-checked-fsm/StateMachine.js'
 import { stateMachine } from './vendor/ts-checked-fsm/StateMachine.js'
 
 import { getActiveConfig, getConfig } from './config.js'
 import { EXPORT_DEADLINE_MS } from './deadline.js'
 import type { ExportQueue } from './exportqueue.js'
-import { exportQueueFor } from './exportqueue.js'
+import { exportQueueFor, HELD_SPAN_OVERHEAD, MAX_HELD_SIZE } from './exportqueue.js'
 import { reportFailure } from './failure.js'
-import { postProcess } from './pathname.js'
 import type { TailSampleFn } from './sampling.js'
 import type { PostProcessorFn, ResolvedTraceConfig } from './types.js'
 
@@ -22,8 +24,11 @@ type CompletedTrace = {
 }
 
 type InProgressTrace = {
+  completedSpans: BoundedItems<ReadableSpan>
+  /** Removes what is kept to find the trace of the children of a span. */
+  forget: (span: ReadableSpan) => void
   inProgressSpanIds: Set<string>
-} & CompletedTrace
+} & Omit<CompletedTrace, 'completedSpans'>
 
 type InitialState = State<'not_started'>
 type InProgressTraceState = State<'in_progress', InProgressTrace>
@@ -38,18 +43,30 @@ type StartExportArguments = {
   queue: ExportQueue
 }
 
-type StartSpanAction = Action<'startSpan', { span: Span }>
+type StartSpanAction = Action<'startSpan', { forget: InProgressTrace['forget']; span: Span }>
 type EndSpanAction = Action<'endSpan', { span: ReadableSpan }>
 type StartExportAction = Action<'startExport', { args: StartExportArguments }>
 
-function newTrace(currentState: InitialState, { span }: StartSpanAction): InProgressTraceState {
+let warnedDroppedSpans = false
+
+function warnDroppedSpans(): void {
+  if (!warnedDroppedSpans) {
+    warnedDroppedSpans = true
+    console.warn(
+      `Logfire: spans were dropped because one trace had more than about ${String(MAX_HELD_SIZE / 1_000_000)} MB of finished spans. Its first span and spans with errors are kept before others.`
+    )
+  }
+}
+
+function newTrace(currentState: InitialState, { forget, span }: StartSpanAction): InProgressTraceState {
   const spanId = span.spanContext().spanId
   return {
     ...currentState,
     stateName: 'in_progress',
     traceId: span.spanContext().traceId,
     localRootSpan: span as unknown as ReadableSpan,
-    completedSpans: [] as ReadableSpan[],
+    completedSpans: new BoundedItems<ReadableSpan>(Infinity),
+    forget,
     inProgressSpanIds: new Set([spanId]),
   } as const
 }
@@ -61,14 +78,25 @@ function newSpan(currentState: InProgressTraceState, { span }: StartSpanAction):
 }
 
 function endSpan(currentState: InProgressTraceState, { span }: EndSpanAction): InProgressTraceState | TraceCompleteState {
-  currentState.completedSpans.push(span)
-  currentState.inProgressSpanIds.delete(span.spanContext().spanId)
+  const { spanId } = span.spanContext()
+  // The trace refers to its first span until the end, so dropping that one would not free any memory.
+  const isLocalRoot = spanId === currentState.localRootSpan.spanContext().spanId
+  const dropped = currentState.completedSpans.add(span, {
+    important: isLocalRoot || span.status.code === SpanStatusCode.ERROR,
+    maxSize: isLocalRoot ? Infinity : MAX_HELD_SIZE,
+    size: spanSize(span) + HELD_SPAN_OVERHEAD,
+  })
+  if (dropped.length > 0) {
+    warnDroppedSpans()
+    dropped.forEach(currentState.forget)
+  }
+  currentState.inProgressSpanIds.delete(spanId)
   if (currentState.inProgressSpanIds.size === 0) {
     return {
       stateName: 'trace_complete',
       traceId: currentState.traceId,
       localRootSpan: currentState.localRootSpan,
-      completedSpans: currentState.completedSpans,
+      completedSpans: currentState.completedSpans.items(),
     } as const
   } else {
     return { ...currentState }
@@ -85,7 +113,7 @@ function startExport(currentState: TraceCompleteState, { args }: StartExportActi
     reportFailure('the tail sampler failed, so the trace is not exported', error)
   }
   if (shouldExport) {
-    const promise = queue.add(exporter, spans.length, () => postProcess(spans, postProcessor))
+    const promise = queue.add(exporter, spans, postProcessor)
     return { stateName: 'exporting', promise }
   } else {
     return { stateName: 'done' }
@@ -170,9 +198,11 @@ export class BatchTraceSpanProcessor implements SpanProcessor {
   private forgetAbandonedExports(): void {
     const now = Date.now()
     for (const [promise, startedAt] of this.inprogressExports) {
-      if (now - startedAt >= EXPORT_DEADLINE_MS) {
-        this.inprogressExports.delete(promise)
+      // The map keeps the order in which the exports started.
+      if (now - startedAt < EXPORT_DEADLINE_MS) {
+        return
       }
+      this.inprogressExports.delete(promise)
     }
   }
 
@@ -205,7 +235,13 @@ export class BatchTraceSpanProcessor implements SpanProcessor {
     }
     siblings.set(span.spanContext().spanId, localTrace)
     this.traceBySpan.set(span.spanContext(), localTrace)
-    localTrace.state = nextState(localTrace.state, { actionName: 'startSpan', span })
+    localTrace.state = nextState(localTrace.state, {
+      actionName: 'startSpan',
+      forget: (dropped) => {
+        siblings.delete(dropped.spanContext().spanId)
+      },
+      span,
+    })
   }
 
   // A processor that wraps this one can pass on a span with a copy of its context.

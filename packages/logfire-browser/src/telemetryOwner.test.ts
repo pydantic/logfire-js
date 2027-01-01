@@ -24,7 +24,13 @@ it.each([
   vi.spyOn(performance, 'now').mockReturnValue(700)
   const { destination } = claim(north)
 
-  expect(createTelemetryOwner({ ...north, ...change })).toEqual({ destination, metricsSince: since, replayDestination: undefined, since })
+  expect(createTelemetryOwner({ ...north, ...change })).toEqual({
+    destination,
+    metricsSince: since,
+    opaque: 'opaque' in change,
+    replayDestination: undefined,
+    since,
+  })
 })
 
 it('keeps the account of metrics apart from the one of traces', () => {

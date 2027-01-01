@@ -10,8 +10,8 @@ const CHOICE_SELECTOR = [
 const STATE_FLAGS = new Set(['aria-selected', 'data-selected', 'data-state', 'data-headlessui-state'])
 const ALWAYS_PRIVATE = new Set(['checked', 'aria-checked', 'data-checked', 'selected'])
 
-// FAST components reflect the typed text to current-value.
-export const FORM_VALUE_ATTRIBUTES: ReadonlySet<string> = new Set(['value', 'current-value'])
+// FAST components reflect the typed text to current-value, and Vue custom elements the `v-model` value to model-value.
+export const FORM_VALUE_ATTRIBUTES: ReadonlySet<string> = new Set(['value', 'current-value', 'model-value', 'modelvalue'])
 
 export interface FormElement {
   tagName: string

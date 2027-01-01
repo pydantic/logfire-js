@@ -92,6 +92,57 @@ describe('tool results', () => {
   })
 })
 
+// The gaps are just larger than the room that V8 keeps for integer keys, which makes it lay out the object again and again.
+const GAPS = { start: 65_000, first: 98_000, step: 1026, size: 85_000 }
+
+describe('dicts with many integer keys', () => {
+  test.each<[string, string]>([
+    ['an argument', 'await take(value=d)'],
+    ['a renamed argument', 'await take(from_=d)'],
+    ['a result', 'len(await dicts())'],
+  ])('do not block the host as %s', async (_label, call) => {
+    const { start, first, step, size } = GAPS
+    const sizes: number[] = []
+    const take = tool({
+      inputSchema: jsonSchema<Record<string, object>>({ type: 'object', properties: { value: {}, from: {} } }),
+      execute: (input) => sizes.push(...Object.values(input).map((dict) => Object.keys(dict).length)),
+    })
+    const dicts = tool({
+      inputSchema: anyInput,
+      execute: () => {
+        const dict = new Map<number, number>()
+        for (let key = 0; key < start; key += 1) {
+          dict.set(key, 1)
+        }
+        for (let key = first; dict.size < size; key += step) {
+          dict.set(key, 1).set(key + 1, 1)
+        }
+        return { rows: dict }
+      },
+    })
+    await using code = codeMode({ tools: { take, dicts }, sandboxes: pool, typeCheck: 'off' })
+    await runCode(code, {
+      code: `d = {i: 1 for i in range(${String(start)})}\nx = ${String(first)}\nwhile len(d) < ${String(size)}:\n    d[x] = 1\n    d[x + 1] = 1\n    x += ${String(step)}`,
+    })
+    let last = performance.now()
+    let longest = 0
+    const timer = setInterval(() => {
+      longest = Math.max(longest, performance.now() - last)
+      last = performance.now()
+    }, 5)
+    try {
+      await runCode(code, { code: call })
+      await new Promise((resolve) => {
+        setTimeout(resolve, 10)
+      })
+    } finally {
+      clearInterval(timer)
+    }
+    expect(longest).toBeLessThan(3000)
+    expect(sizes).toEqual(call.includes('take') ? [size] : [])
+  })
+})
+
 describe('values from the sandbox', () => {
   test('nested too deeply are refused as arguments and as a result', async () => {
     const calls: unknown[] = []

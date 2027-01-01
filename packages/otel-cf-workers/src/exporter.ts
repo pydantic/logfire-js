@@ -1,10 +1,10 @@
-import type { Attributes } from '@opentelemetry/api'
 import type { ExportResult } from '@opentelemetry/core'
 import { ExportResultCode } from '@opentelemetry/core'
 import { OTLPExporterError } from '@opentelemetry/otlp-exporter-base'
 import { JsonTraceSerializer } from '@opentelemetry/otlp-transformer'
 import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-base'
-import { Buffer } from 'node:buffer'
+
+import { splitSpans } from '../../../shared/spanBatches.js'
 import { unwrap } from './wrap.js'
 
 export interface OTLPExporterConfig {
@@ -21,47 +21,6 @@ export interface OTLPExporterConfig {
 // The body is built in memory several times over, in an isolate limited to 128 MB.
 const MAX_REQUEST_SPANS = 512
 const MAX_REQUEST_SIZE = 4_000_000
-const SPAN_OVERHEAD = 500
-
-function valueSize(value: unknown): number {
-  if (typeof value === 'string') {
-    return Buffer.byteLength(value)
-  }
-  return Array.isArray(value) ? value.reduce<number>((size, item) => size + valueSize(item), 0) : 8
-}
-
-function attributesSize(attributes: Attributes | undefined): number {
-  return Object.entries(attributes ?? {}).reduce((size, [key, value]) => size + key.length + valueSize(value), 0)
-}
-
-/** Rough size of a span in the request, in bytes. */
-function spanSize(span: ReadableSpan): number {
-  let size = SPAN_OVERHEAD + span.name.length + attributesSize(span.attributes)
-  for (const event of span.events) {
-    size += event.name.length + attributesSize(event.attributes)
-  }
-  for (const link of span.links) {
-    size += attributesSize(link.attributes)
-  }
-  return size
-}
-
-function splitIntoRequests(spans: ReadableSpan[]): ReadableSpan[][] {
-  let current: ReadableSpan[] = []
-  let currentSize = 0
-  const requests = [current]
-  for (const span of spans) {
-    const size = spanSize(span)
-    if (current.length > 0 && (current.length === MAX_REQUEST_SPANS || currentSize + size > MAX_REQUEST_SIZE)) {
-      current = []
-      currentSize = 0
-      requests.push(current)
-    }
-    current.push(span)
-    currentSize += size
-  }
-  return requests
-}
 
 export const OTLP_EXPORTER_USER_AGENT: string = `otel-cf-workers/${PACKAGE_VERSION}`
 
@@ -109,7 +68,7 @@ export class OTLPExporter implements SpanExporter {
 
   private async exportItems(items: ReadableSpan[]): Promise<void> {
     const errors: unknown[] = []
-    for (const request of splitIntoRequests(items)) {
+    for (const request of splitSpans(items, MAX_REQUEST_SPANS, MAX_REQUEST_SIZE)) {
       try {
         // One request at a time, so that only one body is in memory.
         // eslint-disable-next-line no-await-in-loop
