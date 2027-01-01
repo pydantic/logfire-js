@@ -92,14 +92,14 @@ describe('node datasets API client helper', () => {
     }
   })
 
-  it('throws when the linked project has no usable URL', () => {
+  it.each(['localhost:8000', ' '])('throws when the linked project has no usable URL (%j)', (url) => {
     const directory = mkdtempSync(join(tmpdir(), 'logfire-datasets-'))
     vi.stubEnv('LOGFIRE_CREDENTIALS_DIR', directory)
     try {
-      const credentials = { logfire_api_url: 'localhost:8000', project_name: 'p', project_url: 'p', token: 'token' }
+      const credentials = { logfire_api_url: url, project_name: 'p', project_url: 'p', token: 'token' }
       writeFileSync(join(directory, 'logfire_credentials.json'), JSON.stringify(credentials))
 
-      expect(() => createLogfireAPIClient({ apiKey: 'key' })).toThrow('Invalid logfire_api_url in logfire_credentials.json: localhost:8000')
+      expect(() => createLogfireAPIClient({ apiKey: 'key' })).toThrow(`Invalid logfire_api_url in logfire_credentials.json: ${url.trim()}`)
     } finally {
       vi.unstubAllEnvs()
       rmSync(directory, { recursive: true })

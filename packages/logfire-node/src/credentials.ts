@@ -52,10 +52,10 @@ export function resolveCredentialsDir(option: string | undefined, env: NodeJS.Pr
  * not be the region of the linked project. Throws for an unusable URL, because the key would go to the cloud instead.
  */
 export function selfHostedUrl(credentialsUrl: string | undefined): string | undefined {
-  const url = nonBlank(credentialsUrl)?.trim()
-  if (url === undefined) {
+  if (credentialsUrl === undefined) {
     return undefined
   }
+  const url = credentialsUrl.trim()
   if (!/^https?:\/\//iu.test(url) || !URL.canParse(url)) {
     throw new Error(`Invalid logfire_api_url in ${PROJECT_CREDENTIALS_FILENAME}: ${url}`)
   }
