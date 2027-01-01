@@ -9,7 +9,14 @@ const running = new Set<{ since: number }>()
 /** Whether a header callback is still working, so that a span that starts now can be a part of that work. */
 export function isHeaderCallbackRunning(): boolean {
   const oldest = performance.now() - LONGEST_CALLBACK_MS
-  return [...running].some(({ since }) => since > oldest)
+  for (const call of running) {
+    if (call.since > oldest) {
+      return true
+    }
+    // A callback that never settles would stay here for the life of the page.
+    running.delete(call)
+  }
+  return false
 }
 
 /**

@@ -480,6 +480,17 @@ function sanitizeMessage(attributes: Attributes, isStart: boolean): void {
   if (typeof message !== 'string' || typeof text !== 'string' || message === text) {
     return
   }
+  try {
+    if (!canShowRemovedPart(message, text, attributes, isStart)) {
+      return
+    }
+  } catch {
+    // A value nested thousands of levels deep overflows the stack, and nothing is known about its message.
+  }
+  attributes['logfire.msg'] = text
+}
+
+function canShowRemovedPart(message: string, text: string, attributes: Attributes, isStart: boolean): boolean {
   const template = parseTemplate(text)
   const isChanged = template.fields.some((name) => {
     if (Object.hasOwn(attributes, name)) {
@@ -497,9 +508,7 @@ function sanitizeMessage(attributes: Attributes, isStart: boolean): void {
     !showsRecordedValues(message, template, attributes) &&
     !showsNoRemovedPart(message, template, attributes) &&
     !showsRecordedUrls(message, template, attributes)
-  if (isChanged || isUnclear()) {
-    attributes['logfire.msg'] = text
-  }
+  return isChanged || isUnclear()
 }
 
 // `sanitizeMessage` covers the message, and a schema names URL attributes without holding a URL.
