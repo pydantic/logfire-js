@@ -114,8 +114,9 @@ and the text of options without explicit values. Button, submit, and reset
 input labels follow `maskAllText`, which also defaults to true.
 
 Custom elements such as `<text-field>` follow the same setting: replay masks
-their `value` and `current-value` attributes. This also applies to components
-that use `value` for something else, such as a progress bar. A custom element
+their `value`, `current-value`, `model-value`, and `modelvalue` attributes. This
+also applies to components that use `value` for something else, such as a progress
+bar. Use `blockSelector` for a component that writes typed text to another attribute. A custom element
 with `type` set to `button`, `submit`, or `reset` follows `maskAllText`.
 
 Input masking hides checked states and direct interactions with radio
